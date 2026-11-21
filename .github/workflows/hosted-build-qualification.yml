@@ -445,6 +445,9 @@ jobs:
             --perms 0555 --tmpfs /usr/local
             --symlink usr/bin /bin --symlink usr/sbin /sbin
             --symlink usr/lib /lib --symlink usr/lib64 /lib64
+            # bwrap 0.9.0 creates the implicit parent of a --ro-bind dest as 0700
+            # (perms left 0), which uid 23456 cannot traverse; create /opt 0755 first.
+            --dir /opt
             --ro-bind "$NODE_PREFIX" /opt/node
             --ro-bind "$HSBQ/ctl" /ctl
             --proc /proc --dev /dev)
