@@ -305,7 +305,7 @@ test('guarded publication migrates current legacy metadata without overwriting r
       },
       uploadArtifact,
     });
-    assert.equal(built.ok, true, built.ok ? undefined : built.error);
+    assert.equal(built.ok, true, built.ok === false ? built.error : undefined);
     assert.equal(renderedLayoutsAreValid, true);
 
     await withOrderTransaction(orderId, (current) => ({

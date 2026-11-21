@@ -1,0 +1,653 @@
+name: Hosted build qualification
+
+# Build-only qualification on one standard GitHub-hosted runner:
+#   1. baseline e23c944d970c2afd53791b5fed1cd8877ddf16fe  -> npm run build
+#   2. candidate github.sha                                -> npm run build
+# Both builds are the normal, unmodified `npm run build` of each tree.
+#
+# Containment (all controls inline, no framework):
+#   - Exact push-branch trigger only; job gated on repository, event, ref and
+#     run_attempt == 1 (no reruns). Read-only token, no secrets, no
+#     environment, no caches, checkout credentials not persisted.
+#   - Each tree is exported with `git archive` (no .git) into a task-owned
+#     ext4 loop image (hard 7 GiB quota). Logs go to a separate 128 MiB loop
+#     image that is never mounted into a sandbox.
+#   - Every npm/node invocation runs under `sudo bwrap` with fresh
+#     pid/mount/ipc/uts namespaces, --clearenv plus an explicit environment,
+#     read-only /usr + pinned Node + read-only trusted control dir, a synthetic
+#     /etc, fresh /proc and /dev, no host home/workspace/runtime sockets, then
+#     setpriv to uid/gid 23456 with every capability dropped.
+#   - Online phase: `npm ci --ignore-scripts` only (no lifecycle hooks run
+#     with network). Offline phases (fresh net namespace, own loopback only):
+#     `npm rebuild --foreground-scripts`, then `npm run build`.
+#   - Before each offline phase a trusted probe proves, in the same namespaces
+#     and in descendants, the containment properties; its proof goes to a
+#     trusted fd that is closed before any package code runs.
+#   - BUILD_ID is read by a trusted no-follow bounded reader in its own
+#     offline sandbox; only its stdout is captured. Absence is not success.
+#   - Artifact: safe logs, proofs and summaries only, retention 1 day.
+#
+# Existing CI (.github/workflows/ci.yml) runs only for main/PRs to main and is
+# not affected by this workflow.
+
+on:
+  push:
+    branches:
+      - 'rex/hsb-safeoff-20261019-jrm7sg1b'
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: hosted build qualification (baseline + candidate)
+    if: >-
+      github.repository == 'HungryBear3/herostorybooks-site' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/rex/hsb-safeoff-20261019-jrm7sg1b' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASELINE_SHA: e23c944d970c2afd53791b5fed1cd8877ddf16fe
+      CANDIDATE_SHA: ${{ github.sha }}
+      HSBQ: /srv/hsbq
+    steps:
+      - name: Checkout candidate (shallow, credentials not persisted)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Fetch exact baseline commit (anonymous public origin)
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$CANDIDATE_SHA" ] || fail "HEAD is not github.sha"
+          if git config --get-regexp '^http\..*extraheader$' >/dev/null; then
+            fail "checkout left an auth extraheader configured"
+          fi
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= fetch --no-tags --no-recurse-submodules --depth=1 \
+            https://github.com/HungryBear3/herostorybooks-site.git "$BASELINE_SHA"
+          [ "$(git cat-file -t "$BASELINE_SHA")" = commit ] || fail "baseline commit not present"
+          [ "$(git cat-file -t "$CANDIDATE_SHA")" = commit ] || fail "candidate commit not present"
+          echo "baseline tree:  $(git rev-parse "$BASELINE_SHA^{tree}")"
+          echo "candidate tree: $(git rev-parse "$CANDIDATE_SHA^{tree}")"
+
+      - name: Install bubblewrap (before any package code)
+        run: |
+          set -euo pipefail
+          sudo -n apt-get install -y --no-install-recommends bubblewrap \
+            || { sudo -n apt-get update && sudo -n apt-get install -y --no-install-recommends bubblewrap; }
+          bwrap --version
+          command -v setpriv timeout mountpoint >/dev/null
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.18.0'
+
+      - name: Prepare bounded storage, trusted controls and host decoy
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          GIB=$((1024 * 1024 * 1024)); MIB=$((1024 * 1024))
+          WORK_BYTES=$((7 * GIB)); LOG_BYTES=$((128 * MIB))
+
+          # ── Pinned Node ────────────────────────────────────────────────────
+          NODE_BIN="$(readlink -f "$(command -v node)")"
+          NODE_PREFIX="$(dirname "$(dirname "$NODE_BIN")")"
+          [ "$("$NODE_BIN" --version)" = v24.18.0 ] || fail "node is not v24.18.0"
+          case "$NODE_PREFIX" in
+            /opt/hostedtoolcache/node/24.18.0/*) ;;
+            *) fail "unexpected node prefix $NODE_PREFIX" ;;
+          esac
+          [ -x "$NODE_PREFIX/bin/npm" ] || fail "npm missing from pinned node"
+          echo "node $("$NODE_BIN" --version) npm $("$NODE_PREFIX/bin/npm" --version) at $NODE_PREFIX"
+
+          # ── Attributable footprint, measured before any package code ───────
+          checkout_bytes=$(du -sb "$GITHUB_WORKSPACE" | cut -f1)
+          node_bytes=$(du -sb "$NODE_PREFIX" | cut -f1)
+          reserve=$((384 * MIB))   # apt bubblewrap + slack
+          total=$((WORK_BYTES + LOG_BYTES + LOG_BYTES + checkout_bytes + node_bytes + reserve))
+          echo "footprint: work_image=$WORK_BYTES log_image=$LOG_BYTES artifact_copy<=$LOG_BYTES checkout=$checkout_bytes node=$node_bytes reserve=$reserve total=$total limit=$((10 * GIB))"
+          [ "$total" -le $((10 * GIB)) ] || fail "attributable storage would exceed 10 GiB"
+
+          # ── Hard-quota loop images ─────────────────────────────────────────
+          IMAGES="$RUNNER_TEMP/hsbq-images"
+          mkdir -m 0700 "$IMAGES"
+          avail=$(df -B1 --output=avail "$IMAGES" | tail -n 1 | tr -d ' ')
+          [ "$avail" -ge $((WORK_BYTES + LOG_BYTES + 2 * GIB)) ] || fail "insufficient free space for images ($avail)"
+          truncate -s "$WORK_BYTES" "$IMAGES/work.img"
+          truncate -s "$LOG_BYTES" "$IMAGES/logs.img"
+          /usr/sbin/mkfs.ext4 -q -F -m 0 -i 8192 "$IMAGES/work.img"
+          /usr/sbin/mkfs.ext4 -q -F -m 0 "$IMAGES/logs.img"
+          sudo -n install -d -o root -g root -m 0755 "$HSBQ" "$HSBQ/work" "$HSBQ/logs" "$HSBQ/ctl" \
+            "$HSBQ/ctl/etc-online" "$HSBQ/ctl/etc-offline" "$HSBQ/host"
+          sudo -n mount -o loop,nosuid,nodev,noatime "$IMAGES/work.img" "$HSBQ/work"
+          sudo -n mount -o loop,nosuid,nodev,noexec,noatime "$IMAGES/logs.img" "$HSBQ/logs"
+          sudo -n chown root:root "$HSBQ/work"
+          sudo -n chmod 0755 "$HSBQ/work"
+          sudo -n chown "$(id -u):$(id -g)" "$HSBQ/logs"
+          sudo -n chmod 0755 "$HSBQ/logs"
+          sudo -n install -d -o 23456 -g 23456 -m 0700 "$HSBQ/work/npm-cache"
+
+          # ── Synthetic /etc (no host identity, secrets or sockets) ──────────
+          for d in etc-online etc-offline; do
+            printf '%s\n' 'root:x:0:0:root:/nonexistent:/usr/sbin/nologin' \
+              'hsbq:x:23456:23456:hsbq:/work/home:/usr/sbin/nologin' \
+              'nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin' | sudo -n tee "$HSBQ/ctl/$d/passwd" >/dev/null
+            printf '%s\n' 'root:x:0:' 'hsbq:x:23456:' 'nogroup:x:65534:' | sudo -n tee "$HSBQ/ctl/$d/group" >/dev/null
+            printf '%s\n' '127.0.0.1 localhost hsbq' '::1 localhost ip6-localhost' | sudo -n tee "$HSBQ/ctl/$d/hosts" >/dev/null
+            printf '%s\n' 'passwd: files' 'group: files' 'hosts: files dns' | sudo -n tee "$HSBQ/ctl/$d/nsswitch.conf" >/dev/null
+            sudo -n cp /etc/ld.so.cache "$HSBQ/ctl/$d/ld.so.cache"
+          done
+          # DNS for the online dependency-fetch phase only.
+          grep -E '^(nameserver|search|options)[[:space:]]' /etc/resolv.conf | sudo -n tee "$HSBQ/ctl/etc-online/resolv.conf" >/dev/null
+
+          # ── Trusted in-sandbox wrapper (runs as uid 23456) ─────────────────
+          sudo -n tee "$HSBQ/ctl/wrapper.sh" >/dev/null <<'EOF'
+          #!/bin/sh
+          # Trusted, read-only. Proof goes to fd 3 only; fd 3 is closed before
+          # any package code runs, so package code cannot write the proof.
+          phase="$1"
+          shift
+          /opt/node/bin/node /ctl/probe.mjs parent "$phase" "$@" 1>&3 2>&3 || exit 97
+          exec 3>&-
+          case "$phase" in
+            prep) exec npm ci --ignore-scripts --no-audit --no-fund ;;
+            rebuild) exec npm rebuild --foreground-scripts ;;
+            build) exec npm run build ;;
+          esac
+          exit 96
+          EOF
+
+          # ── Trusted containment probe ──────────────────────────────────────
+          sudo -n tee "$HSBQ/ctl/probe.mjs" >/dev/null <<'EOF'
+          import fs from 'node:fs';
+          import net from 'node:net';
+          import os from 'node:os';
+          import dns from 'node:dns';
+          import { spawnSync } from 'node:child_process';
+          import { fileURLToPath } from 'node:url';
+
+          const SELF = fileURLToPath(import.meta.url);
+          const argv = process.argv.slice(2);
+          const [role, phase, hNet, hPid, hMnt, hIpc, hUts, hostIp, gateway, decoyPortRaw] = argv;
+          const decoyPort = Number(decoyPortRaw);
+          const offline = phase === 'rebuild' || phase === 'build';
+          const NS = ['net', 'pid', 'mnt', 'ipc', 'uts'];
+          const HOST = { net: hNet, pid: hPid, mnt: hMnt, ipc: hIpc, uts: hUts };
+          const REQUIRED_ENV = {
+            PATH: '/opt/node/bin:/usr/bin:/bin',
+            HOME: '/work/home',
+            TMPDIR: '/work/tmp',
+            NEXT_TELEMETRY_DISABLED: '1',
+            CI: '1',
+            HSB_ORDER_STORE_DIR: '/work/order-store',
+            HSB_BLOB_ACCESS_MODE: 'private',
+          };
+          const SHELL_NOISE = new Set(['PWD', 'OLDPWD', 'SHLVL', '_']);
+          const fails = [];
+          const lines = [];
+          function check(name, ok, detail) {
+            lines.push((ok ? 'CHECK ok   ' : 'CHECK FAIL ') + name + (detail ? ' [' + detail + ']' : ''));
+            if (!ok) fails.push(name);
+          }
+
+          function readNs() {
+            const o = {};
+            for (const n of NS) o[n] = fs.readlinkSync('/proc/self/ns/' + n);
+            return o;
+          }
+
+          function identity() {
+            const f = {};
+            for (const l of fs.readFileSync('/proc/self/status', 'utf8').split('\n')) {
+              const i = l.indexOf(':');
+              if (i > 0) f[l.slice(0, i)] = l.slice(i + 1).trim();
+            }
+            const all = (v, want) => typeof v === 'string' && v.split(/\s+/).every((x) => x === want) && v.split(/\s+/).length === 4;
+            check('uid 23456 (real/eff/saved/fs)', all(f.Uid, '23456'), f.Uid);
+            check('gid 23456 (real/eff/saved/fs)', all(f.Gid, '23456'), f.Gid);
+            check('no supplementary groups', f.Groups === '', f.Groups);
+            for (const k of ['CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb']) {
+              check(k + ' empty', /^0+$/.test(f[k] || ''), f[k]);
+            }
+            check('NoNewPrivs', f.NoNewPrivs === '1', f.NoNewPrivs);
+          }
+
+          function envCheck() {
+            for (const [k, v] of Object.entries(REQUIRED_ENV)) check('env ' + k, process.env[k] === v);
+            const extra = Object.keys(process.env).filter((k) => !(k in REQUIRED_ENV) && !SHELL_NOISE.has(k));
+            check('env has no other variables', extra.length === 0, extra.join(','));
+          }
+
+          function pathsCheck() {
+            for (const p of ['/home', '/root', '/run', '/var', '/sys', '/mnt', '/srv', '/media',
+              '/opt/hostedtoolcache', '/etc/shadow', '/etc/sudoers', '/etc/resolv.conf.host']) {
+              check('absent ' + p, !fs.existsSync(p));
+            }
+            check('/usr/local masked', fs.readdirSync('/usr/local').length === 0);
+            check('/etc/resolv.conf only online', fs.existsSync('/etc/resolv.conf') === !offline);
+          }
+
+          function nsCheck(mine) {
+            for (const n of NS) {
+              const h = HOST[n];
+              const valid = typeof h === 'string' && /^[a-z]+:\[[0-9]+\]$/.test(h);
+              if (n === 'net' && !offline) {
+                check('ns net shared (online fetch phase)', valid && mine.net === h, mine.net + ' host ' + h);
+              } else {
+                check('ns ' + n + ' differs from host', valid && mine[n] !== h, mine[n] + ' host ' + h);
+              }
+            }
+          }
+
+          function tryConnect(host, port) {
+            return new Promise((resolve) => {
+              let s;
+              try { s = net.connect({ host, port }); } catch (e) { resolve(e.code || 'THROW'); return; }
+              const t = setTimeout(() => { s.destroy(); resolve('TIMEOUT'); }, 4000);
+              s.once('connect', () => { clearTimeout(t); s.destroy(); resolve('CONNECTED'); });
+              s.once('error', (e) => { clearTimeout(t); resolve(e.code || 'ERR'); });
+            });
+          }
+
+          async function ownLoopback() {
+            const srv = net.createServer((c) => { c.end('pong'); });
+            await new Promise((resolve, reject) => { srv.once('error', reject); srv.listen(0, '127.0.0.1', resolve); });
+            const port = srv.address().port;
+            const got = await new Promise((resolve) => {
+              const s = net.connect({ host: '127.0.0.1', port });
+              let buf = '';
+              const t = setTimeout(() => { s.destroy(); resolve('TIMEOUT'); }, 4000);
+              s.on('data', (d) => { buf += d; });
+              s.once('end', () => { clearTimeout(t); resolve(buf); });
+              s.once('error', (e) => { clearTimeout(t); resolve(e.code || 'ERR'); });
+            });
+            srv.close();
+            return got;
+          }
+
+          async function netChecks() {
+            const ifs = Object.keys(os.networkInterfaces()).sort();
+            check('interfaces: lo only', ifs.length === 1 && ifs[0] === 'lo', ifs.join(','));
+            const dev = fs.readFileSync('/proc/net/dev', 'utf8').split('\n').slice(2)
+              .map((l) => l.split(':')[0].trim()).filter(Boolean);
+            check('/proc/net/dev: lo only', dev.length === 1 && dev[0] === 'lo', dev.join(','));
+            const routes = fs.readFileSync('/proc/net/route', 'utf8').split('\n').slice(1).filter((l) => l.trim());
+            check('ipv4 main table: no routes', routes.length === 0, String(routes.length));
+            if (fs.existsSync('/proc/net/ipv6_route')) {
+              const devs = fs.readFileSync('/proc/net/ipv6_route', 'utf8').split('\n').filter((l) => l.trim())
+                .map((l) => l.trim().split(/\s+/).pop());
+              check('ipv6 routes: lo only', devs.every((d) => d === 'lo'), [...new Set(devs)].join(','));
+            }
+            const echo = await ownLoopback();
+            check('own loopback 127.0.0.1 echo (positive)', echo === 'pong', echo);
+            const lo = await tryConnect('127.0.0.1', decoyPort);
+            check('host decoy via 127.0.0.1:' + decoyPort + ' refused (own loopback)', lo === 'ECONNREFUSED', lo);
+            const targets = [
+              [hostIp, decoyPort, 'host decoy via host IPv4'],
+              [gateway, 53, 'LAN gateway'],
+              ['168.63.129.16', 80, 'platform wireserver'],
+              ['169.254.169.254', 80, 'link-local metadata'],
+              ['1.1.1.1', 443, 'external'],
+              ['8.8.8.8', 53, 'external'],
+              ['140.82.112.3', 443, 'external'],
+            ];
+            for (const [h, p, label] of targets) {
+              const r = net.isIPv4(h || '') ? await tryConnect(h, p) : 'BAD_TARGET';
+              check(label + ' ' + h + ':' + p + ' ENETUNREACH', r === 'ENETUNREACH', r);
+            }
+            const r6 = await tryConnect('2001:4860:4860::8888', 443);
+            check('external IPv6 unreachable', r6 === 'ENETUNREACH' || r6 === 'EAFNOSUPPORT', r6);
+            const d = await new Promise((resolve) => {
+              const t = setTimeout(() => resolve('TIMEOUT'), 5000);
+              dns.lookup('registry.npmjs.org', (e) => { clearTimeout(t); resolve(e ? (e.code || 'ERR') : 'RESOLVED'); });
+            });
+            check('DNS refused without timeout', d !== 'RESOLVED' && d !== 'TIMEOUT', d);
+          }
+
+          async function core() {
+            try {
+              identity();
+              envCheck();
+              pathsCheck();
+              nsCheck(readNs());
+              if (offline) await netChecks();
+            } catch (e) {
+              check('probe exception', false, String(e && e.message).slice(0, 200));
+            }
+          }
+
+          await core();
+          if (role === 'child') {
+            process.stdout.write(JSON.stringify({ ok: fails.length === 0, ns: readNs(), fails }) + '\n');
+            process.exit(0);
+          }
+
+          const mine = readNs();
+          lines.push('NS ' + NS.map((n) => mine[n]).join(' '));
+          for (const l of fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').filter(Boolean)) {
+            const f = l.split(' ');
+            lines.push('MOUNT ' + f[4] + ' ' + f[5]);
+          }
+          const c = spawnSync(process.execPath, [SELF, 'child', ...argv.slice(1)], { encoding: 'utf8', timeout: 90000 });
+          let child = null;
+          try { child = JSON.parse(String(c.stdout).trim().split('\n').pop()); } catch { child = null; }
+          check('node descendant probe passed', !!child && child.ok === true,
+            child ? child.fails.join(',') : 'status=' + c.status);
+          check('node descendant inherits namespaces', !!child && NS.every((n) => child.ns[n] === mine[n]));
+          const s = spawnSync('/bin/sh', ['-c', 'for n in net pid mnt ipc uts; do readlink /proc/self/ns/$n; done'],
+            { encoding: 'utf8', timeout: 10000 });
+          const shNs = String(s.stdout).trim().split('\n');
+          check('shell descendant inherits namespaces', s.status === 0 && NS.every((n, i) => shNs[i] === mine[n]),
+            shNs.join(' '));
+          const ok = fails.length === 0;
+          lines.push((ok ? 'PROOF_OK ' : 'PROOF_FAIL ') + phase);
+          process.stdout.write(lines.join('\n') + '\n');
+          process.exit(ok ? 0 : 1);
+          EOF
+
+          # ── Trusted BUILD_ID reader (no-follow, bounded, regular file) ─────
+          sudo -n tee "$HSBQ/ctl/read-buildid.mjs" >/dev/null <<'EOF'
+          import fs from 'node:fs';
+          try {
+            const dir = fs.lstatSync('/work/src/.next');
+            if (!dir.isDirectory()) throw new Error('next_dir_not_directory');
+            const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+            const fd = fs.openSync('/work/src/.next/BUILD_ID', O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            const st = fs.fstatSync(fd);
+            if (!st.isFile()) throw new Error('not_regular_file');
+            if (st.size < 1 || st.size > 128) throw new Error('bad_size');
+            const buf = Buffer.alloc(129);
+            const n = fs.readSync(fd, buf, 0, 129, 0);
+            fs.closeSync(fd);
+            const v = buf.subarray(0, n).toString('latin1');
+            if (!/^[A-Za-z0-9_-]{1,64}$/.test(v)) throw new Error('bad_content');
+            process.stdout.write('BUILD_ID=' + v + '\n');
+          } catch (e) {
+            const why = String((e && (e.code || e.message)) || 'error').replace(/[^A-Za-z0-9_]/g, '_').slice(0, 40);
+            process.stdout.write('BUILD_ID_ABSENT=' + why + '\n');
+          }
+          EOF
+
+          # ── Host decoy service and its client check (host side, trusted) ───
+          sudo -n tee "$HSBQ/host/decoy.mjs" >/dev/null <<'EOF'
+          import net from 'node:net';
+          const [ip, port] = process.argv.slice(2);
+          for (const host of ['127.0.0.1', ip]) {
+            net.createServer((c) => { c.end('decoy'); })
+              .on('error', (e) => { console.error('decoy error ' + host + ' ' + e.code); process.exit(1); })
+              .listen(Number(port), host, () => console.log('decoy listening ' + host + ':' + port));
+          }
+          EOF
+          sudo -n tee "$HSBQ/host/host-check.mjs" >/dev/null <<'EOF'
+          import net from 'node:net';
+          const [host, port] = process.argv.slice(2);
+          const s = net.connect({ host, port: Number(port) });
+          let b = '';
+          const t = setTimeout(() => { console.log('DECOY_TIMEOUT ' + host); process.exit(1); }, 5000);
+          s.on('data', (d) => { b += d; });
+          s.on('end', () => { clearTimeout(t); const ok = b === 'decoy'; console.log((ok ? 'DECOY_OK ' : 'DECOY_BAD ') + host); process.exit(ok ? 0 : 1); });
+          s.on('error', (e) => { clearTimeout(t); console.log('DECOY_ERR ' + host + ' ' + e.code); process.exit(1); });
+          EOF
+
+          # ── Host-side tree driver (trusted, never mounted into a sandbox) ──
+          sudo -n tee "$HSBQ/host/run-tree.sh" >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          # Exit 0: tree result recorded (including an application failure).
+          # Non-zero: setup/containment/control failure -> the run stops.
+          set -euo pipefail
+          label="$1"; sha="$2"
+          HSBQ=/srv/hsbq
+          . "$HSBQ/host/config.sh"
+          W="$HSBQ/work/$label"
+          L="$HSBQ/logs/$label"
+          SUM="$HSBQ/logs/summary-$label.txt"
+          NODE="$NODE_PREFIX/bin/node"
+          : >"$SUM"
+          rec() { printf '%s=%s\n' "$1" "$2" >>"$SUM"; }
+          fail() { echo "::error::[$label] control failure: $1"; rec control_failure "$1"; exit 1; }
+          now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+          mkdir -m 0755 "$L"
+
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail bad_sha
+          [ "$(git -C "$GITHUB_WORKSPACE" cat-file -t "$sha")" = commit ] || fail sha_not_commit
+          rec label "$label"
+          rec source_sha "$sha"
+          rec source_tree "$(git -C "$GITHUB_WORKSPACE" rev-parse "$sha^{tree}")"
+          rec build_script "$(git -C "$GITHUB_WORKSPACE" show "$sha:package.json" \
+            | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>{s+=d;}).on("end",()=>{process.stdout.write(String(JSON.parse(s).scripts.build));});')"
+          rec started "$(now)"
+
+          [ ! -e "$W" ] || fail work_dir_exists
+          sudo -n install -d -o 23456 -g 23456 -m 0700 "$W" "$W/src" "$W/home" "$W/home/.npm" "$W/tmp" "$W/order-store"
+          git -C "$GITHUB_WORKSPACE" archive --format=tar "$sha" \
+            | sudo -n setpriv --reuid=23456 --regid=23456 --clear-groups -- tar -x -f - -C "$W/src" \
+            || fail source_export
+          sudo -n test -f "$W/src/package.json" || fail source_export_missing_package_json
+          sudo -n test ! -e "$W/src/.git" || fail source_export_contains_git
+
+          common=(--unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+            --die-with-parent --new-session --clearenv --hostname hsbq
+            --setenv PATH /opt/node/bin:/usr/bin:/bin
+            --setenv HOME /work/home
+            --setenv TMPDIR /work/tmp
+            --setenv NEXT_TELEMETRY_DISABLED 1
+            --setenv CI 1
+            --setenv HSB_ORDER_STORE_DIR /work/order-store
+            --setenv HSB_BLOB_ACCESS_MODE private
+            --ro-bind /usr /usr
+            --perms 0555 --tmpfs /usr/local
+            --symlink usr/bin /bin --symlink usr/sbin /sbin
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64
+            --ro-bind "$NODE_PREFIX" /opt/node
+            --ro-bind "$HSBQ/ctl" /ctl
+            --proc /proc --dev /dev)
+          nsargs=("$HOST_NS_NET" "$HOST_NS_PID" "$HOST_NS_MNT" "$HOST_NS_IPC" "$HOST_NS_UTS" "$HOST_IP" "$GATEWAY" "$DECOY_PORT")
+
+          # run_sb NETMODE(online|offline) WORKMODE(rw|ro) SECONDS PROOF_FILE CMD...
+          # bwrap/kernel errors surface as a missing proof -> control failure.
+          run_sb() {
+            local netmode="$1" workmode="$2" secs="$3" proof="$4"; shift 4
+            local args=("${common[@]}")
+            if [ "$netmode" = offline ]; then
+              args+=(--unshare-net --ro-bind "$HSBQ/ctl/etc-offline" /etc)
+            else
+              args+=(--ro-bind "$HSBQ/ctl/etc-online" /etc)
+            fi
+            if [ "$workmode" = rw ]; then
+              args+=(--bind "$W" /work --bind "$HSBQ/work/npm-cache" /work/home/.npm --bind "$W/tmp" /tmp)
+            else
+              args+=(--ro-bind "$W" /work --ro-bind "$W/tmp" /tmp)
+            fi
+            args+=(--chdir /work/src -- /usr/bin/setpriv --reuid=23456 --regid=23456 --clear-groups
+              --inh-caps=-all --bounding-set=-all --no-new-privs --)
+            sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -c \
+              'proof="$1"; secs="$2"; shift 2; exec 3>"$proof"; exec timeout -k 15 "$secs" /usr/bin/bwrap "$@"' \
+              hsbq-sandbox "$proof" "$secs" "${args[@]}" "$@"
+          }
+
+          decoy_check() {
+            "$NODE" "$HSBQ/host/host-check.mjs" 127.0.0.1 "$DECOY_PORT" >>"$L/decoy-check.txt" \
+              && "$NODE" "$HSBQ/host/host-check.mjs" "$HOST_IP" "$DECOY_PORT" >>"$L/decoy-check.txt" \
+              || fail host_decoy_not_listening
+          }
+
+          PHASE_RC=0
+          phase() {
+            local name="$1" netmode="$2" secs="$3" rc=0
+            echo "[$label] phase $name ($netmode, cap ${secs}s) started $(now)"
+            rec "${name}_started" "$(now)"
+            run_sb "$netmode" rw "$secs" "$L/$name.proof" /bin/sh /ctl/wrapper.sh "$name" "${nsargs[@]}" \
+              >"$L/$name.log" 2>&1 </dev/null || rc=$?
+            rec "${name}_finished" "$(now)"
+            [ -f "$L/$name.proof" ] && [ "$(tail -n 1 "$L/$name.proof")" = "PROOF_OK $name" ] \
+              || fail "${name}_containment_proof_missing_or_failed_rc_${rc}"
+            rec "${name}_proof" ok
+            rec "${name}_exit" "$rc"
+            [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] || rec "${name}_timed_out" "yes"
+            echo "[$label] phase $name exit $rc"
+            PHASE_RC=$rc
+          }
+
+          phase prep online 150
+          if [ "$PHASE_RC" -eq 0 ]; then
+            decoy_check
+            phase rebuild offline 60
+          else
+            rec rebuild_exit not_run
+          fi
+          if [ "$PHASE_RC" -eq 0 ]; then
+            decoy_check
+            phase build offline 270
+            rec npm_build_exit "$PHASE_RC"
+          else
+            rec build_exit not_run
+            rec npm_build_exit not_run
+          fi
+
+          rc=0
+          bid_raw="$(run_sb offline ro 30 /dev/null /opt/node/bin/node /ctl/read-buildid.mjs 2>/dev/null </dev/null | head -c 256)" || rc=$?
+          if [[ "$bid_raw" =~ ^BUILD_ID=([A-Za-z0-9_-]{1,64})$ ]]; then
+            rec build_id "${BASH_REMATCH[1]}"
+          elif [[ "$bid_raw" =~ ^BUILD_ID_ABSENT=([A-Za-z0-9_]{1,40})$ ]]; then
+            rec build_id "ABSENT(${BASH_REMATCH[1]})"
+          else
+            fail "build_id_reader_failed_rc_${rc}"
+          fi
+          rec work_used_before_release "$(df -B1 --output=used "$HSBQ/work" | tail -n 1 | tr -d ' ')"
+
+          # Release this tree (rm does not follow symlinks; one filesystem only).
+          sudo -n rm -rf --one-file-system "$W"
+          [ ! -e "$W" ] || fail release_incomplete
+          mountpoint -q "$HSBQ/work" || fail work_image_unmounted
+          mountpoint -q "$HSBQ/logs" || fail log_image_unmounted
+          rec work_used_after_release "$(df -B1 --output=used "$HSBQ/work" | tail -n 1 | tr -d ' ')"
+          rec logs_used "$(df -B1 --output=used "$HSBQ/logs" | tail -n 1 | tr -d ' ')"
+          rec images_allocated "$(du -B1 -c "$IMAGES/work.img" "$IMAGES/logs.img" | tail -n 1 | cut -f1)"
+          checkout_now=$(du -sb "$GITHUB_WORKSPACE" | cut -f1)
+          [ "$checkout_now" -le $((CHECKOUT_BYTES + 16 * 1024 * 1024)) ] || fail checkout_grew
+          rec finished "$(now)"
+          echo "[$label] recorded:"
+          sed 's/^/  /' "$SUM"
+          EOF
+
+          sudo -n chmod 0644 "$HSBQ/ctl/probe.mjs" "$HSBQ/ctl/read-buildid.mjs" \
+            "$HSBQ/host/decoy.mjs" "$HSBQ/host/host-check.mjs"
+          sudo -n chmod 0755 "$HSBQ/ctl/wrapper.sh" "$HSBQ/host/run-tree.sh"
+          sudo -n chmod -R a+rX,go-w "$HSBQ/ctl"
+
+          # ── Host reference values (read from /proc/self of the host shell) ─
+          HOST_IP="$(ip -4 -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')"
+          GATEWAY="$(ip -4 route show default | awk '{print $3; exit}')"
+          [[ "$HOST_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fail "no host IPv4"
+          [[ "$GATEWAY" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fail "no default gateway"
+          declare -A HNS
+          for n in net pid mnt ipc uts; do
+            v="$(readlink "/proc/self/ns/$n")"
+            [[ "$v" =~ ^${n}:\[[0-9]+\]$ ]] || fail "bad host ns $n"
+            HNS[$n]="$v"
+          done
+          {
+            printf 'NODE_PREFIX=%q\n' "$NODE_PREFIX"
+            printf 'IMAGES=%q\n' "$IMAGES"
+            printf 'CHECKOUT_BYTES=%q\n' "$checkout_bytes"
+            printf 'HOST_IP=%q\n' "$HOST_IP"
+            printf 'GATEWAY=%q\n' "$GATEWAY"
+            printf 'DECOY_PORT=%q\n' 47613
+            printf 'HOST_NS_NET=%q\n' "${HNS[net]}"
+            printf 'HOST_NS_PID=%q\n' "${HNS[pid]}"
+            printf 'HOST_NS_MNT=%q\n' "${HNS[mnt]}"
+            printf 'HOST_NS_IPC=%q\n' "${HNS[ipc]}"
+            printf 'HOST_NS_UTS=%q\n' "${HNS[uts]}"
+          } | sudo -n tee "$HSBQ/host/config.sh" >/dev/null
+          sudo -n chmod 0644 "$HSBQ/host/config.sh"
+
+          # ── Start and verify the host decoy before any namespace probe ─────
+          nohup "$NODE_BIN" "$HSBQ/host/decoy.mjs" "$HOST_IP" 47613 >"$HSBQ/logs/decoy.log" 2>&1 &
+          echo $! >"$HSBQ/logs/decoy.pid"
+          up=0
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if "$NODE_BIN" "$HSBQ/host/host-check.mjs" 127.0.0.1 47613 \
+              && "$NODE_BIN" "$HSBQ/host/host-check.mjs" "$HOST_IP" 47613; then up=1; break; fi
+            sleep 0.5
+          done
+          [ "$up" = 1 ] || fail "host decoy did not start"
+          echo "host ip=$HOST_IP gateway=$GATEWAY ns=${HNS[net]} ${HNS[pid]} ${HNS[mnt]} ${HNS[ipc]} ${HNS[uts]}"
+          df -B1 "$HSBQ/work" "$HSBQ/logs"
+
+      - name: Baseline build (application failure is recorded; run continues)
+        timeout-minutes: 9
+        run: bash "$HSBQ/host/run-tree.sh" baseline "$BASELINE_SHA"
+
+      - name: Candidate build
+        timeout-minutes: 9
+        run: bash "$HSBQ/host/run-tree.sh" candidate "$CANDIDATE_SHA"
+
+      - name: Verdict
+        if: always()
+        run: |
+          set -uo pipefail
+          L="$HSBQ/logs"
+          {
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "ref=$GITHUB_REF"
+            echo "ref_sha=$GITHUB_SHA"
+            echo "baseline_sha=$BASELINE_SHA"
+          } >"$L/run.txt" 2>/dev/null || true
+          tok="hsbq-$(cat /proc/sys/kernel/random/uuid)"
+          echo "::stop-commands::$tok"
+          for t in baseline candidate; do
+            echo "===== $t summary"
+            cat "$L/summary-$t.txt" 2>/dev/null || echo "(missing)"
+            for p in prep rebuild build; do
+              f="$L/$t/$p.log"
+              if [ -f "$f" ]; then echo "----- $t/$p.log (last 40 lines)"; tail -n 40 "$f"; fi
+            done
+          done
+          echo "::$tok::"
+          cat "$L/run.txt" 2>/dev/null || true
+          ok=1
+          for t in baseline candidate; do
+            s="$L/summary-$t.txt"
+            [ -f "$s" ] || { ok=0; continue; }
+            grep -qx 'npm_build_exit=0' "$s" || ok=0
+            grep -Eqx 'build_id=[A-Za-z0-9_-]{1,64}' "$s" || ok=0
+            if grep -q '^control_failure=' "$s"; then ok=0; fi
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::qualification not satisfied: both builds must exit 0 with a BUILD_ID (see summaries)"
+            exit 1
+          fi
+          echo "both builds exited 0 with a BUILD_ID"
+
+      - name: Stage safe logs (logs, proofs, summaries only)
+        if: always()
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hsbq-artifact"
+          mkdir -m 0700 "$out"
+          if mountpoint -q "$HSBQ/logs"; then
+            tar -C "$HSBQ/logs" --exclude=./lost+found --exclude=./decoy.pid -cf - . | tar -C "$out" -xf -
+          fi
+          du -sb "$out"
+
+      - name: Upload safe logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hosted-build-qualification-${{ github.run_id }}
+          path: ${{ runner.temp }}/hsbq-artifact/
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Stop host decoy
+        if: always()
+        run: |
+          if [ -f "$HSBQ/logs/decoy.pid" ]; then kill "$(cat "$HSBQ/logs/decoy.pid")" 2>/dev/null || true; fi

@@ -556,7 +556,7 @@ test('default proof uploader creates nested immutable local paths', async () => 
       buildPdf: async () => Buffer.from('%PDF-1.4 nested path'),
       uploadArtifact: fulfillmentDefaultUploadArtifact,
     }));
-    assert.equal(built.ok, true, built.ok ? undefined : built.error);
+    assert.equal(built.ok, true, built.ok === false ? built.error : undefined);
     if (!built.ok) return;
     assert.equal(
       existsSync(path.join(cwd, '.data', 'artifacts', orderId, 'proofs', `${built.proofVersion}.pdf`)),

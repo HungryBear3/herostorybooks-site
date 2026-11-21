@@ -657,7 +657,7 @@ export async function verifyUploadedArtifact(
     args.batch,
   );
   const result = outcome.results[0]!;
-  if (!result.ok) throw producerError(result.error);
+  if (result.ok === false) throw producerError(result.error);
   if (mediaType(result.value.contentType) !== 'application/pdf') terminal('artifact_mime_mismatch');
   if (result.value.bytes.byteLength !== args.bytes.byteLength || sha256Hex(result.value.bytes) !== expectedSha) {
     throw new Error('artifact_readback_mismatch');
@@ -983,7 +983,7 @@ export async function readReleaseArtifactEvidence(args: ReadReleaseArtifactEvide
     startedAtMs = outcome.startedAtMs;
     items = targets.map((target, index): ReleaseEvidenceItem => {
       const result = outcome.results[index]!;
-      if (!result.ok) {
+      if (result.ok === false) {
         const code = result.error instanceof ArtifactReadError ? result.error.code : 'artifact_unreadable';
         return refused(target, code);
       }
