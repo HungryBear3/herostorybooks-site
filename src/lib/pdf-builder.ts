@@ -629,6 +629,44 @@ async function fetchImageBuffer(url: string): Promise<ArrayBuffer | null> {
   }
 }
 
+// ── SC1 strict image inputs ────────────────────────────────────────────────────
+
+/** SC1 strict renderer options: slot i is rendered from frozenImageBuffers[i]. */
+export interface StrictImageInputOptions {
+  frozenImageBuffers?: Buffer[];
+  strictImageInputs?: true;
+}
+
+const RENDER_EMBED_FAILED = 'sc1_terminal:render_embed_failed';
+
+/**
+ * Strict mode: exactly one owned frozen buffer per URL slot ([cover, page 0 ..
+ * page n-1]); never fetches; copies each buffer so the caller's bytes are never
+ * mutated (the caller re-hashes them after the render).
+ */
+function strictImageBuffers(
+  story: StoryContent,
+  imageUrls: (string | null)[],
+  options: StrictImageInputOptions & { backCoverUrl?: string | null },
+): ArrayBuffer[] {
+  const frozen = options.frozenImageBuffers;
+  if (
+    !Array.isArray(frozen) ||
+    frozen.length !== imageUrls.length ||
+    imageUrls.length !== story.pages.length + 1 ||
+    imageUrls.some((url) => typeof url !== 'string' || url.length === 0) ||
+    frozen.some((buffer) => !Buffer.isBuffer(buffer) || buffer.byteLength === 0)
+  ) {
+    throw new Error('sc1_terminal:render_input_missing');
+  }
+  if (options.backCoverUrl) throw new Error('sc1_terminal:render_input_unbound');
+  return frozen.map((buffer) => {
+    const copy = new ArrayBuffer(buffer.byteLength);
+    new Uint8Array(copy).set(buffer);
+    return copy;
+  });
+}
+
 // ── Cover page ─────────────────────────────────────────────────────────────────
 
 function drawCover(
@@ -636,6 +674,7 @@ function drawCover(
   story: StoryContent,
   order: OrderRecord,
   coverImageBuffer: ArrayBuffer | null,
+  strict = false,
 ) {
   if (coverImageBuffer) {
     doc.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT).fill(FOREST);
@@ -647,7 +686,10 @@ function drawCover(
         align: 'center',
         valign: 'center',
       });
-    } catch { /* skip broken image */ }
+    } catch {
+      if (strict) throw new Error(RENDER_EMBED_FAILED);
+      /* skip broken image */
+    }
 
     // Keep cover title/personalization as live PDF text, but remove the old
     // rounded plaque so the illustration/character remains unobstructed.
@@ -935,6 +977,7 @@ function drawStoryPage(
   layoutVersion?: LayoutVersion | null,
   pageIndex?: number,
   cardOverride?: ProofCardOverride | null,
+  strict = false,
 ) {
   const layout = getPictureBookStoryLayout('proof', textLayout, layoutVersion, pageIndex);
   doc.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT).fill(CREAM);
@@ -949,6 +992,7 @@ function drawStoryPage(
         valign: 'center',
       });
     } catch {
+      if (strict) throw new Error(RENDER_EMBED_FAILED);
       doc.rect(layout.imageX, layout.imageY, layout.imageWidth, layout.imageHeight).fill('#E5E7EB');
     }
   } else {
@@ -1128,13 +1172,17 @@ export async function buildPdf(
   story: StoryContent,
   order: OrderRecord,
   imageUrls: (string | null)[],
-  options: BuildPdfOptions = {},
+  options: BuildPdfOptions & StrictImageInputOptions = {},
 ): Promise<Buffer> {
-  // Fetch all images in parallel (gracefully skip failures)
-  const imageBuffers = await Promise.all(
-    imageUrls.map(url => (url ? fetchImageBuffer(url) : Promise.resolve(null))),
-  );
-  const backCoverBuffer = options.backCoverUrl ? await fetchImageBuffer(options.backCoverUrl) : null;
+  const strict = options.strictImageInputs === true;
+  // Strict (SC1): frozen owned buffers only, never a fetch. Otherwise fetch all
+  // images in parallel (gracefully skip failures).
+  const imageBuffers: (ArrayBuffer | null)[] = strict
+    ? strictImageBuffers(story, imageUrls, options)
+    : await Promise.all(
+      imageUrls.map(url => (url ? fetchImageBuffer(url) : Promise.resolve(null))),
+    );
+  const backCoverBuffer = !strict && options.backCoverUrl ? await fetchImageBuffer(options.backCoverUrl) : null;
 
   const minimumTotalPages = getMinimumTotalPages(order.bookFormat);
   const frontMatter = buildFrontMatterPages(story, order);
@@ -1191,7 +1239,7 @@ export async function buildPdf(
 
     // Cover
     doc.addPage();
-    drawCover(doc, story, order, imageBuffers[0] ?? null);
+    drawCover(doc, story, order, imageBuffers[0] ?? null, strict);
 
     let renderedPageNumber = 1;
 
@@ -1203,7 +1251,7 @@ export async function buildPdf(
     // Story pages
     story.pages.forEach((page, i) => {
       doc.addPage();
-      drawStoryPage(doc, renderedPageNumber, page.sceneTitle, page.story, imageBuffers[i + 1] ?? null, page.textLayout, order.layoutVersion, i, page.proofCardOverride ?? null);
+      drawStoryPage(doc, renderedPageNumber, page.sceneTitle, page.story, imageBuffers[i + 1] ?? null, page.textLayout, order.layoutVersion, i, page.proofCardOverride ?? null, strict);
       renderedPageNumber += 1;
     });
 
@@ -1247,10 +1295,14 @@ export async function buildPrintInteriorPdf(
   story: StoryContent,
   order: OrderRecord,
   imageUrls: (string | null)[],
+  options: StrictImageInputOptions = {},
 ): Promise<Buffer> {
-  const imageBuffers = await Promise.all(
-    imageUrls.map(url => (url ? fetchImageBuffer(url) : Promise.resolve(null))),
-  );
+  const strict = options.strictImageInputs === true;
+  const imageBuffers: (ArrayBuffer | null)[] = strict
+    ? strictImageBuffers(story, imageUrls, options)
+    : await Promise.all(
+      imageUrls.map(url => (url ? fetchImageBuffer(url) : Promise.resolve(null))),
+    );
 
   const fillerCount = getPrintFillerPageCount(story, order);
   const fillerPages = fillerCount > 0 ? buildKeepsakePages(story, order, fillerCount) : [];
@@ -1329,6 +1381,7 @@ export async function buildPrintInteriorPdf(
             valign: 'center',
           });
         } catch {
+          if (strict) throw new Error(RENDER_EMBED_FAILED);
           doc.rect(layout.imageX, layout.imageY, layout.imageWidth, layout.imageHeight).fill('#E5E7EB');
         }
       } else {

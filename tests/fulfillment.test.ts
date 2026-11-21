@@ -15,7 +15,7 @@ import {
 import { createOrderRecord, persistOrder, getOrder, updateFulfillmentState } from '../src/lib/orders.ts';
 import type { OrderRecord } from '../src/lib/orders.ts';
 import type { StoryContent } from '../src/lib/fulfillment-types.ts';
-import { padPageSet } from './support/full-page-set.ts';
+import { createSc1Fixture, padPageSet, sc1BindSeed, withSc1Bytes } from './support/full-page-set.ts';
 
 // ── Shared test fixtures ──────────────────────────────────────────────────────
 
@@ -41,7 +41,9 @@ const MOCK_STORY: StoryContent = {
 
 const MOCK_PDF = Buffer.from('%PDF-1.4 mock');
 
-const PASS_DEPS: FulfillmentDeps = {
+// SC1: byte-backed image reads and upload readback (owned in-memory reader).
+const PASS_FIXTURE = createSc1Fixture();
+const PASS_DEPS: FulfillmentDeps = withSc1Bytes<FulfillmentDeps>({
   generateStory: async () => MOCK_STORY,
   generateImages: async (prompts) => prompts.map((_, index) => `https://cdn.example.com/page-${index + 1}.jpg`),
   buildPdf: async () => MOCK_PDF,
@@ -52,7 +54,7 @@ const PASS_DEPS: FulfillmentDeps = {
   submitPrint: async () => ({ jobId: 'lulu-job-001' }),
   sleep: async () => {},
   getBaseUrl: () => 'https://test.herostorybooks.com',
-};
+}, PASS_FIXTURE);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -354,7 +356,11 @@ test('print order cannot enter print_in_production without proof approval', asyn
 test('valid token approves proof, creates cover artifact, and triggers print production', async () => {
   const dir = makeTmpDir();
   try {
-    const order = await makeOrder({
+    const draft: OrderRecord = {
+      ...createOrderRecord(
+        { childName: 'Luna', bookFormat: 'digital', email: 'luna@example.com' },
+        { id: `ord_${Math.random().toString(36).slice(2, 10)}`, now: '2026-04-23T10:00:00Z', fulfillmentMode: 'auto' },
+      ),
       paymentStatus: 'paid',
       bookFormat: 'classic',
       fulfillmentStatus: 'proof_ready',
@@ -372,15 +378,19 @@ test('valid token approves proof, creates cover artifact, and triggers print pro
       proofVersion: 'proof-v1',
       proofReviewedAt: '2026-04-23T10:00:00Z',
       proofReviewedVersion: 'proof-v1',
-    }, dir);
+    };
 
-    // Persist the identity of the exact approved/acknowledged source. The print
-    // release gate must reject stale or partial fixtures rather than treating a
-    // valid capability token as whole-book approval.
-    await persistOrder({
-      ...order,
-      proofSourceFingerprint: proofSourceFingerprint(order),
-    });
+    // Persist the identity of the exact approved/acknowledged source in ONE
+    // create. The print release gate must reject stale or partial fixtures
+    // rather than treating a valid capability token as whole-book approval.
+    // SC1: the seeded proof is byte-bound (synthetic binding, labelled) with
+    // acknowledgment and whole-book digests; its bytes are served by the same
+    // owned reader PASS_DEPS uses for E1/E2.
+    const order = sc1BindSeed(
+      { ...draft, proofSourceFingerprint: proofSourceFingerprint(draft) },
+      { fixture: PASS_FIXTURE, acknowledged: true, approved: true },
+    );
+    await persistOrder(order);
 
     const result = await approvePrintProof(order.id, 'valid-token-abc', PASS_DEPS);
     assert.equal(result.ok, true, result.error);

@@ -2,6 +2,7 @@ import { normalizeShippingContact, shippingService, shippingFailure, type Shippi
 import { readOrderInitialShipping, sha256, type InitialShippingProviderQualificationV1 } from './initial-shipping-contract.ts';
 import { submitAuthorizedExpedited, type ExpeditedDispatchAuthorization } from './initial-shipping-dispatch.ts';
 import type { OrderRecord } from './orders.ts';
+import { TOKEN_MIN_REMAINING_MS } from './artifact-byte-binding.ts';
 import { normalizeDeliveryPhone, requirePrintDeliveryContact } from './print-delivery-contact.ts';
 import {
   luluCostCalculationToQuote,
@@ -189,7 +190,9 @@ export async function prepareExpeditedPrintTransport(provider: InitialShippingPr
         'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': LULU_USER_AGENT }, body: 'grant_type=client_credentials' });
     const raw = await shippingJson(result) as Record<string, unknown>;
     if (typeof raw.access_token !== 'string' || !/^[A-Za-z0-9._~-]{1,16384}$/.test(raw.access_token) ||
-      !Number.isSafeInteger(raw.expires_in) || (raw.expires_in as number) < 1) throw new Error();
+      !Number.isSafeInteger(raw.expires_in) || (raw.expires_in as number) < 1 ||
+      // SC1: a token that cannot outlive the evidence/fence window is refused.
+      (raw.expires_in as number) * 1000 <= TOKEN_MIN_REMAINING_MS) throw new Error();
     accessToken = raw.access_token;
   } catch { throw new Error('shipping_dispatch_auth_unavailable'); }
   return async body => {
@@ -237,6 +240,31 @@ export async function submitPrintJob(
     throw new Error(status ? `Lulu auth failed ${status}` : 'Lulu auth unavailable');
   }
 
+  const body = standardPrintJobBody(order, artifacts, contact);
+
+  let res: Response;
+  try {
+    res = await _fetch(`${getBaseUrl()}/print-jobs/`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': LULU_USER_AGENT,
+      },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('Lulu print-job transport failed');
+  }
+  return readPrintJobResponse(res);
+}
+
+/** Exact standard-lane print-job body (shared by the direct and prepared transports). */
+function standardPrintJobBody(
+  order: OrderRecord,
+  artifacts: PrintArtifactBundle,
+  contact: ReturnType<typeof requirePrintDeliveryContact>,
+): Record<string, unknown> {
   const body: Record<string, unknown> = {
     external_id: order.id,
     contact_email: process.env.HSB_SUPPORT_EMAIL || process.env.EMAIL_FROM || order.email,
@@ -270,22 +298,11 @@ export async function submitPrintJob(
     country_code: shippingAddress.country,
     phone_number: contact.phone,
   };
+  return body;
+}
 
-  let res: Response;
-  try {
-    res = await _fetch(`${getBaseUrl()}/print-jobs/`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-        'User-Agent': LULU_USER_AGENT,
-      },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    throw new Error('Lulu print-job transport failed');
-  }
-
+/** Existing response handling and safe strings, shared by both standard transports. */
+async function readPrintJobResponse(res: Response): Promise<LuluJobResult> {
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
     const status = /^[1-5]\d\d$/.test(String(res.status)) ? String(res.status) : 'unknown';
@@ -314,6 +331,88 @@ export async function submitPrintJob(
     ...(data.estimated_shipping_dates?.earliest
       ? { estimatedShipDate: data.estimated_shipping_dates.earliest }
       : {}),
+  };
+}
+
+/**
+ * SC1 prepared standard transport. Everything slow happens here, before the
+ * canonical attempt fence: credential presence, endpoint and fetch capture,
+ * artifact/contact pre-validation and the token. A cached token is reused only
+ * while more than TOKEN_MIN_REMAINING_MS remains; otherwise exactly one fresh
+ * request is made, and a fresh token within the margin is refused. The returned
+ * function derives the whole body synchronously from the FENCED record; its
+ * only await is the POST.
+ */
+export async function prepareStandardPrintTransport(
+  order: OrderRecord,
+  deps: LuluDeps = {},
+): Promise<(fencedOrder: OrderRecord) => Promise<LuluJobResult>> {
+  const clientKey = process.env.LULU_CLIENT_KEY;
+  const clientSecret = process.env.LULU_CLIENT_SECRET;
+  if (!clientKey || !clientSecret) {
+    throw new Error('LULU_CLIENT_KEY and LULU_CLIENT_SECRET are required — configure the Lulu integration first.');
+  }
+  getPrintArtifacts(order);
+  requirePrintDeliveryContact(order.shippingAddress);
+  const base = getBaseUrl();
+  const _fetch = deps.fetch ?? globalThis.fetch;
+  let accessToken: string;
+  const now = Date.now();
+  if (_cache && _cache.expiresAt - now > TOKEN_MIN_REMAINING_MS) {
+    accessToken = _cache.accessToken;
+  } else {
+    let res: Response;
+    try {
+      res = await _fetch(`${new URL(base).origin}${TOKEN_PATH}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${Buffer.from(`${clientKey}:${clientSecret}`).toString('base64')}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': LULU_USER_AGENT,
+        },
+        body: 'grant_type=client_credentials',
+      });
+    } catch {
+      throw new Error('Lulu auth unavailable');
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      const status = /^[1-5]\d\d$/.test(String(res.status)) ? String(res.status) : null;
+      throw new Error(status ? `Lulu auth failed ${status}` : 'Lulu auth unavailable');
+    }
+    let data: { access_token?: unknown; expires_in?: unknown };
+    try {
+      data = await res.json() as typeof data;
+    } catch {
+      throw new Error('Lulu auth unavailable');
+    }
+    if (
+      typeof data.access_token !== 'string' || data.access_token.length === 0 ||
+      typeof data.expires_in !== 'number' || !Number.isFinite(data.expires_in) ||
+      data.expires_in * 1_000 <= TOKEN_MIN_REMAINING_MS
+    ) {
+      throw new Error('Lulu auth unavailable');
+    }
+    _cache = { accessToken: data.access_token, expiresAt: now + data.expires_in * 1_000 };
+    accessToken = data.access_token;
+  }
+  return async (fencedOrder: OrderRecord): Promise<LuluJobResult> => {
+    const body = standardPrintJobBody(fencedOrder, getPrintArtifacts(fencedOrder), requirePrintDeliveryContact(fencedOrder.shippingAddress));
+    let res: Response;
+    try {
+      res = await _fetch(`${base}/print-jobs/`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': LULU_USER_AGENT,
+        },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw new Error('Lulu print-job transport failed');
+    }
+    return readPrintJobResponse(res);
   };
 }
 

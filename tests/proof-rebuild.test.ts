@@ -6,9 +6,9 @@ import path from 'node:path';
 
 import { createOrderRecord, persistOrder, getOrder, withOrderTransaction } from '../src/lib/orders.ts';
 import type { OrderRecord, PageArtifact } from '../src/lib/orders.ts';
-import { proofSourceFingerprint, rebuildProofFromPageArtifacts } from '../src/lib/fulfillment.ts';
+import { proofSourceFingerprint, rebuildProofFromPageArtifacts, type FulfillmentDeps } from '../src/lib/fulfillment.ts';
 import { isValidPageTextLayout } from '../src/lib/fulfillment-types.ts';
-import { padPageSet } from './support/full-page-set.ts';
+import { padPageSet, withSc1Bytes } from './support/full-page-set.ts';
 
 function makeTmp() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'hsb-rebuild-'));
@@ -64,13 +64,13 @@ test('rebuildProofFromPageArtifacts: passes accepted/current URLs to PDF builder
     await persistOrder(order);
 
     let capturedUrls: (string | null)[] = [];
-    const result = await rebuildProofFromPageArtifacts('ord_rebuild', {
+    const result = await rebuildProofFromPageArtifacts('ord_rebuild', withSc1Bytes<FulfillmentDeps>({
       buildPdf: async (_story, _order, urls) => {
         capturedUrls = urls;
-        return Buffer.from('%PDF rebuilt');
+        return Buffer.from('%PDF-1.4 rebuilt');
       },
       uploadArtifact: async (orderId, _buffer, filename) => `https://cdn.example.com/${orderId}/${filename}`,
-    });
+    }));
     assert.equal(result.ok, true);
     // PDF builder receives [coverUrl, ...page urls]; first slot is the cover (page 0)
     assert.deepEqual(capturedUrls.slice(0, 4), [
@@ -116,14 +116,14 @@ test('rebuildProofFromPageArtifacts: migrates legacy page metadata and persists 
     });
 
     let renderedLayoutsAreValid = false;
-    const result = await rebuildProofFromPageArtifacts(base.id, {
+    const result = await rebuildProofFromPageArtifacts(base.id, withSc1Bytes<FulfillmentDeps>({
       buildPdf: async (story) => {
         renderedLayoutsAreValid = story.pages.every((page) => isValidPageTextLayout(page.textLayout));
-        return Buffer.from('%PDF rebuilt modern');
+        return Buffer.from('%PDF-1.4 rebuilt modern');
       },
       uploadArtifact: async (orderId, _buffer, filename) =>
         `https://cdn.example.com/${orderId}/${filename}`,
-    });
+    }));
 
     assert.equal(result.ok, true, result.error);
     assert.equal(renderedLayoutsAreValid, true, 'the renderer must receive normalized metadata on every page');
@@ -146,7 +146,7 @@ test('rebuildProofFromPageArtifacts: discards a build when a render-affecting or
     );
     await persistOrder({ ...base, paymentStatus: 'paid', pageArtifacts: padPageSet([pageFixture(0)]) });
     let changed = false;
-    const result = await rebuildProofFromPageArtifacts(base.id, {
+    const result = await rebuildProofFromPageArtifacts(base.id, withSc1Bytes<FulfillmentDeps>({
       buildPdf: async () => {
         if (!changed) {
           changed = true;
@@ -155,11 +155,11 @@ test('rebuildProofFromPageArtifacts: discards a build when a render-affecting or
             result: undefined,
           }));
         }
-        return Buffer.from('%PDF stale rebuild');
+        return Buffer.from('%PDF-1.4 stale rebuild');
       },
       uploadArtifact: async (orderId, _buffer, filename) =>
         `https://cdn.example.com/${orderId}/${filename}`,
-    });
+    }));
     assert.equal(result.ok, false);
     assert.equal(result.error, 'proof_source_changed_during_rebuild');
     const after = await getOrder(base.id);

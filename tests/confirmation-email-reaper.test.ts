@@ -717,33 +717,72 @@ test('RP-15: the reconciliation module reaches no transport, sender, store or sw
   const allImports = [...source.matchAll(/^\s*(?:import|export)\b[^;]*?from\s+'([^']+)'/gm)].map((match) => match[1]);
   assert.equal(/\bimport\s*\(/.test(source), false, 'no dynamic import');
   assert.equal(/\brequire\s*\(/.test(source), false, 'no require');
+  // r4 S8 (sealed): the config module is reached only through the exact two
+  // flag resolvers below; every other forbidden specifier stays forbidden.
   for (const specifier of allImports) {
-    assert.doesNotMatch(specifier, /order-email|resend|confirmation-envelope-store|confirmation-envelope-config|@vercel\/blob|confirmation-email-sweep|confirmation-email-envelope/, specifier);
+    assert.doesNotMatch(specifier, /order-email|resend|confirmation-envelope-store|@vercel\/blob|confirmation-email-sweep|confirmation-email-envelope/, specifier);
   }
+  assert.equal(allImports.filter((specifier) => /confirmation-envelope-config/.test(specifier)).length, 1, 'one config statement');
   const runtime = importTable(source).filter((entry) => !entry.type);
   assert.deepEqual(runtime, [
     { specifier: 'node:crypto', type: false, bindings: ['createHash'] },
     { specifier: './admin-auth.ts', type: false, bindings: ['isAdminAuthedFromRequest'] },
     { specifier: './confirmation-email-delivery.ts', type: false, bindings: ['CONFIRMATION_EMAIL_CLAIM_KIND', 'classifyConfirmationEmailError'] },
     { specifier: './confirmation-email-dispatch.ts', type: false, bindings: ['CONFIRMATION_DISPATCH_DEADLINE_MS'] },
-    { specifier: './confirmation-email-state.ts', type: false, bindings: ['CONFIRMATION_EMAIL_STATES', 'appendConfirmationEmailAttempt', 'evaluateConfirmationEmailTransition'] },
-    { specifier: './confirmation-envelope-producer.ts', type: false, bindings: ['resolveConfirmationEnvelopeWriter'] },
+    {
+      specifier: './confirmation-email-state.ts',
+      type: false,
+      // importTable sorts bindings.
+      bindings: ['CONFIRMATION_EMAIL_STATES', 'appendConfirmationEmailAttempt', 'appendLedgerFact', 'evaluateConfirmationEmailTransition', 'ledgerAcceptanceIds', 'unsettledSubmitters'],
+    },
+    { specifier: './confirmation-envelope-config.ts', type: false, bindings: ['resolveConfirmationIntentFenceConfig', 'resolveConfirmationReconciliationCapability'] },
+    { specifier: './confirmation-envelope-producer.ts', type: false, bindings: ['resolveConfirmationEnvelopeWriter', 'resolveConfirmationFenceOrderIo'] },
     { specifier: ['./confirmation-envelope', 'ref.ts'].join('-'), type: false, bindings: ['CONFIRMATION_ENVELOPE_REF_ORDER_ID_RE', 'projectConfirmationEmailEnvelopeRefIfValid'] },
   ]);
   for (const forbidden of [
     'dispatchFrozenConfirmation', 'resolveFrozenDispatcher', 'sendOrderConfirmationEmail', 'sendWithFallback',
     'writer.store', '.store.', 'createConfirmationEnvelopeStore', 'evaluateConfirmationEmailSweepEligibility',
     'snapshotConfirmationEnvelope', 'deliverOrderConfirmationEmail', 'postTransportTransact', 'snapshotTransact',
-    'beforeTransport', 'confirmationEmailEnvelope:', '.confirmationEmailEnvelope;', 'process.env', 'fetch(',
+    'beforeTransport', 'confirmationEmailEnvelope:', '.confirmationEmailEnvelope;', 'fetch(', 'dispatchFrozenConfirmationRequest',
   ]) {
     assert.equal(source.includes(forbidden), false, `the reconciliation module names ${forbidden}`);
   }
+  // Exactly one whole-object environment default, inside resolveReconciliationGate;
+  // never a member read of the ambient environment.
+  assert.deepEqual([...source.matchAll(/process\.env/g)].length, 1, 'one process.env site');
+  assert.equal(/process\.env\s*(?:\.|\[)/.test(source), false, 'no process.env member read');
+  const gateBody = source.slice(source.indexOf('function resolveReconciliationGate('), source.indexOf('function hasOpenSubmitterIncident('));
+  assert.ok(gateBody.includes('const env = writer?.env ?? process.env;'), 'the one env default sits in resolveReconciliationGate');
   // Every commit goes through the guarded bound transaction.
   assert.ok(source.includes('gate.orderIo.guardedTransact'));
   // The reaper names T9 and nothing else from the worker/operator vocabulary.
   const reaper = source.slice(source.indexOf('export function decideConfirmationEmailReap'), source.indexOf('export async function runConfirmationEmailReaper'));
   assert.match(reaper, /event: 'deadline_elapsed', actor: 'reaper'/);
   assert.doesNotMatch(reaper, /'claim_released'|'worker'|'operator'|emailResendClaimId: null/);
+});
+
+test('r4 ET-10: a reaped intent with an unsettled submitter appends one unsettled_submitter incident; a settled one appends none', async () => {
+  await isolated(async () => {
+    const id = idOf('aa1');
+    const io = casOrderIo([intentOrder(id)]);
+    const { deps } = reaperDeps(io, DEADLINE_MS + 1);
+    assert.equal((await runConfirmationEmailReaper([intentOrder(id)], deps)).reaped, 1);
+    assert.deepEqual(io.recordOf(id).confirmationEmailDispatchLedger, [{
+      kind: 'incident', incidentId: ATTEMPT_ID, type: 'unsettled_submitter', attemptIds: [`legacy:${ATTEMPT_ID}`],
+      at: new Date(DEADLINE_MS + 1).toISOString(),
+    }]);
+
+    const id2 = idOf('aa2');
+    const facts = [
+      { kind: 'intent', attemptId: ATTEMPT_ID, claimId: CLAIM_ID, at: INTENT_AT, canonicalDigest: 'a'.repeat(64), path: 'frozen' },
+      { kind: 'settled', attemptId: ATTEMPT_ID, at: INTENT_AT, transport: 'refused_before_transport' },
+    ];
+    const settled = intentOrder(id2, { confirmationEmailDispatchLedger: facts });
+    const io2 = casOrderIo([settled]);
+    const { deps: deps2 } = reaperDeps(io2, DEADLINE_MS + 1);
+    assert.equal((await runConfirmationEmailReaper([settled], deps2)).reaped, 1);
+    assert.deepEqual(io2.recordOf(id2).confirmationEmailDispatchLedger, facts, 'a settled submitter opens no incident');
+  });
 });
 
 test('ISO: file end — no fetch, env restored', () => {

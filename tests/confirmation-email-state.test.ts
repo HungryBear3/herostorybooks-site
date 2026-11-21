@@ -41,6 +41,262 @@ import {
 } from '../src/lib/confirmation-email-delivery.ts';
 import { CONFIRMATION_EMAIL_SWEEP_ACTIVATION_PAID_AT } from '../src/lib/confirmation-email-sweep.ts';
 import type { OrderRecord, ReviewAuditEventType } from '../src/lib/orders.ts';
+import * as historyModel from '../src/lib/confirmation-email-state.ts';
+// The closed request-binding schema is internal S3 validation in orders.ts.
+import { isConfirmationRequestBinding } from '../src/lib/orders.ts';
+
+// ── T4 (history foundation): derived state edges and the ledger validator ──
+
+test('T4: PERMITTED_STATE_EDGES is derived from the model table, legacy targets and I-8 included', () => {
+  const table = Object.fromEntries(historyModel.PERMITTED_STATE_EDGES.map(([from, to]) => [String(from), [...to]]));
+  assert.deepEqual(table, {
+    // T1 committing legacy targets (NEVER_DISPATCHED -> SNAPSHOTTED via the
+    // producer, UNRESOLVED -> hold), T13, and the r3 PROPOSED ET-01 row.
+    // Parent disposition: LEGACY_ACCEPTED's ACCEPTED target is a NON-committing
+    // classification (the producer commits only SNAPSHOTTED or a hold), so
+    // persisted null -> ACCEPTED is not writable.
+    null: ['DISPATCH_INTENT_RECORDED', 'RECONCILIATION_REQUIRED', 'SNAPSHOTTED'],
+    SNAPSHOTTED: ['DISPATCH_INTENT_RECORDED', 'RECONCILIATION_REQUIRED'],
+    DISPATCH_INTENT_RECORDED: ['ACCEPTED', 'PROVABLY_PRE_DISPATCH_FAILED', 'RECONCILIATION_REQUIRED'],
+    ACCEPTED: [],
+    PROVABLY_PRE_DISPATCH_FAILED: ['DISPATCH_INTENT_RECORDED', 'RECONCILIATION_REQUIRED'],
+    // EOD-07 (-> PROVABLY_PRE_DISPATCH_FAILED) is not adopted, so it is absent.
+    RECONCILIATION_REQUIRED: ['OWNER_AUTHORIZED_RESEND_SENT', 'RECONCILED_ACCEPTED', 'SNAPSHOTTED'],
+    RECONCILED_ACCEPTED: [],
+    OWNER_AUTHORIZED_RESEND_SENT: [],
+  });
+});
+
+test('T4: terminal states have no outgoing edge and nothing ever returns to null', () => {
+  assert.deepEqual([...historyModel.CONFIRMATION_EMAIL_TERMINAL_STATES], ['ACCEPTED', 'RECONCILED_ACCEPTED', 'OWNER_AUTHORIZED_RESEND_SENT']);
+  for (const terminal of historyModel.CONFIRMATION_EMAIL_TERMINAL_STATES) {
+    for (const to of CONFIRMATION_EMAIL_STATES) {
+      assert.equal(historyModel.isPermittedConfirmationStateEdge(terminal, to), false, `${terminal} -> ${to}`);
+    }
+  }
+  for (const from of CONFIRMATION_EMAIL_STATES) {
+    assert.equal(historyModel.isPermittedConfirmationStateEdge(from, null), false, `${from} -> null`);
+    assert.equal(historyModel.isPermittedConfirmationStateEdge(from, from), false, `${from} -> itself is not a change`);
+  }
+});
+
+test('T4: the edge predicate refuses unknown, aliased and inherited inputs', () => {
+  for (const bad of ['none', '\u0000no-state', 'constructor', '__proto__', 'toString', '', 'accepted', 1, {}, undefined]) {
+    assert.equal(historyModel.isPermittedConfirmationStateEdge(bad, 'SNAPSHOTTED'), false, `from ${String(bad)}`);
+    assert.equal(historyModel.isPermittedConfirmationStateEdge(null, bad), false, `to ${String(bad)}`);
+  }
+  assert.equal(historyModel.isPermittedConfirmationStateEdge(null, 'SNAPSHOTTED'), true);
+  assert.equal(historyModel.isConfirmationEmailStateValue('ACCEPTED'), true);
+  assert.equal(historyModel.isConfirmationEmailStateValue('constructor'), false);
+});
+
+test('T4: the exported table is frozen data and cannot widen the predicate', () => {
+  assert.throws(() => { (historyModel.PERMITTED_STATE_EDGES as unknown as unknown[]).push([ 'ACCEPTED', ['SNAPSHOTTED'] ]); }, TypeError);
+  const acceptedRow = historyModel.PERMITTED_STATE_EDGES.find(([from]) => from === 'ACCEPTED')!;
+  assert.throws(() => { (acceptedRow[1] as unknown as string[]).push('SNAPSHOTTED'); }, TypeError);
+  assert.equal(historyModel.isPermittedConfirmationStateEdge('ACCEPTED', 'SNAPSHOTTED'), false);
+});
+
+test('T4: legacy classification is unchanged — LEGACY_ACCEPTED still resolves to ACCEPTED with no provider call', () => {
+  const decision = evaluateConfirmationEmailTransition({ from: null, event: 'claim_acquired', actor: 'worker', legacyClass: 'LEGACY_ACCEPTED' } as ConfirmationEmailTransitionInput);
+  assert.equal(decision.allowed, true);
+  assert.equal((decision as { to: string }).to, 'ACCEPTED');
+  assert.equal((decision as { permitsProviderCall: boolean }).permitsProviderCall, false);
+  // ...but it is not persisted write authority.
+  assert.equal(historyModel.isPermittedConfirmationStateEdge(null, 'ACCEPTED'), false);
+});
+
+// ── r4 S4: the three new model rows (ET-01 NO_STATE, ET-12, ET-21) ───────
+
+test('r4 ET-01: a stateless never-dispatched record may record dispatch intent; any other legacy class may not', () => {
+  const never = evaluateConfirmationEmailTransition({
+    from: null, event: 'dispatch_intent', actor: 'worker', legacyClass: 'LEGACY_NEVER_DISPATCHED', envelopeRequestPresent: true,
+  });
+  assert.deepEqual(never, {
+    allowed: true, to: 'DISPATCH_INTENT_RECORDED', holdReason: null,
+    permitsProviderCall: true, writesFirstDispatchIntent: true, releasesClaim: false,
+  });
+  for (const legacyClass of ['LEGACY_UNRESOLVED', 'LEGACY_ACCEPTED'] as const) {
+    const refused = evaluateConfirmationEmailTransition({ from: null, event: 'dispatch_intent', actor: 'worker', legacyClass, envelopeRequestPresent: true });
+    assert.equal(refused.allowed, false, legacyClass);
+  }
+  const unclassified = evaluateConfirmationEmailTransition({ from: null, event: 'dispatch_intent', actor: 'worker', envelopeRequestPresent: true });
+  assert.deepEqual(unclassified, { allowed: false, reason: 'legacy_class_required' });
+});
+
+test('r4 ET-12 / ET-21: a PPDF record is held on a binding mismatch or an exhausted budget, with no provider call', () => {
+  const mismatch = evaluateConfirmationEmailTransition({
+    from: 'PROVABLY_PRE_DISPATCH_FAILED', event: 'integrity_fence_failed', actor: 'worker', holdReason: 'digest_mismatch',
+  });
+  assert.deepEqual(mismatch, {
+    allowed: true, to: 'RECONCILIATION_REQUIRED', holdReason: 'digest_mismatch',
+    permitsProviderCall: false, writesFirstDispatchIntent: false, releasesClaim: false,
+  });
+  const exhausted = evaluateConfirmationEmailTransition({
+    from: 'PROVABLY_PRE_DISPATCH_FAILED', event: 'attempt_budget_exhausted' as ConfirmationEmailEvent, actor: 'worker',
+  });
+  assert.deepEqual(exhausted, {
+    allowed: true, to: 'RECONCILIATION_REQUIRED', holdReason: 'attempt_budget_exhausted',
+    permitsProviderCall: false, writesFirstDispatchIntent: false, releasesClaim: false,
+  });
+});
+
+test('r4 S4: unsettledSubmitters keeps the legacy:claim marker for a legacy_unresolved hold, and legacy:<attemptId> for a ledger-less intent', () => {
+  const settled = [
+    { kind: 'intent', attemptId: 'a1', claimId: 'c1', at: '2026-09-26T10:59:00.000Z', canonicalDigest: 'a'.repeat(64), path: 'fenced' },
+    { kind: 'settled', attemptId: 'a1', at: '2026-09-26T10:59:00.000Z', transport: 'not_submitted' },
+  ];
+  const record = (fields: Record<string, unknown>) => fields as unknown as OrderRecord;
+  const unsettled = historyModel.unsettledSubmitters;
+  assert.deepEqual(unsettled(record({ confirmationEmailState: 'RECONCILIATION_REQUIRED', confirmationEmailHoldReason: 'legacy_unresolved' })), ['legacy:claim']);
+  assert.deepEqual(unsettled(record({
+    confirmationEmailState: 'RECONCILIATION_REQUIRED', confirmationEmailHoldReason: 'legacy_unresolved', confirmationEmailDispatchLedger: settled,
+  })), ['legacy:claim'], 'settling every fact cannot settle an unknown legacy submission');
+  assert.deepEqual(unsettled(record({ confirmationEmailState: 'DISPATCH_INTENT_RECORDED', confirmationEmailAttemptId: 'a9' })), ['legacy:a9']);
+  assert.deepEqual(unsettled(record({ confirmationEmailState: 'RECONCILIATION_REQUIRED', confirmationEmailHoldReason: 'deadline_exceeded', confirmationEmailAttemptId: 'a1', confirmationEmailDispatchLedger: settled })), []);
+  assert.deepEqual(unsettled(record({ confirmationEmailState: 'DISPATCH_INTENT_RECORDED', confirmationEmailAttemptId: 'a1', confirmationEmailDispatchLedger: settled.slice(0, 1) })), ['a1']);
+  assert.deepEqual(unsettled(record({ confirmationEmailState: null })), []);
+  assert.deepEqual(unsettled(record({ confirmationEmailDispatchLedger: [{ kind: 'bogus' }] })), ['ledger:unreadable']);
+});
+
+// Closed ledger facts (STATE-MACHINE ledger.fact_kinds) — synthetic values only.
+const AT = '2026-09-26T10:59:00.000Z';
+const HEX_A = 'a'.repeat(64);
+const LEDGER = {
+  intent: { kind: 'intent', attemptId: 'a1', claimId: 'c1', at: AT, canonicalDigest: HEX_A, path: 'frozen' },
+  settled: { kind: 'settled', attemptId: 'a1', at: AT, transport: 'accepted', providerMessageId: 'msg-1' },
+  acceptance: { kind: 'acceptance', attemptId: 'a1', providerMessageId: 'msg-1', source: 'worker', at: AT },
+  operatorAcceptance: { kind: 'acceptance', attemptId: null, providerMessageId: 'msg-1', source: 'operator', at: AT },
+  incident: { kind: 'incident', incidentId: 'a1', type: 'unsettled_submitter', attemptIds: ['a1'], at: AT },
+  legacyIncident: { kind: 'incident', incidentId: 0, type: 'ledger_absent_legacy', attemptIds: [], at: AT },
+  incidentClosed: { kind: 'incident_closed', incidentId: 'a1', basis: 'all_submitters_settled', at: AT },
+} as const;
+
+test('T4 ledger: every closed kind validates, and only the five kinds exist', () => {
+  assert.deepEqual([...historyModel.CONFIRMATION_EMAIL_LEDGER_FACT_KINDS], ['intent', 'settled', 'acceptance', 'incident', 'incident_closed']);
+  for (const [label, fact] of Object.entries(LEDGER)) {
+    assert.equal(historyModel.isConfirmationLedgerFact(fact), true, label);
+  }
+  // Optional settled fields are optional, and only those.
+  assert.equal(historyModel.isConfirmationLedgerFact({ kind: 'settled', attemptId: 'a2', at: AT, transport: 'submit_threw' }), true);
+  assert.equal(historyModel.isConfirmationLedgerFact({ kind: 'settled', attemptId: 'a2', at: AT, transport: 'provider_error', statusCode: 500 }), true);
+});
+
+test('T4 ledger: unknown kinds, missing/extra fields, bad enums, non-canonical instants and private data refuse', () => {
+  const bad: Array<[string, unknown]> = [
+    ['unknown kind', { ...LEDGER.intent, kind: 'claim' }],
+    ['legacy key-only fact', { kind: 'intent', key: 'k1', at: AT }],
+    ['extra field', { ...LEDGER.intent, note: 'x' }],
+    ['request bytes', { ...LEDGER.intent, request: { to: ['x@example.invalid'] } }],
+    ['recipient', { ...LEDGER.acceptance, to: 'x@example.invalid' }],
+    ['missing claimId', (({ claimId: _c, ...rest }) => rest)(LEDGER.intent)],
+    ['bad path enum', { ...LEDGER.intent, path: 'ambient' }],
+    ['bad digest', { ...LEDGER.intent, canonicalDigest: 'A'.repeat(64) }],
+    ['bad transport', { ...LEDGER.settled, transport: 'sent' }],
+    ['non-integer status', { ...LEDGER.settled, statusCode: 2.5 }],
+    ['worker acceptance without attempt', { ...LEDGER.acceptance, attemptId: null }],
+    ['operator acceptance carrying an attempt', { ...LEDGER.operatorAcceptance, attemptId: 'a1' }],
+    ['bad source', { ...LEDGER.acceptance, source: 'reaper' }],
+    ['bad incident type', { ...LEDGER.incident, type: 'other' }],
+    ['non-string attemptIds', { ...LEDGER.incident, attemptIds: [1] }],
+    ['nested object in attemptIds', { ...LEDGER.incident, attemptIds: [{ id: 'a1' }] }],
+    ['bad basis', { ...LEDGER.incidentClosed, basis: 'operator' }],
+    ['non-canonical instant', { ...LEDGER.intent, at: '2026-09-26T10:59:00Z' }],
+    ['empty attemptId', { ...LEDGER.intent, attemptId: '' }],
+    ['array', [LEDGER.intent]],
+    ['null', null],
+    ['string', 'intent'],
+  ];
+  for (const [label, fact] of bad) assert.equal(historyModel.isConfirmationLedgerFact(fact), false, label);
+});
+
+test('T4 ledger: computed identity tuples follow append_rule exactly (no stored key)', () => {
+  const id = historyModel.confirmationLedgerFactIdentity;
+  assert.equal(id(LEDGER.intent), JSON.stringify(['intent', 'a1']));
+  assert.equal(id(LEDGER.settled), JSON.stringify(['settled', 'a1']));
+  assert.equal(id(LEDGER.acceptance), JSON.stringify(['acceptance', 'a1']));
+  assert.equal(id(LEDGER.operatorAcceptance), JSON.stringify(['acceptance', 'operator']));
+  assert.equal(id(LEDGER.incident), JSON.stringify(['incident', 'unsettled_submitter', 'a1']));
+  assert.equal(id(LEDGER.legacyIncident), JSON.stringify(['incident', 'ledger_absent_legacy', 'record']));
+  assert.equal(id(LEDGER.incidentClosed), JSON.stringify(['incident_closed', 'a1']));
+});
+
+test('T4 ledger: the pure append helper is idempotent on a canonical-equal identity and refuses a conflict', () => {
+  const append = historyModel.appendConfirmationLedgerFact;
+  const first = append([], LEDGER.intent);
+  assert.equal(first.ok, true);
+  const ledger = (first as { ledger: readonly unknown[] }).ledger;
+  assert.equal(ledger.length, 1);
+  assert.equal(Object.isFrozen(ledger), true);
+  // Canonical-equal (different key order) -> unchanged ledger, no growth.
+  const reordered = Object.fromEntries(Object.entries(LEDGER.intent).reverse());
+  const again = append(ledger, reordered);
+  assert.deepEqual(again, { ok: true, ledger, appended: false });
+  assert.equal((again as { ledger: unknown }).ledger, ledger, 'the same ledger, not a copy');
+  // Same identity, different content -> closed conflict, nothing appended.
+  assert.deepEqual(append(ledger, { ...LEDGER.intent, claimId: 'c2' }), { ok: false, reason: 'ledger_key_conflict' });
+  assert.deepEqual(append(ledger, { ...LEDGER.intent, kind: 'claim' }), { ok: false, reason: 'fact_shape' });
+  const grown = append(ledger, LEDGER.settled);
+  assert.equal(grown.ok && grown.appended, true);
+  assert.equal((grown as { ledger: readonly unknown[] }).ledger.length, 2);
+  assert.equal(ledger.length, 1, 'the input ledger is never mutated');
+});
+
+test('T4 ledger: the exact-candidate validator refuses raw duplicates, conflicts, bad facts and the 33rd fact', () => {
+  const v = historyModel.validateConfirmationLedgerAppend;
+  assert.equal(historyModel.CONFIRMATION_EMAIL_DISPATCH_LEDGER_LIMIT, 32);
+  assert.deepEqual(v([], []), { ok: true });
+  assert.deepEqual(v([LEDGER.intent], [LEDGER.settled, LEDGER.acceptance]), { ok: true });
+  // A physically duplicated equal entry is refused by the validator even
+  // though the pure helper would treat it as an idempotent no-op.
+  assert.deepEqual(v([LEDGER.intent], [LEDGER.intent]), { ok: false, reason: 'duplicate_fact' });
+  assert.deepEqual(v([], [LEDGER.settled, { ...LEDGER.settled }]), { ok: false, reason: 'duplicate_fact' });
+  assert.deepEqual(v([LEDGER.intent], [{ ...LEDGER.intent, claimId: 'c2' }]), { ok: false, reason: 'ledger_key_conflict' });
+  assert.deepEqual(v([], [{ ...LEDGER.intent, extra: 1 }]), { ok: false, reason: 'fact_shape' });
+  const prefix = Array.from({ length: 31 }, (_, i) => ({ ...LEDGER.intent, attemptId: `p${i}` }));
+  assert.deepEqual(v(prefix, [LEDGER.settled]), { ok: true });
+  assert.deepEqual(v(prefix, [LEDGER.settled, LEDGER.acceptance]), { ok: false, reason: 'ledger_cap' });
+  // A ledger whose prefix itself is not closed-valid is not a valid ledger.
+  assert.equal(historyModel.isValidConfirmationLedger([{ kind: 'intent', key: 'k1', at: AT }]), false);
+  assert.equal(historyModel.isValidConfirmationLedger([LEDGER.intent, LEDGER.intent]), false);
+  assert.equal(historyModel.isValidConfirmationLedger([LEDGER.intent, LEDGER.settled]), true);
+});
+
+const BINDING = {
+  schemaVersion: 1,
+  canonicalDigest: HEX_A,
+  canonicalBytes: 1234,
+  templateVersion: 'order-confirmation@t4',
+  accountLabel: 'hsb-test-prod-v1',
+  namespace: '',
+  idempotencyKey: 'synthetic-idem-1',
+  from: 'Synthetic <no-reply@example.invalid>',
+  recipientDigest: 'b'.repeat(64),
+} as const;
+
+test('T4 binding: the closed request-binding metadata schema (REQUEST-BINDING-CONTRACT)', () => {
+  const v = isConfirmationRequestBinding;
+  assert.equal(v(BINDING), true);
+  assert.equal('isConfirmationRequestBinding' in historyModel, false, 'binding validation is not an S4 state export');
+  assert.equal(v({ ...BINDING, namespace: 'preview-1' }), true);
+  const bad: Array<[string, unknown]> = [
+    ['raw recipient', { ...BINDING, recipient: 'x@example.invalid' }],
+    ['request bytes', { ...BINDING, request: { html: '<p>x</p>' } }],
+    ['body', { ...BINDING, body: 'x' }],
+    ['missing recipientDigest', (({ recipientDigest: _r, ...rest }) => rest)(BINDING)],
+    ['canonicalBytes as bytes', { ...BINDING, canonicalBytes: '{"a":1}' }],
+    ['canonicalBytes zero', { ...BINDING, canonicalBytes: 0 }],
+    ['canonicalBytes fractional', { ...BINDING, canonicalBytes: 1.5 }],
+    ['bad digest', { ...BINDING, canonicalDigest: 'z'.repeat(64) }],
+    ['bad recipient digest', { ...BINDING, recipientDigest: 'b'.repeat(63) }],
+    ['unknown schema', { ...BINDING, schemaVersion: 2 }],
+    ['nested object', { ...BINDING, from: { name: 'x' } }],
+    ['empty idempotency key', { ...BINDING, idempotencyKey: '' }],
+    ['array', [BINDING]],
+    ['null', null],
+  ];
+  for (const [label, value] of bad) assert.equal(v(value), false, label);
+});
 
 const STATE_SOURCE = readFileSync(
   new URL('../src/lib/confirmation-email-state.ts', import.meta.url),
@@ -63,6 +319,8 @@ const EVENTS: readonly ConfirmationEmailEvent[] = [
   'operator_bind_acceptance',
   'operator_prove_non_acceptance',
   'operator_authorized_resend',
+  // r4 ET-21.
+  'attempt_budget_exhausted',
 ];
 const FROM_STATES: readonly (ConfirmationEmailState | null)[] = [null, ...CONFIRMATION_EMAIL_STATES];
 
@@ -125,6 +383,10 @@ const ALLOWED_ROWS: ReadonlyArray<{
   { row: 'T13a', from: null, event: 'snapshot_refused', actor: 'worker', to: 'RECONCILIATION_REQUIRED', permitsProviderCall: false },
   { row: 'T13b', from: 'SNAPSHOTTED', event: 'snapshot_refused', actor: 'worker', to: 'RECONCILIATION_REQUIRED', permitsProviderCall: false },
   { row: 'F4/F5', from: 'DISPATCH_INTENT_RECORDED', event: 'integrity_fence_failed', actor: 'worker', to: 'RECONCILIATION_REQUIRED', permitsProviderCall: false },
+  // r4: ET-01 (the fenced first touch), ET-12 and ET-21 (PPDF holds).
+  { row: 'ET-01', from: null, event: 'dispatch_intent', actor: 'worker', to: 'DISPATCH_INTENT_RECORDED', permitsProviderCall: true },
+  { row: 'ET-12', from: 'PROVABLY_PRE_DISPATCH_FAILED', event: 'integrity_fence_failed', actor: 'worker', to: 'RECONCILIATION_REQUIRED', permitsProviderCall: false },
+  { row: 'ET-21', from: 'PROVABLY_PRE_DISPATCH_FAILED', event: 'attempt_budget_exhausted', actor: 'worker', to: 'RECONCILIATION_REQUIRED', permitsProviderCall: false },
   // I-5: a release is never a state change, from any state.
   ...FROM_STATES.map((from) => ({
     row: `I-5 release from ${from ?? 'none'}`,
@@ -170,11 +432,16 @@ test('S1: every transition outside the table is refused (exhaustive cross produc
     }
   }
 
+  // The transcription is the model's own vocabulary, not a subset of it.
+  assert.deepEqual([...EVENTS], [...CONFIRMATION_EMAIL_EVENTS]);
+  assert.deepEqual([...ACTORS], [...CONFIRMATION_EMAIL_ACTORS]);
+  assert.equal(FROM_STATES.length, CONFIRMATION_EMAIL_STATES.length + 1);
   assert.equal(checked, FROM_STATES.length * EVENTS.length * ACTORS.length);
-  assert.equal(checked, 312, 'the cross product must cover 8 states x 13 events x 3 actors');
+  assert.equal(checked, 336, 'the cross product must cover 8 states x 14 events x 3 actors (r4)');
+  assert.equal(ALLOWED_ROWS.length, 26, '18 transcribed rows plus 8 I-5 releases');
 });
 
-test('S1: exactly two transitions in the whole model authorize a provider call', () => {
+test('S1: exactly three transitions in the whole model authorize a provider call (r4 adds ET-01)', () => {
   const authorizing: string[] = [];
   for (const from of FROM_STATES) {
     for (const event of EVENTS) {
@@ -189,6 +456,7 @@ test('S1: exactly two transitions in the whole model authorize a provider call',
   assert.deepEqual(authorizing.sort(), [
     'PROVABLY_PRE_DISPATCH_FAILED|claim_acquired|worker',
     'SNAPSHOTTED|dispatch_intent|worker',
+    'none|dispatch_intent|worker',
   ]);
 });
 
@@ -320,7 +588,7 @@ test('S2: a recorded first dispatch intent can never be moved or cleared', () =>
   }
 });
 
-test('S2: only the two dispatch-authorizing transitions write the first intent', () => {
+test('S2: only the three dispatch-authorizing transitions (r4 adds ET-01) write the first intent', () => {
   const writers: string[] = [];
   for (const from of FROM_STATES) {
     for (const event of EVENTS) {
@@ -335,6 +603,7 @@ test('S2: only the two dispatch-authorizing transitions write the first intent',
   assert.deepEqual(writers.sort(), [
     'PROVABLY_PRE_DISPATCH_FAILED|claim_acquired|worker',
     'SNAPSHOTTED|dispatch_intent|worker',
+    'none|dispatch_intent|worker',
   ]);
 });
 
@@ -1039,7 +1308,7 @@ test('R2/P2-1: the legitimate first-touch rows are untouched by the validation',
   }
 });
 
-test('R2/P2-1: the table still admits exactly the 23 rows it admitted before', () => {
+test('R2/P2-1: the table admits exactly the 23 pre-r4 rows plus the three r4 rows (ET-01, ET-12, ET-21)', () => {
   let allowed = 0;
   for (const from of FROM_STATES) {
     for (const event of EVENTS) {
@@ -1050,7 +1319,9 @@ test('R2/P2-1: the table still admits exactly the 23 rows it admitted before', (
     }
   }
   assert.equal(allowed, ALLOWED_ROWS.length);
-  assert.equal(allowed, 23, 'the correction must not widen or narrow the accepted table');
+  assert.equal(allowed, 23 + 3, 'the correction must not widen or narrow the accepted table beyond the three r4 rows');
+  const r4Rows = ALLOWED_ROWS.filter((row) => row.row.startsWith('ET-')).map((row) => row.row);
+  assert.deepEqual(r4Rows, ['ET-01', 'ET-12', 'ET-21']);
 });
 
 // ── P2-2 — a present-but-invalid marker is not absence ──────────────────────

@@ -26,13 +26,22 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { padPageSet } from './support/full-page-set.ts';
+import {
+  createSc1Fixture,
+  padPageSet,
+  sc1BindSeed,
+  sc1ImageBytesFor,
+  sc1Pdf,
+  sc1ProofVersion,
+} from './support/full-page-set.ts';
 
 import { createOrderRecord, getOrder, persistOrder, withOrderTransaction } from '../src/lib/orders.ts';
 import type { OrderRecord, PageArtifact } from '../src/lib/orders.ts';
 import type { ImageProvider } from '../src/lib/image-provider-types.ts';
+import { buildProofArtifactBinding, sha256Hex } from '../src/lib/artifact-byte-binding.ts';
 import {
   buildProofArtifactFromPageArtifacts,
+  pageImageUrlsFromArtifacts,
   proofSourceFingerprint,
 } from '../src/lib/fulfillment.ts';
 import type { ProofBuildResult } from '../src/lib/fulfillment.ts';
@@ -140,23 +149,41 @@ const stubProvider: ImageProvider = {
   },
 };
 
-/** A well-formed build that reports the fingerprint of the CURRENT pages. */
+/** A well-formed build that reports the fingerprint of the CURRENT pages,
+ *  carrying a genuine SC1 byte binding over those pages (real PNG hashes). */
 function goodBuild(version: string, opts: { onStart?: () => void; wait?: Promise<void> } = {}) {
   let calls = 0;
+  const proofVersion = sc1ProofVersion(version);
   const fn = async (orderId: string): Promise<ProofBuildResult> => {
     calls += 1;
     const at = await getOrder(orderId);
     const sourceFingerprint = proofSourceFingerprint(at!);
+    const pageUrls = pageImageUrlsFromArtifacts(at!.pageArtifacts ?? []);
+    const renderInputs = [pageUrls[0] ?? null, ...pageUrls].map((url, slot) => {
+      const bytes = sc1ImageBytesFor(String(url));
+      return { slot, pageIndex: slot === 0 ? null : slot - 1, url: url as string, sha256: sha256Hex(bytes), bytes: bytes.byteLength };
+    });
+    const proofUrl = `https://example.invalid/orders/${orderId}/proofs/${proofVersion}.pdf`;
+    const binding = buildProofArtifactBinding({
+      producer: 'buildProofArtifactFromPageArtifacts',
+      proofVersion,
+      sourceFingerprint: sourceFingerprint!,
+      namespace: '',
+      renderInputs,
+      proof: { url: proofUrl, bytes: sc1Pdf(`proof ${orderId} ${proofVersion}`) },
+      interior: null,
+    });
     opts.onStart?.();
     if (opts.wait) await opts.wait;
-    return {
-      ok: true,
-      proofUrl: `https://example.invalid/orders/${orderId}/proofs/${version}.pdf`,
-      sourceFingerprint,
-      proofVersion: version,
-    };
+    return { ok: true, proofUrl, sourceFingerprint: sourceFingerprint!, proofVersion, binding };
   };
   return { fn, calls: () => calls };
+}
+
+/** Owned byte-backed builder deps: real PNG reads, recorded uploads, readback. */
+function sc1BuilderDeps() {
+  const fixture = createSc1Fixture();
+  return { fixture, readArtifactBytes: fixture.reader, uploadArtifact: fixture.uploadArtifact };
 }
 
 // ── 1 & 2: a "successful" build missing required fields fails closed ────────
@@ -238,6 +265,7 @@ test('REQ1/2: the builder itself validates its own output before claiming ok', a
     // An upload that yields an empty URL must produce ok:false, not ok:true
     // with a blank field.
     const res = await buildProofArtifactFromPageArtifacts(orderId, {
+      readArtifactBytes: createSc1Fixture().reader,
       buildPdf: async () => Buffer.from('%PDF-synthetic'),
       uploadArtifact: async () => '',
     });
@@ -268,15 +296,16 @@ test('guarded publication migrates current legacy metadata without overwriting r
     }));
 
     let renderedLayoutsAreValid = false;
+    const { readArtifactBytes, uploadArtifact } = sc1BuilderDeps();
     const built = await buildProofArtifactFromPageArtifacts(orderId, {
+      readArtifactBytes,
       buildPdf: async (story) => {
         renderedLayoutsAreValid = story.pages.every((storyPage) => isValidPageTextLayout(storyPage.textLayout));
-        return Buffer.from('%PDF guarded modern');
+        return Buffer.from('%PDF-1.4 guarded modern');
       },
-      uploadArtifact: async (_id, _buffer, filename) =>
-        `https://example.invalid/orders/${orderId}/${filename}`,
+      uploadArtifact,
     });
-    assert.equal(built.ok, true);
+    assert.equal(built.ok, true, built.ok ? undefined : built.error);
     assert.equal(renderedLayoutsAreValid, true);
 
     await withOrderTransaction(orderId, (current) => ({
@@ -356,18 +385,26 @@ test('REQ3b: wording requested while a proof renders discards the in-flight proo
     }));
     let started!: () => void;
     let release!: () => void;
+    let renderStarted = false;
     const hasStarted = new Promise<void>((resolve) => { started = resolve; });
     const wait = new Promise<void>((resolve) => { release = resolve; });
+    const { readArtifactBytes, uploadArtifact } = sc1BuilderDeps();
     const buildPromise = buildProofArtifactFromPageArtifacts(orderId, {
+      readArtifactBytes,
       buildPdf: async () => {
+        renderStarted = true;
         started();
         await wait;
-        return Buffer.from('%PDF wording race');
+        return Buffer.from('%PDF-1.4 wording race');
       },
-      uploadArtifact: async (_id, _buffer, filename) =>
-        `https://example.invalid/orders/${orderId}/${filename}`,
+      uploadArtifact,
     });
-    await hasStarted;
+    // Diagnostic guard: if the build terminates before ever reaching the render
+    // barrier, fail with its real result instead of waiting forever.
+    const terminatedBeforeRender = buildPromise.then((result) => {
+      if (!renderStarted) throw new Error(`build terminated before the render barrier: ${JSON.stringify(result)}`);
+    });
+    await Promise.race([hasStarted, terminatedBeforeRender]);
     const wording = await saveTextChangeRequest({
       orderId,
       pageIndex: 0,
@@ -505,24 +542,25 @@ test('REQ7: the current matching revision can be acknowledged and then approved'
   try {
     const orderId = 'ord_happy';
     const pages = padPageSet([page(0), page(1)]);
-    await persistOrder(makeOrder(orderId, {
+    const V3 = sc1ProofVersion('v3');
+    await persistOrder(sc1BindSeed(makeOrder(orderId, {
       pageArtifacts: pages,
-      storyArtifactUrl: 'https://example.invalid/orders/x/proofs/v3.pdf',
+      storyArtifactUrl: `https://example.invalid/orders/x/proofs/${V3}.pdf`,
       proofSourceFingerprint: proofFingerprintForTest(orderId, pages),
-      proofVersion: 'v3',
+      proofVersion: V3,
       proofReviewedAt: null,
       proofReviewedVersion: null,
-    }));
+    })));
 
     const ack = await acknowledgeProofReview(orderId, {
-      proofVersion: 'v3',
+      proofVersion: V3,
       actor: customerReviewActor(TOKEN),
       now: new Date(NOW),
     });
     assert.equal(ack.ok, true, `ack failed: ${ack.error}`);
 
     const acked = await getOrder(orderId);
-    assert.equal(acked?.proofReviewedVersion, 'v3');
+    assert.equal(acked?.proofReviewedVersion, V3);
     assert.equal(acked?.proofReviewedAt, NOW);
 
     const res = await approveWholeBook(orderId, { actor: customerReviewActor(TOKEN) });
@@ -592,15 +630,16 @@ test('REQ10+11: approval performs NO pdf build, print, email, payment, refund, f
   try {
     const orderId = 'ord_inert_approve';
     const pages = padPageSet([page(0), page(1)]);
-    await persistOrder(makeOrder(orderId, {
+    const V5 = sc1ProofVersion('v5');
+    await persistOrder(sc1BindSeed(makeOrder(orderId, {
       bookFormat: 'classic', // print order — the old code would hand off to print
       pageArtifacts: pages,
-      storyArtifactUrl: 'https://example.invalid/orders/x/proofs/v5.pdf',
+      storyArtifactUrl: `https://example.invalid/orders/x/proofs/${V5}.pdf`,
       proofSourceFingerprint: proofFingerprintForTest(orderId, pages, { bookFormat: 'classic' }),
-      proofVersion: 'v5',
+      proofVersion: V5,
       proofReviewedAt: NOW,
-      proofReviewedVersion: 'v5',
-    }));
+      proofReviewedVersion: V5,
+    }), { acknowledged: true }));
 
     // Any external call would have to go through one of these; all are absent
     // from the environment, and we additionally assert on the audit trail.
@@ -622,8 +661,8 @@ test('REQ10+11: approval performs NO pdf build, print, email, payment, refund, f
     assert.equal(after?.proofApprovedAt ?? null, null, 'no print proof approval');
     assert.equal(after?.fulfillmentStatus, before(orderId), 'fulfillment status unchanged');
     // Proof artifact untouched — approval rebuilt nothing.
-    assert.equal(after?.storyArtifactUrl, 'https://example.invalid/orders/x/proofs/v5.pdf');
-    assert.equal(after?.proofVersion, 'v5');
+    assert.equal(after?.storyArtifactUrl, `https://example.invalid/orders/x/proofs/${V5}.pdf`);
+    assert.equal(after?.proofVersion, V5);
 
     const types = (after?.auditEvents ?? []).map((e) => e.type);
     assert.ok(types.includes('whole_book_approved'));
@@ -646,14 +685,15 @@ test('REQ10: approval never invokes the proof builder, even when one is availabl
   try {
     const orderId = 'ord_no_build_on_approve';
     const pages = padPageSet([page(0), page(1)]);
-    await persistOrder(makeOrder(orderId, {
+    const V6 = sc1ProofVersion('v6');
+    await persistOrder(sc1BindSeed(makeOrder(orderId, {
       pageArtifacts: pages,
-      storyArtifactUrl: 'https://example.invalid/orders/x/proofs/v6.pdf',
+      storyArtifactUrl: `https://example.invalid/orders/x/proofs/${V6}.pdf`,
       proofSourceFingerprint: proofFingerprintForTest(orderId, pages),
-      proofVersion: 'v6',
+      proofVersion: V6,
       proofReviewedAt: NOW,
-      proofReviewedVersion: 'v6',
-    }));
+      proofReviewedVersion: V6,
+    }), { acknowledged: true }));
 
     const build = goodBuild('v7');
     // approveWholeBook must not accept — or use — a proof builder at all.
@@ -662,7 +702,7 @@ test('REQ10: approval never invokes the proof builder, even when one is availabl
     assert.equal(build.calls(), 0, 'no PDF build during approval');
 
     const after = await getOrder(orderId);
-    assert.equal(after?.proofVersion, 'v6', 'proof revision unchanged by approval');
+    assert.equal(after?.proofVersion, V6, 'proof revision unchanged by approval');
   } finally {
     cleanup(dir);
   }

@@ -7,7 +7,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { proofSourceFingerprint } from '../src/lib/fulfillment.ts';
-import { padPageSet } from './support/full-page-set.ts';
+import { createSc1Fixture, padPageSet, sc1BindSeed } from './support/full-page-set.ts';
+
+// SC1 synthetic byte-binding fixture: owned in-memory reader + recording upload.
+const sc1 = createSc1Fixture();
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -89,8 +92,10 @@ async function seed(overrides: Partial<OrderRecord> = {}, id = 'ord_ack_inv'): P
   if (order.proofReviewedAt && !order.proofReviewedVersion) {
     order.proofReviewedVersion = order.proofVersion ?? 'pv_test';
   }
-  await persistOrder(order);
-  return order;
+  // SC1: a published proof carries its byte binding (and the ack its digest).
+  const bound = order.storyArtifactUrl ? sc1BindSeed(order, { fixture: sc1, acknowledged: Boolean(order.proofReviewedAt) }) : order;
+  await persistOrder(bound);
+  return bound;
 }
 
 const successProvider: ImageProvider = {
@@ -114,10 +119,11 @@ test('rebuildProofFromPageArtifacts clears proofReviewedAt on success', async ()
   try {
     await seed({ proofReviewedAt: '2026-04-27T09:00:00Z' });
     const r = await rebuildProofFromPageArtifacts('ord_ack_inv', {
-      buildPdf: async () => Buffer.from('%PDF rebuilt'),
+      buildPdf: async () => Buffer.from('%PDF-1.4 rebuilt'),
       // Classic rebuild also renders its print interior; never fetch fixture image URLs.
-      buildPrintInteriorPdf: async () => Buffer.from('%PDF synthetic print interior'),
-      uploadArtifact: async (orderId, _buf, name) => `https://cdn.example.com/${orderId}/${name}`,
+      buildPrintInteriorPdf: async () => Buffer.from('%PDF-1.4 synthetic print interior'),
+      uploadArtifact: sc1.uploadArtifact,
+      readArtifactBytes: sc1.reader,
     });
     assert.equal(r.ok, true);
     const after = await getOrder('ord_ack_inv');
@@ -181,6 +187,7 @@ test('proof build refuses upload when media evidence appears during rendering', 
         uploadCalls += 1;
         return 'https://example.invalid/must-not-upload.pdf';
       },
+      readArtifactBytes: sc1.reader,
     });
     assert.deepEqual(built, { ok: false, error: 'media_story_manual_review_required' });
     assert.equal(uploadCalls, 0);
@@ -244,8 +251,8 @@ test('regenerate auto-rebuild clears proofReviewedAt; approve then 409s with pro
 test('happy path: ack → approveWholeBook works without an intervening rebuild', async () => {
   const dir = makeTmp();
   try {
-    await seed({ proofReviewedAt: null });
-    const ack = await acknowledgeProofReview('ord_ack_inv', { proofVersion: 'pv_test' });
+    const seeded = await seed({ proofReviewedAt: null });
+    const ack = await acknowledgeProofReview('ord_ack_inv', { proofVersion: seeded.proofVersion! });
     assert.equal(ack.ok, true);
     const r = await approveWholeBook('ord_ack_inv');
     assert.equal(r.ok, true);

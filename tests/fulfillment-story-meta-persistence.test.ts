@@ -35,6 +35,7 @@ import {
 } from '../src/lib/orders.ts';
 import type { OrderRecord } from '../src/lib/orders.ts';
 import type { StoryContent, StoryMeta } from '../src/lib/fulfillment-types.ts';
+import { withSc1Bytes } from './support/full-page-set.ts';
 
 const MOCK_STORY: StoryContent = {
   title: "Luna's Tale",
@@ -119,7 +120,8 @@ async function makePrintOrder(
   return order;
 }
 
-const HAPPY_DEPS_DIGITAL: FulfillmentDeps = {
+// SC1: byte-backed image reads and upload readback (owned in-memory reader).
+const HAPPY_DEPS_DIGITAL: FulfillmentDeps = withSc1Bytes({
   generateStoryWithMeta: async () => ({
     story: MOCK_STORY,
     meta: GEMINI_META,
@@ -131,7 +133,7 @@ const HAPPY_DEPS_DIGITAL: FulfillmentDeps = {
     `https://cdn.example.com/${orderId}/${filename}`,
   sleep: async () => {},
   getBaseUrl: () => 'https://test.herostorybooks.com',
-};
+} satisfies FulfillmentDeps);
 
 const HAPPY_DEPS_PRINT: FulfillmentDeps = {
   ...HAPPY_DEPS_DIGITAL,

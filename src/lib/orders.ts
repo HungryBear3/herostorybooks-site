@@ -3,6 +3,13 @@ import crypto from 'node:crypto';
 
 import { applyBlobNamespace, BlobNamespaceError, getBlobNamespace, withBlobNamespace } from './blob-namespace.ts';
 import { normalizeEtag, normalizeEtagForIfMatch } from './blob-etag.ts';
+// HISTORY_FOUNDATION_ADDITIVE_START_IMPORT
+import {
+  isConfirmationEmailStateValue,
+  isPermittedConfirmationStateEdge,
+  validateConfirmationLedgerAppend,
+} from './confirmation-email-state.ts';
+// HISTORY_FOUNDATION_ADDITIVE_END_IMPORT
 import {
   BlobNotFoundError,
   BlobPreconditionFailedError,
@@ -751,6 +758,19 @@ export interface OrderRecord extends OrderInput {
    * provider is reconciled because the first response may have been lost. */
   printSubmissionAttemptedAt?: string | null;
   printSubmissionProofVersion?: string | null;
+  /** SC1: byte binding of the published proof revision. Written only by the
+   * conditional commit that publishes proofVersion; absent and null both mean
+   * unbound and fail closed. */
+  proofArtifactBinding?: ProofArtifactBindingV1 | null;
+  /** SC1: binding digest acknowledged together with proofReviewedVersion. */
+  proofReviewedBindingDigest?: string | null;
+  /** SC1: binding digest recorded in the whole-book approval commit. */
+  wholeBookApprovedBindingDigest?: string | null;
+  /** SC1: SHA-256 of the exact generated cover bytes (moves with printCoverMd5). */
+  printCoverSha256?: string | null;
+  /** SC1: digest of the frozen pre-fence evidence (moves with printSubmissionAttemptedAt).
+   * Pre-fence evidence only; it is not a statement about later provider fetches. */
+  printSubmissionEvidenceDigest?: string | null;
   trackingNumber?: string | null;
   trackingUrl?: string | null;
   shippedAt?: string | null;
@@ -843,6 +863,12 @@ export interface OrderRecord extends OrderInput {
   confirmationEmailAttempts?: readonly ConfirmationEmailAttemptRecord[] | null;
   /** Set only while the record is held for reconciliation. */
   confirmationEmailHoldReason?: ConfirmationEmailHoldReason | null;
+  // HISTORY_FOUNDATION_ADDITIVE_START_FIELDS
+  /** History R2: once present, canonical-JSON equal forever. No producer yet. */
+  confirmationEmailRequestBinding?: Readonly<Record<string, unknown>> | null;
+  /** History R3: append-only fact ledger (prefix extension, cap 32). No producer yet. */
+  confirmationEmailDispatchLedger?: ReadonlyArray<Readonly<Record<string, unknown>>> | null;
+  // HISTORY_FOUNDATION_ADDITIVE_END_FIELDS
   /** Retention legal hold on the frozen envelope (L-4 Slice A3-7). DECLARED
    *  ONLY: nothing writes it and no write path validates it until owner
    *  decision OD-3 settles who may set it. While present — any value, past or
@@ -2386,23 +2412,11 @@ function parseOrderRecord(serialized: string, boundNamespace?: string): OrderRec
 }
 
 export async function persistOrder(order: OrderRecord) {
-  // Claim the newest generation up front so any commit already in flight loses
-  // its right to publish, then evict unconditionally in the `finally` below.
-  // A throwing write does NOT imply nothing was stored — a timeout or reset on
-  // the RESPONSE can leave the record written — so success-only invalidation
-  // would re-create the exact staleness this guards against. Reading through is
-  // always safe; keeping a possibly-superseded entry is not.
-  beginOrderWrite(order.id);
-  try {
-    return await persistOrderUnsafe(order);
-  } finally {
-    // Bump AGAIN on completion. The generation orders write STARTS, not write
-    // LANDINGS; an unconditional write carries no version token, so a commit
-    // that started later but landed earlier would otherwise still hold the
-    // newest generation and publish a record this write has just superseded.
-    // Re-claiming here strips that right from anything still in flight.
-    forgetRecentConditionalCommit(order.id, beginOrderWrite(order.id));
-  }
+  // W1 (history_enforcement r3/r4): a versioned upsert through the adapter.
+  // No outer unconditional claim/eviction any more — each attempt claims its
+  // own generation, publishes on a landed CAS, retracts on a proven no-write
+  // and evicts only on an uncertain outcome.
+  return persistOrderUnsafe(order);
 }
 
 async function persistOrderUnsafe(order: OrderRecord) {
@@ -2411,48 +2425,14 @@ async function persistOrderUnsafe(order: OrderRecord) {
   // delete the retired inline envelope, and a write that repaired itself would
   // report success for a record whose request bytes had silently vanished.
   assertNoConfirmationRequestBytes(order);
-  const token = getBlobToken();
   const sanitized = scrubRetiredPrivateFields(order);
   sealConfirmationEnvelopeRefForWrite(sanitized);
   assertCheckoutIntakeOrderContract(sanitized);
   const serialized = JSON.stringify(sanitized, null, 2);
-  const requireDurable = requiresDurablePersistence();
-
-  if (token) {
-    try {
-      await put(getOrderBlobPath(order.id), serialized, {
-        access: getBlobAccessMode(),
-        allowOverwrite: true,
-        addRandomSuffix: false,
-        contentType: 'application/json',
-        // Mutable CAS record: forbid CDN caching so a later read-after-write
-        // (or guarded commit) never observes an overwritten record as stale.
-        cacheControlMaxAge: 0,
-        token,
-      });
-      return sanitized;
-    } catch (err) {
-      // In production-like envs we MUST NOT silently fall back to ephemeral
-      // tmp filesystem — that's how a customer pays Stripe and the webhook
-      // later cannot find the order. Fail loudly. Caller (the order route)
-      // is responsible for aborting BEFORE Stripe Checkout Session creation.
-      if (requireDurable) {
-        console.error(
-          `[orders] persistOrder: blob put failed in production-like env (orderId=${order.id}). ` +
-            `Refusing silent tmp fallback. Cause:`,
-          err,
-        );
-        throw new OrderPersistenceError(
-          order.id,
-          'Durable order persistence failed (blob put error)',
-          err,
-        );
-      }
-      // Local dev: fall through to filesystem fallback below.
-      console.warn(`[orders] persistOrder blob put failed in dev for ${order.id}:`, err);
-    }
-  } else if (requireDurable) {
-    // Production-like env with no blob token configured at all — hard fail.
+  // resolveOrderStoreAdapter keeps the production BLOB_READ_WRITE_TOKEN hard
+  // fail. The blind put / local writeFile are gone from the record path.
+  // The W1 hard fail keeps naming the order it refused (not 'unknown').
+  if (orderStoreAdapterFactoryOverride === null && !getBlobToken() && requiresDurablePersistence()) {
     console.error(
       `[orders] persistOrder: BLOB_READ_WRITE_TOKEN is not set in a production-like environment (orderId=${order.id}). Refusing silent tmp fallback.`,
     );
@@ -2461,12 +2441,60 @@ async function persistOrderUnsafe(order: OrderRecord) {
       'BLOB_READ_WRITE_TOKEN missing in production — cannot durably persist order',
     );
   }
+  const adapter = resolveOrderStoreAdapter();
+  const pathname = getOrderBlobPath(order.id);
 
-  // Local-dev / explicit override path only.
-  const dir = getOrderStoreDir();
-  await mkdir(dir, { recursive: true });
-  await writeFile(`${dir}/${order.id}.json`, `${serialized}\n`, 'utf8');
-  return sanitized;
+  for (let attempt = 1; attempt <= ORDER_TRANSACTION_MAX_ATTEMPTS; attempt += 1) {
+    const raw = await adapter.readVersioned(pathname);
+    if (raw === null) {
+      // R7 on the empty preimage, before any claim or adapter mutation.
+      assertConfirmationHistoryPreserved(order.id, null, serialized);
+      let mayHaveWritten = true;
+      try {
+        const created = await adapter.createIfAbsent(pathname, serialized);
+        if (created.ok) return sanitized;
+        if ('reason' in created && created.reason === 'exists') {
+          mayHaveWritten = false;
+          continue; // lost the create race: re-read and take the CAS branch
+        }
+        throw new OrderPersistenceError(order.id, 'Durable order persistence failed (create refused)');
+      } finally {
+        if (mayHaveWritten) forgetRecentConditionalCommit(order.id, beginOrderWrite(order.id));
+      }
+    }
+    const generation = beginOrderWrite(order.id);
+    try {
+      assertConfirmationHistoryPreserved(order.id, raw.body, serialized);
+    } catch (error) {
+      // R8 path 1: a history refusal is a proven no-write — retract only.
+      // Any other error (an unprojectable whole preimage) keeps ordinary eviction.
+      if (error instanceof ConfirmationHistoryRefusal) retractOrderWrite(order.id, generation);
+      else forgetRecentConditionalCommit(order.id, generation);
+      throw error;
+    }
+    try {
+      // SC1: a whole-record overwrite may not change the proof group.
+      assertProofGroupPreserved(order.id, raw.body, serialized);
+    } catch (error) {
+      // A proof-group refusal is a proven no-write: retract only.
+      if (error instanceof ProofGroupRefusal) retractOrderWrite(order.id, generation);
+      else forgetRecentConditionalCommit(order.id, generation);
+      throw error;
+    }
+    let result: ConditionalCommitResult;
+    try {
+      result = await adapter.replaceIfVersion(pathname, serialized, raw.version);
+    } catch (error) {
+      forgetRecentConditionalCommit(order.id, generation);
+      throw error;
+    }
+    if (result.ok) {
+      publishConditionalCommit(order.id, serialized, result.version, generation);
+      return sanitized;
+    }
+    retractOrderWrite(order.id, generation);
+  }
+  throw new OrderVersionConflictError(order.id, ORDER_TRANSACTION_MAX_ATTEMPTS);
 }
 
 /**
@@ -2739,6 +2767,11 @@ type FulfillmentPatch = Partial<Pick<
   | 'printCoverMd5'
   | 'printSubmissionAttemptedAt'
   | 'printSubmissionProofVersion'
+  | 'printSubmissionEvidenceDigest'
+  | 'printCoverSha256'
+  | 'proofArtifactBinding'
+  | 'proofReviewedBindingDigest'
+  | 'wholeBookApprovedBindingDigest'
   | 'printTitle'
   | 'proofApprovalToken'
   | 'proofApprovalTokenHash'
@@ -2967,11 +3000,332 @@ export class OrderVersionConflictError extends Error {
 export interface VersionedOrder {
   order: OrderRecord;
   version: string;
+  /** The exact stored bytes for `version` (history preimage). */
+  body?: string;
 }
 
 export type ConditionalCommitResult =
   | { ok: true; version: string }
   | { ok: false; reason: 'version_conflict' };
+
+// HISTORY_FOUNDATION_ADDITIVE_START_COMPARATOR
+// ── Confirmation history enforcement (STATE-MACHINE history_enforcement R1-R8) ──
+
+/**
+ * R8: a history violation is a PROVEN NO-WRITE, thrown before beforeCommit and
+ * before any adapter mutation. Writers retract their own claim only and never
+ * evict the cache.
+ */
+export class ConfirmationHistoryRefusal extends OrderPersistenceError {
+  readonly provenNoWrite = true as const;
+  readonly code: string;
+  constructor(orderId: string, code: string) {
+    super(orderId, code);
+    this.name = 'ConfirmationHistoryRefusal';
+    this.code = code;
+  }
+}
+
+const HISTORY_WRITE_ONCE_FIELDS = [
+  'confirmationEmailSentAt',
+  'confirmationEmailAcceptedAt',
+  'confirmationEmailProviderMessageId',
+  'confirmationEmailFirstDispatchIntentAt',
+  'confirmationEmailFrom',
+  'confirmationEmailIdempotencyKey',
+] as const;
+
+function historyAbsent(value: unknown): boolean {
+  return value === undefined || value === null;
+}
+
+function historyCanonical(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(historyCanonical).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map((k) => `${JSON.stringify(k)}:${historyCanonical(record[k])}`).join(',')}}`;
+}
+
+/**
+ * A whole ledger is closed-valid when it is an array that the S4 append
+ * validator accepts as a complete append onto the empty ledger (closed fact
+ * shapes, unique computed identities, cap 32). Composed from the one imported
+ * predicate; no separate runtime import.
+ */
+function isClosedConfirmationLedger(ledger: unknown): boolean {
+  return Array.isArray(ledger) && validateConfirmationLedgerAppend([], ledger).ok;
+}
+
+/**
+ * The binding schema version is the frozen envelope's version: the binding
+ * describes one V1 canonical request (confirmation-email-envelope.ts
+ * CONFIRMATION_ENVELOPE_VERSION). Typed from the already type-only import.
+ */
+const CONFIRMATION_REQUEST_BINDING_SCHEMA_VERSION: ConfirmationEmailEnvelopeV1['envelopeVersion'] = 1;
+
+/** REQUEST-BINDING-CONTRACT binding_fields, exactly. */
+const CONFIRMATION_REQUEST_BINDING_KEYS: readonly string[] = [
+  'schemaVersion', 'canonicalDigest', 'canonicalBytes', 'templateVersion', 'accountLabel',
+  'namespace', 'idempotencyKey', 'from', 'recipientDigest',
+];
+
+const BINDING_SHA256_HEX = /^[a-f0-9]{64}$/;
+
+/**
+ * Closed request-binding METADATA (R2, internal S3 validation): `canonicalBytes`
+ * is the LENGTH of the canonical request bytes and `recipientDigest` is sha256
+ * of to[0]. An exact key set of primitives, so no request bytes, recipient,
+ * subject or body can be carried.
+ */
+export function isConfirmationRequestBinding(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== CONFIRMATION_REQUEST_BINDING_KEYS.length
+    || !CONFIRMATION_REQUEST_BINDING_KEYS.every((key) => keys.includes(key))) return false;
+  const id = (v: unknown) => typeof v === 'string' && v.length > 0;
+  return record.schemaVersion === CONFIRMATION_REQUEST_BINDING_SCHEMA_VERSION
+    && typeof record.canonicalDigest === 'string' && BINDING_SHA256_HEX.test(record.canonicalDigest)
+    && Number.isSafeInteger(record.canonicalBytes) && (record.canonicalBytes as number) > 0
+    && id(record.templateVersion)
+    && id(record.accountLabel)
+    && typeof record.namespace === 'string'
+    && id(record.idempotencyKey)
+    && id(record.from)
+    && typeof record.recipientDigest === 'string' && BINDING_SHA256_HEX.test(record.recipientDigest);
+}
+
+/** The confirmation_* audit subsequence; null when auditEvents is malformed. */
+function confirmationAuditSubsequence(events: unknown): unknown[] | null {
+  if (historyAbsent(events)) return [];
+  if (!Array.isArray(events)) return null;
+  return events.filter((event) => event !== null && typeof event === 'object'
+    && typeof (event as { type?: unknown }).type === 'string'
+    && ((event as { type: string }).type).startsWith('confirmation_'));
+}
+
+function isPrefixOf(prefix: readonly unknown[], whole: readonly unknown[]): boolean {
+  if (whole.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (historyCanonical(prefix[i]) !== historyCanonical(whole[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * Pure R1-R7 comparator over the exact preimage STRING and the exact candidate
+ * body string the writer hands the adapter. `preimageBody === null` is the
+ * empty (create) preimage. A malformed protected preimage field is frozen
+ * (carried forward canonical-identical) without blocking unrelated writes.
+ */
+export function assertConfirmationHistoryPreserved(
+  orderId: string,
+  preimageBody: string | null,
+  candidateBody: string,
+): void {
+  const refuse = (rule: string, field: string): never => {
+    throw new ConfirmationHistoryRefusal(orderId, `confirmation_history:${rule}:${field}`);
+  };
+  const candidate = JSON.parse(candidateBody) as Record<string, unknown>;
+
+  if (preimageBody === null) {
+    if (!historyAbsent(candidate.confirmationEmailState)) refuse('R7', 'confirmationEmailState');
+    if (!historyAbsent(candidate.confirmationEmailRequestBinding)) refuse('R7', 'confirmationEmailRequestBinding');
+    const ledger = candidate.confirmationEmailDispatchLedger;
+    if (!historyAbsent(ledger) && !(Array.isArray(ledger) && ledger.length === 0)) {
+      refuse('R7', 'confirmationEmailDispatchLedger');
+    }
+    for (const field of HISTORY_WRITE_ONCE_FIELDS) if (!historyAbsent(candidate[field])) refuse('R7', field);
+    const audit = confirmationAuditSubsequence(candidate.auditEvents);
+    if (audit !== null && audit.length > 0) refuse('R7', 'auditEvents');
+    return;
+  }
+
+  // S3 (parent disposition): an unparseable or non-object whole preimage is not
+  // a readable record with malformed fields. Refuse the overwrite with the
+  // existing persistence error for the actual order, carrying no raw bytes.
+  // It is NOT a history refusal: callers keep ordinary-error eviction.
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(preimageBody);
+  } catch {
+    throw new OrderPersistenceError(orderId, 'Stored order record is not valid JSON');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new OrderPersistenceError(orderId, 'Stored order record is not valid JSON');
+  }
+  const preimage = parsed as Record<string, unknown>;
+
+  // R1 write-once scalars.
+  for (const field of HISTORY_WRITE_ONCE_FIELDS) {
+    if (!historyAbsent(preimage[field]) && historyCanonical(preimage[field]) !== historyCanonical(candidate[field])) {
+      refuse('R1', field);
+    }
+  }
+
+  // R2 binding.
+  const bindingField = 'confirmationEmailRequestBinding';
+  if (historyAbsent(preimage[bindingField])) {
+    const value = candidate[bindingField];
+    if (!historyAbsent(value) && !isConfirmationRequestBinding(value)) refuse('R2', bindingField);
+  } else if (historyCanonical(preimage[bindingField]) !== historyCanonical(candidate[bindingField])) {
+    refuse('R2', bindingField);
+  }
+
+  // R3 ledger.
+  const ledgerField = 'confirmationEmailDispatchLedger';
+  const preLedger = preimage[ledgerField];
+  // A present ledger that is not a closed-valid ledger is malformed: frozen whole.
+  if (!historyAbsent(preLedger) && !isClosedConfirmationLedger(preLedger)) {
+    if (historyCanonical(preLedger) !== historyCanonical(candidate[ledgerField])) refuse('R3', ledgerField);
+  } else {
+    const prefix = (preLedger ?? []) as unknown[];
+    const candLedger = candidate[ledgerField];
+    if (historyAbsent(candLedger)) {
+      if (prefix.length > 0) refuse('R3', ledgerField);
+    } else if (!Array.isArray(candLedger) || !isPrefixOf(prefix, candLedger)) {
+      refuse('R3', ledgerField);
+    } else if (!validateConfirmationLedgerAppend(prefix, (candLedger as unknown[]).slice(prefix.length)).ok) {
+      refuse('R3', ledgerField);
+    }
+  }
+
+  // R4 state.
+  const stateField = 'confirmationEmailState';
+  const preState = preimage[stateField];
+  let stateChanged = false;
+  if (!historyAbsent(preState) && !isConfirmationEmailStateValue(preState)) {
+    if (historyCanonical(preState) !== historyCanonical(candidate[stateField])) refuse('R4', stateField);
+  } else {
+    const from = historyAbsent(preState) ? null : preState;
+    const to = historyAbsent(candidate[stateField]) ? null : candidate[stateField];
+    if (from !== to) {
+      if (!isPermittedConfirmationStateEdge(from, to)) refuse('R4', stateField);
+      stateChanged = true;
+    }
+  }
+
+  // R5 hold reason moves only with a permitted state change.
+  const holdField = 'confirmationEmailHoldReason';
+  if (!stateChanged
+    && historyCanonical(preimage[holdField] ?? null) !== historyCanonical(candidate[holdField] ?? null)) {
+    refuse('R5', holdField);
+  }
+
+  // R6 confirmation audit subsequence is append-only.
+  const preAudit = confirmationAuditSubsequence(preimage.auditEvents);
+  if (preAudit === null) {
+    if (historyCanonical(preimage.auditEvents) !== historyCanonical(candidate.auditEvents)) refuse('R6', 'auditEvents');
+  } else {
+    const candAudit = confirmationAuditSubsequence(candidate.auditEvents);
+    if (candAudit === null || !isPrefixOf(preAudit, candAudit)) refuse('R6', 'auditEvents');
+  }
+}
+// HISTORY_FOUNDATION_ADDITIVE_END_COMPARATOR
+// SC1: proof artifact binding record types and proof-group refusal.
+
+/** One render input slot. Slot 0 is the cover image (page 0 URL/hash/length,
+ * pageIndex null); slot k >= 1 is story page pageIndex k - 1. */
+export interface ProofArtifactRenderInputV1 {
+  slot: number;
+  pageIndex: number | null;
+  url: string | null;
+  sha256: string | null;
+  bytes: number | null;
+}
+
+/** hsb.proof-artifact-binding.v1. Digests are canonicalSourceHash values. */
+export interface ProofArtifactBindingV1 {
+  schema: 'hsb.proof-artifact-binding.v1';
+  proofVersion: string;
+  sourceFingerprint: string;
+  producer: 'runDigitalFulfillment' | 'runPrintFulfillment' | 'buildProofArtifactFromPageArtifacts' | 'rebuildPrintOrder';
+  namespace: string;
+  renderInputs: ProofArtifactRenderInputV1[];
+  renderInputsDigest: string;
+  proof: { url: string; sha256: string; bytes: number };
+  /** Explicit null exactly for non-print formats. */
+  interior: { url: string; sha256: string; md5: string; bytes: number; pageCount: number } | null;
+  bindingDigest: string;
+}
+
+/**
+ * SC1: a whole-record overwrite that would change any proof-group field is a
+ * PROVEN NO-WRITE, thrown before any adapter mutation. Writers retract only.
+ */
+export class ProofGroupRefusal extends OrderPersistenceError {
+  readonly provenNoWrite = true as const;
+  readonly code: string;
+  constructor(orderId: string, code: string) {
+    super(orderId, code);
+    this.name = 'ProofGroupRefusal';
+    this.code = code;
+  }
+}
+
+/** Compared in this fixed order; the first difference names the refusal. */
+export const PROOF_GROUP_FIELDS = [
+  'storyArtifactUrl',
+  'proofSourceFingerprint',
+  'proofVersion',
+  'proofReviewedAt',
+  'proofReviewedVersion',
+  'proofArtifactBinding',
+  'proofReviewedBindingDigest',
+  'wholeBookApprovedBindingDigest',
+  'printInteriorArtifactUrl',
+  'printInteriorMd5',
+  'printInteriorPageCount',
+  'printInteriorProofVersion',
+  'printCoverArtifactUrl',
+  'printCoverMd5',
+  'printCoverSha256',
+  'reviewStatus',
+] as const;
+
+/** Canonical JSON with sorted keys; absent and null are the same value. */
+function proofGroupCanonical(value: unknown): string {
+  if (value === undefined || value === null) return 'null';
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(proofGroupCanonical).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${proofGroupCanonical(record[key])}`).join(',')}}`;
+}
+
+/**
+ * Pure, synchronous comparator over the exact stored preimage string and the
+ * exact candidate body string. Throws ProofGroupRefusal(`proof_group:<field>`)
+ * on the first differing proof-group field. An unreadable whole preimage is an
+ * ordinary persistence error (callers keep ordinary eviction).
+ */
+export function assertProofGroupPreserved(
+  orderId: string,
+  preimageBody: string,
+  candidateBody: string,
+): void {
+  const parseBody = (body: string): Record<string, unknown> => {
+    let value: unknown;
+    try {
+      value = JSON.parse(body);
+    } catch {
+      throw new OrderPersistenceError(orderId, 'Stored order record is not valid JSON');
+    }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      throw new OrderPersistenceError(orderId, 'Stored order record is not valid JSON');
+    }
+    return value as Record<string, unknown>;
+  };
+  const preimage = parseBody(preimageBody);
+  const candidate = parseBody(candidateBody);
+  for (const field of PROOF_GROUP_FIELDS) {
+    if (proofGroupCanonical(preimage[field]) !== proofGroupCanonical(candidate[field])) {
+      throw new ProofGroupRefusal(orderId, `proof_group:${field}`);
+    }
+  }
+}
 
 /**
  * Storage seam for versioned reads and conditional commits.
@@ -3331,7 +3685,49 @@ export function __resetOrderStoreAdapterFactoryForTests(): void {
   recentConditionalCommits.clear();
   orderWriteGeneration.clear();
   retractedOrderWrites.clear();
+  orderWriteTestCounters.begin = 0;
+  orderWriteTestCounters.retract = 0;
+  orderWriteTestCounters.forget = 0;
 }
+// HISTORY_FOUNDATION_ADDITIVE_START_SNAPSHOT
+/**
+ * P-62 observational seam (parent admission). Counters are collected ONLY
+ * while the existing adapter-factory test override is active, and cleared by
+ * the existing reset. Pure observation: no callback, no persistence decision.
+ */
+const orderWriteTestCounters = { begin: 0, retract: 0, forget: 0 };
+
+function countOrderWriteEventForTests(kind: 'begin' | 'retract' | 'forget'): void {
+  if (orderStoreAdapterFactoryOverride !== null) orderWriteTestCounters[kind] += 1;
+}
+
+export interface OrderStoreTestSnapshot {
+  readonly claimedGeneration: number | null;
+  readonly cachedVersion: string | null;
+  readonly cachedGeneration: number | null;
+  readonly cachedBodyDigest: string | null;
+  readonly beginCount: number;
+  readonly retractCount: number;
+  readonly forgetCount: number;
+}
+
+/** Read-only frozen metadata; refuses unless the test adapter override is active. */
+export function __orderStoreTestSnapshotForTests(orderId?: string): OrderStoreTestSnapshot {
+  if (orderStoreAdapterFactoryOverride === null) {
+    throw new OrderPersistenceError(orderId ?? 'unknown', 'order_store_test_snapshot:override_inactive');
+  }
+  const cached = orderId === undefined ? undefined : recentConditionalCommits.get(orderId);
+  return Object.freeze({
+    claimedGeneration: orderId === undefined ? null : (orderWriteGeneration.get(orderId) ?? 0),
+    cachedVersion: cached?.version ?? null,
+    cachedGeneration: cached?.generation ?? null,
+    cachedBodyDigest: cached ? crypto.createHash('sha256').update(cached.body).digest('hex') : null,
+    beginCount: orderWriteTestCounters.begin,
+    retractCount: orderWriteTestCounters.retract,
+    forgetCount: orderWriteTestCounters.forget,
+  });
+}
+// HISTORY_FOUNDATION_ADDITIVE_END_SNAPSHOT
 
 function resolveOrderStoreAdapter(): OrderStoreAdapter {
   const token = getBlobToken();
@@ -3524,8 +3920,12 @@ export function createInitialShippingProvenanceAccess(
 }
 
 /** A cached commit, tagged with the write generation that published it. */
-interface CachedCommit extends VersionedOrder {
-  generation: number;
+interface CachedCommit {
+  // r3: the IMMUTABLE string handed to replaceIfVersion, never an object a
+  // caller can hold; every read parses a fresh record from it.
+  readonly body: string;
+  readonly version: string;
+  readonly generation: number;
 }
 
 const recentConditionalCommits = new Map<string, CachedCommit>();
@@ -3564,6 +3964,7 @@ const retractedOrderWrites = new Map<string, Set<number>>();
 
 /** Claim the newest write generation for this order. Synchronous by contract. */
 function beginOrderWrite(orderId: string): number {
+  countOrderWriteEventForTests('begin');
   const next = (orderWriteGeneration.get(orderId) ?? 0) + 1;
   orderWriteGeneration.set(orderId, next);
   return next;
@@ -3597,6 +3998,7 @@ function isNewestOrderWrite(orderId: string, generation: number): boolean {
  * therefore reusable, but only by writers that have provably written nothing.
  */
 function retractOrderWrite(orderId: string, generation: number): void {
+  countOrderWriteEventForTests('retract');
   const retracted = retractedOrderWrites.get(orderId) ?? new Set<number>();
   retracted.add(generation);
   retractedOrderWrites.set(orderId, retracted);
@@ -3625,6 +4027,7 @@ function retractOrderWrite(orderId: string, generation: number): void {
  * only for the test reset hook.
  */
 function forgetRecentConditionalCommit(orderId: string, generation?: number): void {
+  countOrderWriteEventForTests('forget');
   if (generation !== undefined) {
     const existing = recentConditionalCommits.get(orderId);
     if (existing && existing.generation > generation) return; // a newer write owns it
@@ -3644,25 +4047,22 @@ function forgetRecentConditionalCommit(orderId: string, generation?: number): vo
  * tidy up after itself without destroying a fresher writer's correct entry.
  */
 function publishConditionalCommit(
-  order: OrderRecord,
+  orderId: string,
+  body: string,
   version: string,
   generation: number,
 ): void {
-  if (!isNewestOrderWrite(order.id, generation)) {
-    forgetRecentConditionalCommit(order.id, generation);
+  if (!isNewestOrderWrite(orderId, generation)) {
+    forgetRecentConditionalCommit(orderId, generation);
     return;
   }
   // Defence in depth. Unreachable today — but NOT because generations are
   // unique; retraction hands numbers back, so they are reused. It holds because
   // the counter can never fall below a surviving entry's generation: only
   // proven no-writers retract, and a proven no-writer never publishes.
-  const existing = recentConditionalCommits.get(order.id);
+  const existing = recentConditionalCommits.get(orderId);
   if (existing && existing.generation > generation) return;
-  recentConditionalCommits.set(order.id, {
-    order: scrubRetiredPrivateFields(order),
-    version,
-    generation,
-  });
+  recentConditionalCommits.set(orderId, Object.freeze({ body, version, generation }));
 }
 
 /** Read an order together with its CAS version token. */
@@ -3672,7 +4072,9 @@ export async function readOrderVersioned(
 ): Promise<VersionedOrder | null> {
   if (opts.preferRecentCommit) {
     const recent = recentConditionalCommits.get(orderId);
-    if (recent) return recent;
+    // A FRESH parse of the immutable cached body: no caller ever receives an
+    // object the cache (or another caller) holds.
+    if (recent) return { order: parseOrderRecord(recent.body), version: recent.version, body: recent.body };
   }
   const adapter = resolveOrderStoreAdapter();
   const raw = await adapter.readVersioned(getOrderBlobPath(orderId));
@@ -3683,7 +4085,7 @@ export async function readOrderVersioned(
   } catch (error) {
     throw new OrderPersistenceError(orderId, 'Stored order record is not valid JSON', error);
   }
-  return { order: parsed, version: raw.version };
+  return { order: parsed, version: raw.version, body: raw.body };
 }
 
 /** Create a new order only when its deterministic record path is absent. */
@@ -3694,6 +4096,11 @@ export async function persistNewOrder(order: OrderRecord): Promise<OrderRecord> 
   const sanitized = scrubRetiredPrivateFields(order);
   sealConfirmationEnvelopeRefForWrite(sanitized);
   assertCheckoutIntakeOrderContract(sanitized);
+  const body = JSON.stringify(sanitized, null, 2);
+  // W2 / R7: the empty preimage. A create carrying any confirmation history
+  // (state, binding, ledger, write-once scalar or confirmation_* audit) is a
+  // proven no-write: no claim, no adapter call, no eviction.
+  assertConfirmationHistoryPreserved(order.id, null, body);
   const adapter = resolveOrderStoreAdapter();
   // NO up-front generation claim here, unlike persistOrder. A create that loses
   // to an existing record is a provable no-write, and an up-front claim would
@@ -3713,10 +4120,7 @@ export async function persistNewOrder(order: OrderRecord): Promise<OrderRecord> 
   // A THROW, by contrast, stays ambiguous and must still evict.
   let mayHaveWritten = true;
   try {
-    const created = await adapter.createIfAbsent(
-      getOrderBlobPath(order.id),
-      JSON.stringify(sanitized, null, 2),
-    );
+    const created = await adapter.createIfAbsent(getOrderBlobPath(order.id), body);
     if (!created.ok) {
       // ONLY `exists` is provable. The adapter type permits other failure
       // reasons, and a test double may return one; anything else stays
@@ -4145,6 +4549,8 @@ export async function persistOrResumeCheckoutOrder(
   try {
     return await persistNewOrder(order);
   } catch (error) {
+    // A proven history refusal is final: no resume read, lease check or claim.
+    if (error instanceof ConfirmationHistoryRefusal) throw error;
     const existing = await getOrderAuthoritative(order.id);
     if (!(error instanceof OrderPersistenceError)
       || existing?.paymentStatus !== 'pending'
@@ -4229,7 +4635,26 @@ export async function commitOrderConditional(
   order: OrderRecord,
   expectedVersion: string,
 ): Promise<ConditionalCommitResult> {
+  // A3-3 boundary first: an inline envelope is refused with zero store calls.
+  assertNoConfirmationRequestBytes(order);
   const adapter = resolveOrderStoreAdapter();
+  // W3 (r3 exported_commit): read the preimage at expectedVersion BEFORE any
+  // generation claim. Absent or moved: the existing lost-CAS result, zero
+  // writes, no generation or cache effect. A read error likewise propagates
+  // before any claim.
+  const raw = await adapter.readVersioned(getOrderBlobPath(order.id));
+  if (raw === null || raw.version !== expectedVersion) return { ok: false, reason: 'version_conflict' };
+  return commitOrderConditionalWithPreimage(adapter, order, expectedVersion, raw.body);
+}
+// HISTORY_FOUNDATION_ADDITIVE_START_PRIVATE_COMMIT
+
+/** Private W3/W4 variant: the caller supplies the exact preimage bytes for expectedVersion. */
+async function commitOrderConditionalWithPreimage(
+  adapter: OrderStoreAdapter,
+  order: OrderRecord,
+  expectedVersion: string,
+  preimageBody: string,
+): Promise<ConditionalCommitResult> {
   // Claimed synchronously, before any await, so a concurrent writer cannot
   // interleave between the claim and the write.
   const generation = beginOrderWrite(order.id);
@@ -4242,19 +4667,27 @@ export async function commitOrderConditional(
     const sanitized = scrubRetiredPrivateFields(order);
     sealConfirmationEnvelopeRefForWrite(sanitized);
     assertCheckoutIntakeOrderContract(sanitized);
-    result = await adapter.replaceIfVersion(
-      getOrderBlobPath(order.id),
-      JSON.stringify(sanitized, null, 2),
-      expectedVersion,
-    );
+    const body = JSON.stringify(sanitized, null, 2);
+    try {
+      assertConfirmationHistoryPreserved(order.id, preimageBody, body);
+    } catch (refusal) {
+      // R8 path 1: proven no-write — retract exactly once, never evict.
+      // Any other error falls to the ordinary eviction below, exactly once.
+      if (refusal instanceof ConfirmationHistoryRefusal) retractOrderWrite(order.id, generation);
+      throw refusal;
+    }
+    result = await adapter.replaceIfVersion(getOrderBlobPath(order.id), body, expectedVersion);
+    if (result.ok) publishConditionalCommit(order.id, body, result.version, generation);
   } catch (error) {
+    if (error instanceof ConfirmationHistoryRefusal) throw error;
     // Ambiguous: the write may or may not have landed, so anything this write
     // or an older one published is suspect. A newer writer's entry is not.
+    // Exactly one eviction per uncertain outcome.
     forgetRecentConditionalCommit(order.id, generation);
     throw error;
   }
   if (result.ok) {
-    publishConditionalCommit(order, result.version, generation);
+    // published above, inside the guarded block, with the exact body string
   }
   // A LOST CAS deliberately evicts nothing. This write did not land, so it
   // learned nothing about current truth — and the entry it would have evicted
@@ -4277,6 +4710,7 @@ export async function commitOrderConditional(
   else retractOrderWrite(order.id, generation);
   return result;
 }
+// HISTORY_FOUNDATION_ADDITIVE_END_PRIVATE_COMMIT
 
 // ── Pure record transforms (compose a whole mutation before committing) ─────
 
@@ -4346,7 +4780,12 @@ export async function withOrderTransaction<T>(
     // commitOrderConditional owns the cache: it publishes the committed record
     // when this write is still the newest, and evicts otherwise. Doing it here
     // as well would re-introduce an unguarded `set` after the await.
-    const committed = await commitOrderConditional(outcome.commit, current.version);
+    // The preimage is the exact stored/cached STRING for current.version,
+    // never the object `mutate` received.
+    const committed = current.body === undefined
+      ? await commitOrderConditional(outcome.commit, current.version)
+      : await commitOrderConditionalWithPreimage(
+        resolveOrderStoreAdapter(), outcome.commit, current.version, current.body);
     if (committed.ok) return outcome.result;
   }
   throw new OrderVersionConflictError(orderId, maxAttempts);
@@ -4478,6 +4917,7 @@ async function commitOrderConditionalInNamespace(
   expectedVersion: string,
   beforeCommit: (() => boolean) | undefined,
   commitPaths: string[],
+  preimageBody: string,
 ): Promise<ConditionalCommitResult | 'refused'> {
   // Claimed synchronously, before any await.
   const generation = beginOrderWrite(orderId);
@@ -4488,6 +4928,14 @@ async function commitOrderConditionalInNamespace(
     sealConfirmationEnvelopeRefForWrite(sanitized, binding.namespace);
     assertCheckoutIntakeOrderContract(sanitized, binding.namespace);
     const body = JSON.stringify(sanitized, null, 2);
+    try {
+      // History R1-R7 on the raw preimage bytes, BEFORE beforeCommit.
+      assertConfirmationHistoryPreserved(orderId, preimageBody, body);
+    } catch (refusal) {
+      // R8 path 1: retract once, no eviction. Any other error: ordinary eviction below.
+      if (refusal instanceof ConfirmationHistoryRefusal) retractOrderWrite(orderId, generation);
+      throw refusal;
+    }
     if (beforeCommit !== undefined) {
       // Caller code that can only refuse: anything but a returned `true` — a
       // `false`, a thenable, any other value, or a throw — is a provable
@@ -4506,6 +4954,8 @@ async function commitOrderConditionalInNamespace(
     commitPaths.push(recordPath);
     result = await adapter.replaceIfVersion(recordPath, body, expectedVersion);
   } catch (error) {
+    // R8 path 1 already retracted: never evict on a proven history refusal.
+    if (error instanceof ConfirmationHistoryRefusal) throw error;
     // Ambiguous: the write may or may not have landed.
     forgetRecentConditionalCommit(orderId, generation);
     throw error;
@@ -4624,6 +5074,7 @@ export async function withOrderTransactionInNamespace<T>(
       raw.version,
       opts.beforeCommit,
       commitPaths,
+      raw.body,
     );
     if (committed === 'refused') {
       return Object.freeze({ status: 'commit_refused', provenance: provenance('commit_refused') });

@@ -30,7 +30,7 @@ import { createOrderRecord, getOrder, persistOrder, type OrderRecord, type PageA
 import { calculatePrintJobCost, clearTokenCache, submitPrintJob } from '../src/lib/lulu.ts';
 import { approvePrintProof, proofSourceFingerprint, type FulfillmentDeps } from '../src/lib/fulfillment.ts';
 import { ensureRecommendedTextLayout, NEW_PROOF_LAYOUT_VERSION } from '../src/lib/fulfillment-types.ts';
-import { fillerPage, padPageSet } from './support/full-page-set.ts';
+import { createSc1Fixture, fillerPage, padPageSet, sc1BindSeed, withSc1Bytes } from './support/full-page-set.ts';
 
 const PHONE_E164 = '+13125550100';
 const RECIPIENT = 'Alexy Kaplun';
@@ -484,8 +484,12 @@ function proofApprovedPrintOrder(id: string, overrides: Partial<OrderRecord>): O
     ...overrides,
   };
   order.proofSourceFingerprint = proofSourceFingerprint(order);
-  return order;
+  // SC1 synthetic byte binding (labelled seed) with ACK and whole-book digests;
+  // its bytes are served by the same owned reader countingDeps uses for E1/E2.
+  return sc1BindSeed(order, { fixture: PHONE_FIXTURE, acknowledged: true, approved: true });
 }
+
+const PHONE_FIXTURE = createSc1Fixture();
 
 function withOrderStore(fn: () => Promise<void>) {
   return async () => {
@@ -507,13 +511,13 @@ function withOrderStore(fn: () => Promise<void>) {
 }
 
 function countingDeps(calls: { cover: number; submit: number }, onSubmit?: (order: OrderRecord) => void): FulfillmentDeps {
-  return {
+  return withSc1Bytes<FulfillmentDeps>({
     calculateCoverDimensions: async () => { calls.cover += 1; return { widthPt: 1200, heightPt: 650 }; },
-    buildPrintCoverPdf: () => Buffer.from('%PDF synthetic cover'),
+    buildPrintCoverPdf: () => Buffer.from('%PDF-1.4 synthetic cover'),
     uploadArtifact: async (id, _buffer, filename) => `https://example.invalid/${id}/${filename}`,
     submitPrint: async (order) => { calls.submit += 1; onSubmit?.(order); return { jobId: 'synthetic-print-job' }; },
     sleep: async () => {},
-  };
+  }, PHONE_FIXTURE);
 }
 
 test('approvePrintProof refuses a standard print order without a delivery phone before any provider call', withOrderStore(async () => {

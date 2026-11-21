@@ -50,7 +50,8 @@ const e2eJob = code(workflow.slice(Math.max(e2eAt, 0)));
 
 /** Explicit child environment: nothing inherited, NODE_TEST_CONTEXT never set. */
 function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  return { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? os.homedir(), ...extra };
+  // Type-only: the whitelist deliberately omits NODE_ENV/NODE_TEST_CONTEXT.
+  return { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? os.homedir(), ...extra } as unknown as NodeJS.ProcessEnv;
 }
 
 function scratchDir(prefix: string): string {

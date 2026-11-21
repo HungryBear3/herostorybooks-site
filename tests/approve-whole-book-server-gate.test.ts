@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createOrderRecord, persistOrder, getOrder } from '../src/lib/orders.ts';
 import { proofSourceFingerprint } from '../src/lib/fulfillment.ts';
 import type { OrderRecord, PageArtifact } from '../src/lib/orders.ts';
-import { padPageSet } from './support/full-page-set.ts';
+import { padPageSet, sc1BindSeed } from './support/full-page-set.ts';
 import {
   acceptPage,
   acknowledgeProofReview,
@@ -82,13 +82,17 @@ async function seed(
   // would (correctly) fail every gate.
   if (order.storyArtifactUrl && !order.proofVersion) {
     order.proofSourceFingerprint = proofSourceFingerprint(order);
-    order.proofVersion = 'pv_test';
+    order.proofVersion = 'pv_test_0000000000000000';
   }
   if (order.proofReviewedAt && !order.proofReviewedVersion) {
-    order.proofReviewedVersion = order.proofVersion ?? 'pv_test';
+    order.proofReviewedVersion = order.proofVersion ?? 'pv_test_0000000000000000';
   }
-  await persistOrder(order);
-  return order;
+  // SC1 synthetic byte binding of the seeded proof (and the ack digest).
+  const bound = order.storyArtifactUrl && order.proofSourceFingerprint
+    ? sc1BindSeed(order, { acknowledged: Boolean(order.proofReviewedAt) })
+    : order;
+  await persistOrder(bound);
+  return bound;
 }
 
 
@@ -167,7 +171,7 @@ test('approveWholeBook: ok when all four conditions satisfied', async () => {
     // Approval no longer rebuilds: it returns the proof already persisted and
     // acknowledged, not a freshly produced one.
     assert.equal(r.proofUrl, 'https://example.com/proof.pdf');
-    assert.equal(r.proofVersion, 'pv_test');
+    assert.equal(r.proofVersion, 'pv_test_0000000000000000');
     const after = await getOrder('ord_gate_test');
     assert.equal(after?.reviewStatus, 'approved');
   } finally { cleanup(dir); }
@@ -179,7 +183,7 @@ test('acknowledgeProofReview: persists proofReviewedAt and surfaces it via getOr
   const dir = makeTmp();
   try {
     await seed({ proofReviewedAt: null });
-    const r = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test', now: new Date('2026-04-27T15:00:00Z') });
+    const r = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test_0000000000000000', now: new Date('2026-04-27T15:00:00Z') });
     assert.equal(r.ok, true);
     assert.equal(r.proofReviewedAt, '2026-04-27T15:00:00.000Z');
     const after = await getOrder('ord_gate_test');
@@ -191,8 +195,8 @@ test('acknowledgeProofReview: idempotent — second call returns the original ti
   const dir = makeTmp();
   try {
     await seed({ proofReviewedAt: null });
-    const r1 = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test', now: new Date('2026-04-27T10:00:00Z') });
-    const r2 = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test', now: new Date('2026-04-27T11:00:00Z') });
+    const r1 = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test_0000000000000000', now: new Date('2026-04-27T10:00:00Z') });
+    const r2 = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test_0000000000000000', now: new Date('2026-04-27T11:00:00Z') });
     assert.equal(r1.proofReviewedAt, r2.proofReviewedAt);
   } finally { cleanup(dir); }
 });
@@ -201,7 +205,7 @@ test('acknowledgeProofReview: 409 when proof PDF does not exist', async () => {
   const dir = makeTmp();
   try {
     await seed({ storyArtifactUrl: null });
-    const r = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test' });
+    const r = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test_0000000000000000' });
     assert.equal(r.ok, false);
     assert.equal(r.status, 409);
     // Acknowledgment now uses a stable code the client branches on:
@@ -214,7 +218,7 @@ test('acknowledgeProofReview: 409 when order already approved', async () => {
   const dir = makeTmp();
   try {
     await seed({ reviewStatus: 'approved', proofReviewedAt: '2026-04-26T00:00:00Z' });
-    const r = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test' });
+    const r = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test_0000000000000000' });
     assert.equal(r.ok, false);
     assert.equal(r.status, 409);
   } finally { cleanup(dir); }
@@ -223,7 +227,7 @@ test('acknowledgeProofReview: 409 when order already approved', async () => {
 test('acknowledgeProofReview: 404 when order missing', async () => {
   const dir = makeTmp();
   try {
-    const r = await acknowledgeProofReview('ord_does_not_exist', { proofVersion: 'pv_test' });
+    const r = await acknowledgeProofReview('ord_does_not_exist', { proofVersion: 'pv_test_0000000000000000' });
     assert.equal(r.ok, false);
     assert.equal(r.status, 404);
   } finally { cleanup(dir); }
@@ -239,7 +243,7 @@ test('full handshake: approve fails before ack, succeeds after ack', async () =>
     assert.equal(before.ok, false);
     assert.equal(before.status, 409);
 
-    const ack = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test' });
+    const ack = await acknowledgeProofReview('ord_gate_test', { proofVersion: 'pv_test_0000000000000000' });
     assert.equal(ack.ok, true);
 
     const after = await approveWholeBook('ord_gate_test');

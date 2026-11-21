@@ -39,13 +39,19 @@ import {
   appendConfirmationEmailAttempt,
   evaluateConfirmationEmailTransition,
   evaluateFirstDispatchIntentWrite,
+  appendLedgerFact,
+  unsettledSubmitters,
+  ledgerAcceptanceIds,
 } from './confirmation-email-state.ts';
 import type {
   ConfirmationEmailAttemptOutcome,
   ConfirmationEmailAttemptRecord,
   ConfirmationEmailHoldReason,
+  ConfirmationEmailLegacyClass,
   ConfirmationEmailTransitionDecision,
 } from './confirmation-email-state.ts';
+import { dispatchFrozenConfirmationRequest } from './order-email.ts';
+import type { FrozenConfirmationRequest } from './order-email.ts';
 import type {
   CONFIRMATION_EMAIL_CLAIM_KIND,
   ConfirmationEmailBlockReason,
@@ -53,11 +59,12 @@ import type {
 } from './confirmation-email-delivery.ts';
 import type {
   ArmedConfirmationEnvelopeWriterGate,
+  BoundOrderIo,
   ConfirmationEnvelopeSnapshotDeferral,
   ConfirmationEnvelopeWriterGate,
 } from './confirmation-envelope-producer.ts';
 import type { FrozenDispatchTransportResult } from './order-email.ts';
-import type { OrderRecord, OrderTransactionOutcome } from './orders.ts';
+import type { OrderRecord, OrderTransactionOutcome, ReviewAuditEvent } from './orders.ts';
 
 // ---------------------------------------------------------------------------
 // Closed vocabularies and constants
@@ -70,6 +77,13 @@ export const CONFIRMATION_FROZEN_DISPATCH_ENV = 'HSB_CONFIRMATION_FROZEN_DISPATC
  *  stale-claim window, so a live dispatch is never mistaken for an abandoned
  *  claim. */
 export const CONFIRMATION_DISPATCH_DEADLINE_MS = 90_000;
+
+/** The transport budget the attempt must still hold, measured on the live
+ *  clock at the committed-intent → transport entry. With the 90s deadline an
+ *  attempt whose remaining time is 60s or less (30s or more elapsed since its
+ *  intent) is refused before transport. A local timing fence only: it says
+ *  nothing about the provider, and it is not a socket-level guarantee. */
+export const CONFIRMATION_DISPATCH_TRANSPORT_BUDGET_MS = 60_000;
 
 export interface ConfirmationDispatchProvenRejection {
   readonly statusCode: number;
@@ -92,7 +106,8 @@ export type ConfirmationFrozenDispatchDeferral =
   | 'transport_not_ready'
   | 'namespace_drift'
   | 'cas_exhausted'
-  | 'record_changed';
+  | 'record_changed'
+  | 'transport_budget_elapsed';
 
 /** The hold reasons this module commits and reports as `held`. */
 export type ConfirmationFrozenDispatchHoldReason = Extract<
@@ -104,6 +119,7 @@ export type ConfirmationFrozenDispatchHoldReason = Extract<
   | 'ambiguous_dispatch'
   | 'provider_body_conflict'
   | 'provider_concurrent_request'
+  | 'attempt_budget_exhausted'
 >;
 
 export interface ConfirmationFrozenDispatchTransport {
@@ -139,6 +155,8 @@ export interface FrozenDispatchContext {
   readonly newAttemptId: () => string;
   readonly log: (line: string) => void;
   readonly errorLog: (line: string) => void;
+  /** The live clock, read again at the transport entry. Default: `Date.now`. */
+  readonly liveNow?: () => number;
 }
 
 const DISPATCHER_OFF: FrozenDispatcher = Object.freeze({ kind: 'off' });
@@ -326,6 +344,12 @@ interface AttemptFrame {
   readonly evaluateClaimability: (order: OrderRecord) => ConfirmationEmailBlockReason | null;
 }
 
+/** What every post-intent write needs of an attempt, on either path. */
+type OutcomeFrame = Pick<AttemptFrame, 'attemptId' | 'claimId' | 'nowIso'>;
+
+/** The outcome writes need only the unguarded post-transport transaction. */
+type OutcomeOrderIo = Pick<ArmedConfirmationEnvelopeWriterGate['orderIo'], 'postTransportTransact'>;
+
 type PreTransportAbort = { readonly ok: false; readonly outcome: ConfirmationEmailDeliveryOutcome };
 
 const blockedOutcome = (reason: ConfirmationEmailBlockReason): PreTransportAbort =>
@@ -395,6 +419,10 @@ function decideIntentCommit(latest: OrderRecord, frame: AttemptFrame): OrderTran
   const claim = claimStatus(latest, frame);
   if (claim.ok === false) return { abort: blockedOutcome(claim.reason) };
 
+  if (unsettledSubmitters(latest).length > 0 || ledgerAcceptanceIds(latest).length > 0) {
+    return { abort: deferredOutcome('record_changed') };
+  }
+
   const decision = intentDecision(latest, frame.from, claim.takeover);
   if (decision.allowed !== true) {
     return { abort: decision.reason === 'takeover_refused_after_dispatch_intent' ? blockedOutcome('claim_active') : deferredOutcome('record_changed') };
@@ -406,8 +434,19 @@ function decideIntentCommit(latest: OrderRecord, frame: AttemptFrame): OrderTran
   const firstIntent = current ?? frame.nowIso;
   if (evaluateFirstDispatchIntentWrite(current, firstIntent).ok !== true) return { abort: deferredOutcome('first_intent_invalid') };
 
+  const ledger = appendFacts(latest, [{
+    kind: 'intent',
+    attemptId: frame.attemptId,
+    claimId: frame.claimId,
+    at: frame.nowIso,
+    canonicalDigest: frame.ref.canonicalDigest,
+    path: 'frozen',
+  }]);
+  if (ledger === null) return { abort: deferredOutcome('record_changed') };
+
   const committed: OrderRecord = {
     ...latest,
+    confirmationEmailDispatchLedger: ledger,
     confirmationEmailState: INTENT_STATE,
     confirmationEmailHoldReason: null,
     confirmationEmailAttemptId: frame.attemptId,
@@ -449,12 +488,12 @@ function decideRefusalHoldCommit(
 }
 
 /** Every post-intent write is guarded on this attempt still holding intent. */
-function isOurIntent(latest: OrderRecord, frame: AttemptFrame): boolean {
+function isOurIntent(latest: OrderRecord, frame: OutcomeFrame): boolean {
   return latest.confirmationEmailState === INTENT_STATE && latest.confirmationEmailAttemptId === frame.attemptId;
 }
 
 function attemptEntry(
-  frame: AttemptFrame,
+  frame: OutcomeFrame,
   outcome: ConfirmationEmailAttemptOutcome,
   detail: { providerMessageId?: string | null; providerErrorClass?: string | null; statusCode?: number | null } = {},
 ): ConfirmationEmailAttemptRecord {
@@ -481,22 +520,179 @@ const RELEASED_CLAIM = Object.freeze({
   emailResendClaimAt: null,
 });
 
-/** F4/F5, T5 and T7: the outcome, the attempt, and the claim released. */
+type LedgerOfRecord = OrderRecord['confirmationEmailDispatchLedger'];
+
+/**
+ * Append facts to the record's ledger with the one shared append rule. An
+ * idempotent re-append is a no-op; any refusal returns null and the caller
+ * aborts rather than writing a ledger the history check would reject.
+ */
+function appendFacts(latest: OrderRecord, facts: readonly unknown[]): LedgerOfRecord | null {
+  let ledger: readonly unknown[] = Array.isArray(latest.confirmationEmailDispatchLedger) ? latest.confirmationEmailDispatchLedger : [];
+  for (const fact of facts) {
+    const appended = appendLedgerFact(ledger, fact);
+    if (appended.ok !== true) return null;
+    ledger = appended.ledger;
+  }
+  return ledger as LedgerOfRecord;
+}
+
+/** What the transport reported, as the closed settled fact for this attempt. */
+export interface AttemptSettlement {
+  readonly transport: 'accepted' | 'not_submitted' | 'provider_error' | 'no_message_id' | 'submit_threw'
+    | 'refused_before_transport' | 'fenced_before_dispatch';
+  readonly providerMessageId?: string;
+  readonly statusCode?: number;
+}
+
+function settlementOf(result: FrozenDispatchTransportResult, classified: FrozenDispatchClassification): AttemptSettlement {
+  if (classified.event === 'provider_accepted') return { transport: 'accepted', providerMessageId: classified.providerMessageId };
+  const kind = result !== null && typeof result === 'object' ? (result as { kind?: unknown }).kind : undefined;
+  switch (kind) {
+    case 'not_submitted':
+      return { transport: 'not_submitted' };
+    case 'provider_error':
+      return classified.statusCode === null ? { transport: 'provider_error' } : { transport: 'provider_error', statusCode: classified.statusCode };
+    case 'no_message_id':
+    case 'accepted':
+      return { transport: 'no_message_id' };
+    default:
+      return { transport: 'submit_threw' };
+  }
+}
+
+/** The settled fact (and, on acceptance, the worker acceptance fact). */
+function settlementFacts(frame: OutcomeFrame, settlement: AttemptSettlement): readonly Record<string, unknown>[] {
+  const settled: Record<string, unknown> = { kind: 'settled', attemptId: frame.attemptId, at: frame.nowIso, transport: settlement.transport };
+  if (settlement.providerMessageId !== undefined) settled.providerMessageId = settlement.providerMessageId;
+  if (settlement.statusCode !== undefined) settled.statusCode = settlement.statusCode;
+  if (settlement.transport !== 'accepted' || settlement.providerMessageId === undefined) return [settled];
+  return [settled, {
+    kind: 'acceptance',
+    attemptId: frame.attemptId,
+    providerMessageId: settlement.providerMessageId,
+    source: 'worker',
+    at: frame.nowIso,
+  }];
+}
+
+/** INV-10: a claim is released or cleared only by the attempt that owns it. */
+function ownsClaim(latest: OrderRecord, frame: OutcomeFrame): boolean {
+  return latest.emailResendClaimId === frame.claimId && latest.emailResendClaimKind === CLAIM_KIND;
+}
+
+function hasIntentFact(latest: OrderRecord, attemptId: string): boolean {
+  const ledger: readonly unknown[] = Array.isArray(latest.confirmationEmailDispatchLedger) ? latest.confirmationEmailDispatchLedger : [];
+  return ledger.some((fact) => {
+    const f = fact as Record<string, unknown> | null;
+    return f !== null && typeof f === 'object' && f.kind === 'intent' && f.attemptId === attemptId;
+  });
+}
+
+function openIncidentIds(ledger: readonly unknown[]): readonly (string | number)[] {
+  const opened: (string | number)[] = [];
+  const closed = new Set<unknown>();
+  for (const fact of ledger) {
+    const f = fact as Record<string, unknown>;
+    // Only an unsettled-submitter incident is closed by settlement; an
+    // acceptance conflict stays open for an operator.
+    if (f.kind === 'incident' && f.type === 'unsettled_submitter') opened.push(f.incidentId as string | number);
+    else if (f.kind === 'incident_closed') closed.add(f.incidentId);
+  }
+  return opened.filter((id) => !closed.has(id));
+}
+
+/**
+ * P41: the acceptance a terminal record is bound to — the receipt, else the
+ * operator's ledger acceptance, else the provider id a confirmation_reconciled
+ * audit event recorded. Null when none is readable.
+ */
+function boundAcceptanceId(latest: OrderRecord): string | null {
+  const receipt: unknown = latest.confirmationEmailProviderMessageId;
+  if (typeof receipt === 'string' && receipt.length > 0) return receipt;
+  const ledger: readonly unknown[] = Array.isArray(latest.confirmationEmailDispatchLedger) ? latest.confirmationEmailDispatchLedger : [];
+  for (const fact of ledger) {
+    const f = fact as Record<string, unknown> | null;
+    if (f !== null && typeof f === 'object' && f.kind === 'acceptance' && f.source === 'operator'
+      && typeof f.providerMessageId === 'string' && f.providerMessageId.length > 0) return f.providerMessageId;
+  }
+  const events: unknown = latest.auditEvents;
+  if (Array.isArray(events)) {
+    for (const event of events) {
+      const e = event as { type?: unknown; meta?: unknown } | null;
+      if (e === null || typeof e !== 'object' || e.type !== 'confirmation_reconciled') continue;
+      const meta = e.meta as { providerMessageId?: unknown } | null | undefined;
+      const id = meta !== null && typeof meta === 'object' ? meta.providerMessageId : undefined;
+      if (typeof id === 'string' && id.length > 0) return id;
+    }
+  }
+  return null;
+}
+
+/**
+ * ET-11: the record left this attempt (an operator, the reaper or another
+ * writer moved it) and the transport outcome still arrived. Only the ledger
+ * changes: the settlement is appended, an acceptance that contradicts the
+ * record's resolution is an incident, and the last settlement closes any open
+ * incident. State, hold, receipt and claim are untouched.
+ */
+function decideLateSettlement(latest: OrderRecord, frame: OutcomeFrame, settlement: AttemptSettlement): OrderRecord | null {
+  if (!hasIntentFact(latest, frame.attemptId)) return null;
+  const facts: Record<string, unknown>[] = [...settlementFacts(frame, settlement)];
+  const accepted = settlement.transport === 'accepted' ? settlement.providerMessageId : undefined;
+  if (accepted !== undefined) {
+    const state = latest.confirmationEmailState;
+    const bound = boundAcceptanceId(latest);
+    if ((state === 'ACCEPTED' || state === 'RECONCILED_ACCEPTED') && bound !== null && bound !== accepted) {
+      facts.push({ kind: 'incident', incidentId: frame.attemptId, type: 'conflicting_acceptance', attemptIds: [frame.attemptId], at: frame.nowIso });
+    } else if (state === 'OWNER_AUTHORIZED_RESEND_SENT') {
+      facts.push({ kind: 'incident', incidentId: frame.attemptId, type: 'acceptance_after_resolution', attemptIds: [frame.attemptId], at: frame.nowIso });
+    }
+  }
+  const ledger = appendFacts(latest, facts);
+  if (ledger === null) return null;
+  let next: OrderRecord = { ...latest, confirmationEmailDispatchLedger: ledger };
+  if (unsettledSubmitters(next).length === 0) {
+    const closing = openIncidentIds(ledger as readonly unknown[]).map((incidentId) => (
+      { kind: 'incident_closed', incidentId, basis: 'all_submitters_settled', at: frame.nowIso }
+    ));
+    if (closing.length > 0) {
+      const closed = appendFacts(next, closing);
+      if (closed === null) return null;
+      next = { ...next, confirmationEmailDispatchLedger: closed };
+    }
+  }
+  return { ...next, updatedAt: frame.nowIso };
+}
+
+/**
+ * F4/F5, T5 and T7: the outcome, the attempt and its settlement, and the
+ * claim released when — and only when — this attempt still owns it. When the
+ * record has left the attempt, only the settlement lands (ET-11), and the
+ * result is false.
+ */
 function decideReleasingCommit(
   latest: OrderRecord,
-  frame: AttemptFrame,
+  frame: OutcomeFrame,
   decision: ConfirmationEmailTransitionDecision,
   entry: ConfirmationEmailAttemptRecord,
+  settlement: AttemptSettlement,
 ): OrderTransactionOutcome<boolean> {
-  if (!isOurIntent(latest, frame)) return { abort: false };
+  if (!isOurIntent(latest, frame)) {
+    const late = decideLateSettlement(latest, frame, settlement);
+    return late === null ? { abort: false } : { commit: late, result: false };
+  }
   if (decision.allowed !== true || decision.releasesClaim !== true || decision.permitsProviderCall !== false) return { abort: false };
+  const ledger = appendFacts(latest, settlementFacts(frame, settlement));
+  if (ledger === null) return { abort: false };
   return {
     commit: {
       ...latest,
       confirmationEmailState: decision.to,
       confirmationEmailHoldReason: decision.holdReason,
-      ...RELEASED_CLAIM,
+      ...(ownsClaim(latest, frame) ? RELEASED_CLAIM : {}),
       confirmationEmailAttempts: withAttempt(latest, entry),
+      confirmationEmailDispatchLedger: ledger,
       updatedAt: frame.nowIso,
     },
     result: true,
@@ -505,11 +701,12 @@ function decideReleasingCommit(
 
 /**
  * T8: the provider accepted and the receipt did not land. The record is held
- * with the acceptance recorded in the attempt, and the claim is NOT touched.
+ * with the acceptance recorded in the attempt and the ledger, and the claim is
+ * NOT touched.
  */
 function receiptFailedCommit(
   latest: OrderRecord,
-  frame: AttemptFrame,
+  frame: OutcomeFrame,
   holdReason: 'receipt_write_failed' | 'claim_lost_after_acceptance',
   providerMessageId: string,
 ): OrderRecord | null {
@@ -517,11 +714,14 @@ function receiptFailedCommit(
     from: INTENT_STATE, event: 'receipt_failed', actor: 'worker', holdReason,
   });
   if (decision.allowed !== true || decision.releasesClaim !== false || decision.holdReason !== holdReason) return null;
+  const ledger = appendFacts(latest, settlementFacts(frame, { transport: 'accepted', providerMessageId }));
+  if (ledger === null) return null;
   return {
     ...latest,
     confirmationEmailState: decision.to,
     confirmationEmailHoldReason: decision.holdReason,
     confirmationEmailAttempts: withAttempt(latest, attemptEntry(frame, 'accepted', { providerMessageId })),
+    confirmationEmailDispatchLedger: ledger,
     updatedAt: frame.nowIso,
   };
 }
@@ -529,14 +729,19 @@ function receiptFailedCommit(
 type ReceiptResult = 'accepted' | 'claim_moved' | 'not_ours';
 
 /** C3 (T4): state, receipt, acceptance, message id and release in one write. */
-function decideReceiptCommit(latest: OrderRecord, frame: AttemptFrame, providerMessageId: string): OrderTransactionOutcome<ReceiptResult> {
-  if (!isOurIntent(latest, frame)) return { abort: 'not_ours' };
-  if (latest.emailResendClaimId !== frame.claimId) {
+function decideReceiptCommit(latest: OrderRecord, frame: OutcomeFrame, providerMessageId: string): OrderTransactionOutcome<ReceiptResult> {
+  if (!isOurIntent(latest, frame)) {
+    const late = decideLateSettlement(latest, frame, { transport: 'accepted', providerMessageId });
+    return late === null ? { abort: 'not_ours' } : { commit: late, result: 'not_ours' };
+  }
+  if (!ownsClaim(latest, frame)) {
     const held = receiptFailedCommit(latest, frame, 'claim_lost_after_acceptance', providerMessageId);
     return held === null ? { abort: 'not_ours' } : { commit: held, result: 'claim_moved' };
   }
   const decision = evaluateConfirmationEmailTransition({ from: INTENT_STATE, event: 'provider_accepted', actor: 'worker' });
   if (decision.allowed !== true || decision.to !== 'ACCEPTED' || decision.releasesClaim !== true) return { abort: 'not_ours' };
+  const ledger = appendFacts(latest, settlementFacts(frame, { transport: 'accepted', providerMessageId }));
+  if (ledger === null) return { abort: 'not_ours' };
   return {
     commit: {
       ...latest,
@@ -548,6 +753,7 @@ function decideReceiptCommit(latest: OrderRecord, frame: AttemptFrame, providerM
       confirmationEmailDispatchDeadlineAt: null,
       ...RELEASED_CLAIM,
       confirmationEmailAttempts: withAttempt(latest, attemptEntry(frame, 'accepted', { providerMessageId })),
+      confirmationEmailDispatchLedger: ledger,
       updatedAt: frame.nowIso,
     },
     result: 'accepted',
@@ -583,11 +789,31 @@ function transportReady(transport: ConfirmationFrozenDispatchTransport): boolean
   }
 }
 
+/** True only when the live clock leaves more than the transport budget before
+ *  the intent deadline. An unreadable clock is no budget. */
+function transportBudgetRemains(intentMs: number, liveNow: (() => number) | undefined): boolean {
+  let nowMs: number;
+  try {
+    nowMs = (liveNow ?? Date.now)();
+  } catch {
+    return false;
+  }
+  if (!Number.isFinite(nowMs) || !Number.isFinite(intentMs)) return false;
+  const remaining = intentMs + CONFIRMATION_DISPATCH_DEADLINE_MS - nowMs;
+  return remaining > CONFIRMATION_DISPATCH_TRANSPORT_BUDGET_MS;
+}
+
 const UNUSABLE_ENVELOPE_REFUSALS: ReadonlySet<string> = new Set([
   'not_found', 'invalid_object', 'digest_mismatch', 'too_large', 'path_invalid',
 ]);
 
-type DispatchDeferral = ConfirmationEnvelopeSnapshotDeferral | ConfirmationFrozenDispatchDeferral;
+/** Every closed deferral reason an attempt may report: the producer's, the
+ *  dispatcher's, and whatever a prepared delivery outcome already carries
+ *  (including the fence configuration's unarmed reasons). */
+type DispatchDeferral =
+  | ConfirmationEnvelopeSnapshotDeferral
+  | ConfirmationFrozenDispatchDeferral
+  | Extract<ConfirmationEmailDeliveryOutcome, { status: 'snapshot_deferred' }>['reason'];
 
 type PreparedDispatch = { frame: AttemptFrame; envelope: ConfirmationEmailEnvelopeV1; committed: OrderRecord };
 
@@ -644,7 +870,9 @@ export async function dispatchFrozenConfirmation(
     try {
       written = await io.postTransportTransact<boolean>(
         orderId,
-        (latest) => decideReleasingCommit(latest, frame, decision, attemptEntry(frame, 'fenced_before_dispatch')),
+        (latest) => decideReleasingCommit(
+          latest, frame, decision, attemptEntry(frame, 'fenced_before_dispatch'), { transport: 'fenced_before_dispatch' },
+        ),
         notFound,
       );
     } catch (error) {
@@ -660,6 +888,22 @@ export async function dispatchFrozenConfirmation(
   const drift = io.beforeTransport();
   if (drift !== null) return deferred(drift);
 
+  // P09: the live transport budget, at the committed-intent → transport entry.
+  // Refused: the ledger-only refused_before_transport settlement (state, hold
+  // and claim untouched; DIR stays for the reaper), and nothing is sent.
+  if (!transportBudgetRemains(frame.nowMs, ctx.liveNow)) {
+    try {
+      await io.postTransportTransact<boolean>(
+        orderId,
+        (latest) => decideRefusedBeforeTransport(latest, frame),
+        notFound,
+      );
+    } catch {
+      // The intent stays unsettled; only the reaper or an operator moves it.
+    }
+    return deferred('transport_budget_elapsed');
+  }
+
   // SEND: the one provider call, with the stored request and the stored key.
   let result: FrozenDispatchTransportResult;
   try {
@@ -669,8 +913,8 @@ export async function dispatchFrozenConfirmation(
   }
   const classified = classifyFrozenDispatchResult(result);
 
-  if (classified.event === 'provider_accepted') return recordFrozenReceipt(orderId, dispatcher, ctx, frame, classified.providerMessageId);
-  return recordFrozenFailure(orderId, dispatcher, ctx, frame, classified);
+  if (classified.event === 'provider_accepted') return recordFrozenReceipt(orderId, dispatcher.gate.orderIo, ctx, frame, classified.providerMessageId);
+  return recordFrozenFailure(orderId, dispatcher.gate.orderIo, ctx, frame, classified, settlementOf(result, classified));
 }
 
 /**
@@ -683,10 +927,11 @@ export async function dispatchFrozenConfirmation(
  */
 async function recordFrozenFailure(
   orderId: string,
-  dispatcher: Extract<FrozenDispatcher, { kind: 'armed' }>,
-  ctx: FrozenDispatchContext,
-  frame: AttemptFrame,
+  io: OutcomeOrderIo,
+  ctx: Pick<FrozenDispatchContext, 'errorLog'>,
+  frame: OutcomeFrame,
   classified: Exclude<FrozenDispatchClassification, { event: 'provider_accepted' }>,
+  settlement: AttemptSettlement,
 ): Promise<ConfirmationEmailDeliveryOutcome> {
   const proven = classified.event === 'pre_dispatch_failure_proven';
   const decision = proven
@@ -702,9 +947,9 @@ async function recordFrozenFailure(
 
   let written: boolean;
   try {
-    written = await dispatcher.gate.orderIo.postTransportTransact<boolean>(
+    written = await io.postTransportTransact<boolean>(
       orderId,
-      (latest) => decideReleasingCommit(latest, frame, decision, entry),
+      (latest) => decideReleasingCommit(latest, frame, decision, entry, settlement),
       { notFound: () => false },
     );
   } catch (error) {
@@ -796,12 +1041,11 @@ async function prepareFrozenDispatch(
  */
 async function recordFrozenReceipt(
   orderId: string,
-  dispatcher: Extract<FrozenDispatcher, { kind: 'armed' }>,
-  ctx: FrozenDispatchContext,
-  frame: AttemptFrame,
+  io: OutcomeOrderIo,
+  ctx: Pick<FrozenDispatchContext, 'log' | 'errorLog'>,
+  frame: OutcomeFrame,
   providerMessageId: string,
 ): Promise<ConfirmationEmailDeliveryOutcome> {
-  const io = dispatcher.gate.orderIo;
   let receipt: ReceiptResult;
   try {
     receipt = await io.postTransportTransact<ReceiptResult>(
@@ -839,4 +1083,344 @@ async function recordFrozenReceipt(
   }
   ctx.log(`[confirmation-email] delivered orderId=${orderId} providerMessageId=${providerMessageId} via=frozen_dispatch`);
   return { status: 'sent' };
+}
+
+// ---------------------------------------------------------------------------
+// S5 (r4): the intent-fenced attempt — the sole default caller of the SDK
+// wrapper. Intent lands (ledger first) before the one transport call; every
+// outcome, including one that arrives after the record left the attempt, is
+// settled on the ledger.
+// ---------------------------------------------------------------------------
+
+/** Delivery's three-valued binding-only PPDF admission (S6). */
+export type FencedPpdfAdmission = 'blocked' | 'admit' | 'exhaust';
+
+/** The nine request-binding keys (REQUEST-BINDING-CONTRACT); compared exactly. */
+const REQUEST_BINDING_KEYS = [
+  'schemaVersion', 'canonicalDigest', 'canonicalBytes', 'templateVersion', 'accountLabel',
+  'namespace', 'idempotencyKey', 'from', 'recipientDigest',
+] as const;
+
+export type FencedRequestBinding = Readonly<Record<(typeof REQUEST_BINDING_KEYS)[number], string | number>>;
+
+/** What delivery froze for one fenced attempt, outside every transaction. */
+export interface FencedAttemptFrame {
+  readonly nowMs: number;
+  readonly claimId: string;
+  readonly attemptId: string;
+  readonly from: string;
+  readonly idempotencyKey: string;
+  readonly renderInputsKey: string;
+  readonly binding: FencedRequestBinding;
+  /** `JSON.parse` of the canonical request, deep-frozen. Never persisted. */
+  readonly payload: FrozenConfirmationRequest;
+}
+
+/** The pure inputs delivery supplies; none reads an environment or a store. */
+export interface FencedAttemptContext {
+  readonly evaluateClaimability: (order: OrderRecord) => ConfirmationEmailBlockReason | null;
+  readonly admission: (order: OrderRecord) => FencedPpdfAdmission;
+  readonly classifyLegacy: (order: OrderRecord) => ConfirmationEmailLegacyClass;
+  readonly renderInputsKey: (order: OrderRecord) => string;
+  readonly log: (line: string) => void;
+  readonly errorLog: (line: string) => void;
+  /** Tests only: the SDK client factory handed to the wrapper. */
+  readonly transportDeps?: Parameters<typeof dispatchFrozenConfirmationRequest>[2];
+  /** The live clock, read again at the SDK entry. Default: `Date.now`. */
+  readonly liveNow?: () => number;
+}
+
+type FencedIntentResult = { readonly ok: true; readonly committed: OrderRecord } | PreTransportAbort;
+
+type FencedHoldReason = 'legacy_unresolved' | 'digest_mismatch' | 'attempt_budget_exhausted';
+
+const fencedAbort = (outcome: ConfirmationEmailDeliveryOutcome): OrderTransactionOutcome<FencedIntentResult> =>
+  ({ abort: { ok: false, outcome } });
+
+function isAbsentValue(value: unknown): boolean {
+  return value === null || value === undefined;
+}
+
+function ledgerLength(order: OrderRecord): number {
+  return Array.isArray(order.confirmationEmailDispatchLedger) ? order.confirmationEmailDispatchLedger.length : 0;
+}
+
+function requestBindingsEqual(stored: unknown, expected: FencedRequestBinding): boolean {
+  if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) return false;
+  const record = stored as Record<string, unknown>;
+  return Object.keys(record).length === REQUEST_BINDING_KEYS.length
+    && REQUEST_BINDING_KEYS.every((key) => Object.prototype.hasOwnProperty.call(record, key) && record[key] === expected[key]);
+}
+
+/** A hold before intent: state, hold reason, any facts and `updatedAt` only. */
+function decideFencedHold(
+  latest: OrderRecord,
+  nowIso: string,
+  decision: ConfirmationEmailTransitionDecision,
+  reason: FencedHoldReason,
+  facts: readonly unknown[] = [],
+  audit: ReviewAuditEvent | null = null,
+): OrderTransactionOutcome<FencedIntentResult> {
+  if (decision.allowed !== true || decision.to !== 'RECONCILIATION_REQUIRED'
+    || decision.holdReason !== reason || decision.permitsProviderCall !== false) {
+    return fencedAbort({ status: 'snapshot_deferred', reason: 'model_refused' });
+  }
+  const ledger = facts.length > 0 ? appendFacts(latest, facts) : null;
+  if (facts.length > 0 && ledger === null) return fencedAbort({ status: 'snapshot_deferred', reason: 'record_changed' });
+  // Every existing audit event is kept as a prefix; one event is appended.
+  const auditPatch = audit === null
+    ? {}
+    : { auditEvents: [...(Array.isArray(latest.auditEvents) ? latest.auditEvents : []), audit] };
+  const committed: OrderRecord = {
+    ...latest,
+    ...auditPatch,
+    ...(ledger !== null ? { confirmationEmailDispatchLedger: ledger } : {}),
+    confirmationEmailState: 'RECONCILIATION_REQUIRED',
+    confirmationEmailHoldReason: reason,
+    updatedAt: nowIso,
+  };
+  return { commit: committed, result: { ok: false, outcome: { status: 'held', reason } } };
+}
+
+/** ET-05: the ledger-only settlement of a transport refused before submission. */
+function decideRefusedBeforeTransport(latest: OrderRecord, frame: OutcomeFrame): OrderTransactionOutcome<boolean> {
+  if (!hasIntentFact(latest, frame.attemptId)) return { abort: false };
+  const ledger = appendFacts(latest, settlementFacts(frame, { transport: 'refused_before_transport' }));
+  if (ledger === null) return { abort: false };
+  return { commit: { ...latest, confirmationEmailDispatchLedger: ledger }, result: true };
+}
+
+function safeRenderKey(ctx: FencedAttemptContext, order: OrderRecord): string | null {
+  try {
+    return ctx.renderInputsKey(order);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The fenced intent CAS, re-derived from `latest`: ET-01 from no state (only a
+ * record proven never dispatched; an unresolved one is the ET-02 hold), or T6
+ * from a binding-only PPDF record (ET-12 on a binding mismatch, ET-21 on an
+ * exhausted budget). Synchronous and I/O-free.
+ */
+function decideFencedIntent(
+  latest: OrderRecord,
+  frame: FencedAttemptFrame,
+  ctx: FencedAttemptContext,
+  nowIso: string,
+): OrderTransactionOutcome<FencedIntentResult> {
+  const state = latest.confirmationEmailState ?? null;
+  const fence = ctx.evaluateClaimability(latest);
+  let decision: ConfirmationEmailTransitionDecision;
+
+  if (state === null) {
+    if (fence !== null) return fencedAbort(blockedOutcome(fence).outcome);
+    const legacyClass = ctx.classifyLegacy(latest);
+    if (legacyClass === 'LEGACY_UNRESOLVED') {
+      return decideFencedHold(
+        latest,
+        nowIso,
+        evaluateConfirmationEmailTransition({ from: null, event: 'claim_acquired', actor: 'worker', legacyClass }),
+        'legacy_unresolved',
+        [{ kind: 'incident', incidentId: ledgerLength(latest), type: 'ledger_absent_legacy', attemptIds: [], at: nowIso }],
+        // ET-02: the first touch is audited; the incident is not a substitute.
+        {
+          at: nowIso,
+          type: 'confirmation_held',
+          reason: 'legacy_unresolved',
+          meta: { basis: 'legacy_first_touch', toState: 'RECONCILIATION_REQUIRED' },
+        },
+      );
+    }
+    if (safeRenderKey(ctx, latest) !== frame.renderInputsKey) return fencedAbort(deferredOutcome('record_changed').outcome);
+    if (unsettledSubmitters(latest).length > 0 || ledgerAcceptanceIds(latest).length > 0) {
+      return fencedAbort(blockedOutcome('held_for_reconciliation').outcome);
+    }
+    if (!isAbsentValue(latest.confirmationEmailRequestBinding) || ledgerLength(latest) > 0) {
+      return fencedAbort(deferredOutcome('record_changed').outcome);
+    }
+    if ((!isAbsentValue(latest.confirmationEmailFrom) && latest.confirmationEmailFrom !== frame.from)
+      || (!isAbsentValue(latest.confirmationEmailIdempotencyKey) && latest.confirmationEmailIdempotencyKey !== frame.idempotencyKey)) {
+      return fencedAbort(deferredOutcome('record_changed').outcome);
+    }
+    decision = evaluateConfirmationEmailTransition({
+      from: null, event: 'dispatch_intent', actor: 'worker', legacyClass, envelopeRequestPresent: true,
+    });
+  } else if (state === 'PROVABLY_PRE_DISPATCH_FAILED') {
+    if (fence !== 'awaiting_frozen_dispatch') {
+      return fencedAbort(fence === null ? deferredOutcome('record_changed').outcome : blockedOutcome(fence).outcome);
+    }
+    if (safeRenderKey(ctx, latest) !== frame.renderInputsKey) return fencedAbort(deferredOutcome('record_changed').outcome);
+    const admission = ctx.admission(latest);
+    if (admission === 'blocked') return fencedAbort(blockedOutcome('awaiting_frozen_dispatch').outcome);
+    if (admission === 'exhaust') {
+      return decideFencedHold(
+        latest,
+        nowIso,
+        evaluateConfirmationEmailTransition({ from: state, event: 'attempt_budget_exhausted', actor: 'worker' }),
+        'attempt_budget_exhausted',
+        [],
+        // P45: the exhausted budget is audited; the ledger is unchanged.
+        {
+          at: nowIso,
+          type: 'confirmation_held',
+          reason: 'attempt_budget_exhausted',
+          meta: { basis: 'attempt_budget_exhausted', toState: 'RECONCILIATION_REQUIRED' },
+        },
+      );
+    }
+    if (!requestBindingsEqual(latest.confirmationEmailRequestBinding, frame.binding)
+      || latest.confirmationEmailFrom !== frame.from
+      || latest.confirmationEmailIdempotencyKey !== frame.idempotencyKey) {
+      return decideFencedHold(
+        latest,
+        nowIso,
+        evaluateConfirmationEmailTransition({ from: state, event: 'integrity_fence_failed', actor: 'worker', holdReason: 'digest_mismatch' }),
+        'digest_mismatch',
+      );
+    }
+    decision = evaluateConfirmationEmailTransition({
+      from: state,
+      event: 'claim_acquired',
+      actor: 'worker',
+      claimTakeover: false,
+      firstDispatchIntentAt: latest.confirmationEmailFirstDispatchIntentAt ?? null,
+      envelopeRequestPresent: true,
+    });
+  } else {
+    return fencedAbort(fence === null ? deferredOutcome('record_changed').outcome : blockedOutcome(fence).outcome);
+  }
+
+  if (!permitsIntent(decision)) return fencedAbort({ status: 'snapshot_deferred', reason: 'model_refused' });
+
+  // W1: the earliest intent instant is carried forward, never replaced.
+  const current = latest.confirmationEmailFirstDispatchIntentAt;
+  const firstIntent = isAbsentValue(current) ? nowIso : current;
+  if (evaluateFirstDispatchIntentWrite(current, firstIntent).ok !== true) {
+    return fencedAbort(deferredOutcome('first_intent_invalid').outcome);
+  }
+  const ledger = appendFacts(latest, [{
+    kind: 'intent',
+    attemptId: frame.attemptId,
+    claimId: frame.claimId,
+    at: nowIso,
+    canonicalDigest: frame.binding.canonicalDigest,
+    path: 'fenced',
+  }]);
+  if (ledger === null) return fencedAbort(deferredOutcome('record_changed').outcome);
+
+  const committed: OrderRecord = {
+    ...latest,
+    confirmationEmailFrom: frame.from,
+    confirmationEmailIdempotencyKey: frame.idempotencyKey,
+    confirmationEmailRequestBinding: (isAbsentValue(latest.confirmationEmailRequestBinding)
+      ? frame.binding
+      : latest.confirmationEmailRequestBinding) as OrderRecord['confirmationEmailRequestBinding'],
+    confirmationEmailDispatchLedger: ledger,
+    confirmationEmailState: INTENT_STATE,
+    confirmationEmailHoldReason: null,
+    confirmationEmailAttemptId: frame.attemptId,
+    confirmationEmailFirstDispatchIntentAt: firstIntent,
+    confirmationEmailDispatchDeadlineAt: new Date(frame.nowMs + CONFIRMATION_DISPATCH_DEADLINE_MS).toISOString(),
+    emailResendClaimId: frame.claimId,
+    emailResendClaimKind: CLAIM_KIND,
+    emailResendClaimArtifact: latest.stripeSessionId ?? latest.id,
+    emailResendClaimAt: nowIso,
+    updatedAt: nowIso,
+  };
+  return { commit: committed, result: { ok: true, committed } };
+}
+
+/**
+ * One intent-fenced attempt over the bound order I/O: the guarded intent CAS,
+ * CK-T, exactly one `dispatchFrozenConfirmationRequest` call, then one outcome
+ * CAS that settles the attempt on the ledger. Before transport, a namespace
+ * fault or conflict exhaustion is a closed deferral and any other fault
+ * propagates; from the transport call on, nothing throws.
+ */
+export async function dispatchFencedAttempt(
+  orderId: string,
+  orderIo: BoundOrderIo,
+  ctx: FencedAttemptContext,
+  frame: FencedAttemptFrame,
+): Promise<ConfirmationEmailDeliveryOutcome> {
+  const nowIso = new Date(frame.nowMs).toISOString();
+  const deferred = (reason: DispatchDeferral): ConfirmationEmailDeliveryOutcome => {
+    ctx.errorLog(`[confirmation-email] fenced dispatch deferred orderId=${orderId} reason=${reason}`);
+    return { status: 'snapshot_deferred', reason };
+  };
+
+  let intent: FencedIntentResult;
+  try {
+    intent = await orderIo.guardedTransact<FencedIntentResult>(
+      orderId,
+      (latest) => decideFencedIntent(latest, frame, ctx, nowIso),
+      { notFound: () => blockedOutcome('order_not_found') },
+    );
+  } catch (error) {
+    const fault = orderIo.classifyFault(error);
+    if (fault !== null) return deferred(fault);
+    if (isVersionConflict(error)) return deferred('cas_exhausted');
+    throw error;
+  }
+  if (intent.ok === false) {
+    if (intent.outcome.status === 'held') {
+      ctx.errorLog(`[confirmation-email] fenced dispatch held orderId=${orderId} reason=${intent.outcome.reason}`);
+    } else if (intent.outcome.status === 'snapshot_deferred') {
+      ctx.errorLog(`[confirmation-email] fenced dispatch deferred orderId=${orderId} reason=${intent.outcome.reason}`);
+    }
+    return intent.outcome;
+  }
+
+  const outcomeFrame: OutcomeFrame = Object.freeze({ attemptId: frame.attemptId, claimId: frame.claimId, nowIso });
+
+  // CK-T (ET-05): nothing has been sent. The ONLY write is the settled fact
+  // `refused_before_transport`, fenced on this attempt's existing intent fact;
+  // the state (held DISPATCH_INTENT_RECORDED, or wherever it now is) and every
+  // claim field are untouched, and nothing is released. If this CAS fails,
+  // the submitter stays conservatively unsettled.
+  const drift = orderIo.beforeTransport();
+  if (drift !== null) {
+    try {
+      await orderIo.postTransportTransact<boolean>(
+        orderId,
+        (latest) => decideRefusedBeforeTransport(latest, outcomeFrame),
+        { notFound: () => false },
+      );
+    } catch {
+      // The intent stays unsettled; only the reaper or an operator moves it.
+    }
+    return deferred(drift);
+  }
+
+  // P09: the live transport budget at the committed-intent → SDK entry. A
+  // local timing fence only (not provider non-acceptance, not a socket fence):
+  // refused, the ledger-only refused_before_transport settlement lands, state
+  // and claim stay, and no SDK client is built.
+  if (!transportBudgetRemains(frame.nowMs, ctx.liveNow)) {
+    try {
+      await orderIo.postTransportTransact<boolean>(
+        orderId,
+        (latest) => decideRefusedBeforeTransport(latest, outcomeFrame),
+        { notFound: () => false },
+      );
+    } catch {
+      // The intent stays unsettled; only the reaper or an operator moves it.
+    }
+    return deferred('transport_budget_elapsed');
+  }
+
+  // SEND: the one transport call, with the frozen request and the frozen key.
+  let result: FrozenDispatchTransportResult;
+  try {
+    result = await dispatchFrozenConfirmationRequest(frame.payload, frame.idempotencyKey, ctx.transportDeps);
+  } catch (error) {
+    result = { kind: 'submit_threw', errorClass: errorClassOf(error) };
+  }
+  const classified = classifyFrozenDispatchResult(result);
+  if (classified.event === 'provider_accepted') {
+    return recordFrozenReceipt(orderId, orderIo, ctx, outcomeFrame, classified.providerMessageId);
+  }
+  return recordFrozenFailure(orderId, orderIo, ctx, outcomeFrame, classified, settlementOf(result, classified));
 }

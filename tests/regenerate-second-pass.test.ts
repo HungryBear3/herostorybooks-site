@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { padPageSet } from './support/full-page-set.ts';
+import { padPageSet, sc1BindSeed, sc1BoundBuild, sc1ProofVersion } from './support/full-page-set.ts';
 import assert from 'node:assert/strict';
 
 import { proofSourceFingerprint } from '../src/lib/fulfillment.ts';
@@ -79,8 +79,12 @@ async function seedOrder(
   if (order.proofReviewedAt && !order.proofReviewedVersion) {
     order.proofReviewedVersion = order.proofVersion ?? 'pv_test';
   }
-  await persistOrder(order);
-  return order;
+  // SC1 synthetic byte binding of the seeded proof (and the ack digest).
+  const bound = order.storyArtifactUrl && order.proofSourceFingerprint
+    ? sc1BindSeed(order, { acknowledged: Boolean(order.proofReviewedAt) })
+    : order;
+  await persistOrder(bound);
+  return bound;
 }
 
 const successProvider: ImageProvider = {
@@ -110,20 +114,21 @@ test('regeneratePage: auto-rebuilds proof on success and reports proofRefreshed:
         providers: [successProvider],
         buildProof: async (oid: string) => {
           rebuildCalled++;
-          return {
-            ok: true as const,
+          const sourceOrder = (await getOrder(oid))!;
+          // SC1: a mocked build must carry a genuine byte binding of its pages.
+          return sc1BoundBuild(sourceOrder, {
+            tag: 'refreshed',
+            sourceFingerprint: proofSourceFingerprint(sourceOrder)!,
             proofUrl: 'https://example.com/refreshed.pdf',
-            sourceFingerprint: proofSourceFingerprint((await getOrder(oid))!),
-            proofVersion: 'pv_refreshed',
-          };
+          });
         },
       },
     );
     assert.equal(result.ok, true);
-    assert.equal(result.proofRefreshed, true);
+    assert.equal(result.proofRefreshed, true, result.proofRefreshError);
     assert.equal(rebuildCalled, 1);
     assert.equal(result.snapshot?.storyArtifactUrl, 'https://example.com/refreshed.pdf');
-    assert.equal(result.snapshot?.proofVersion, 'pv_refreshed');
+    assert.equal(result.snapshot?.proofVersion, sc1ProofVersion('refreshed'));
     assert.deepEqual(
       result.snapshot,
       await getReviewSnapshot('ord_secondpass_test', { reviewToken: 're_test_stub_token' }),

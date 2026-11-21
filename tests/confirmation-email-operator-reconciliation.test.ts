@@ -150,9 +150,19 @@ function heldOrder(id: string, overrides: Record<string, unknown> = {}): OrderRe
     emailResendClaimKind: 'order_confirmation',
     emailResendClaimArtifact: `cs_test_${id}`,
     emailResendClaimAt: INTENT_AT,
+    // r4: the attempt's submitter is genuinely settled (its transport outcome
+    // is on the ledger), so the resend doors are open. Fixtures that need an
+    // unsettled submitter override this explicitly.
+    confirmationEmailDispatchLedger: SETTLED_LEDGER,
     ...overrides,
   } as unknown as OrderRecord;
 }
+
+/** Intent and settlement for CANARY.attempt: no acceptance, nothing in flight. */
+const SETTLED_LEDGER = Object.freeze([
+  { kind: 'intent', attemptId: CANARY.attempt, claimId: CANARY.claim, at: INTENT_AT, canonicalDigest: 'b'.repeat(64), path: 'frozen' },
+  { kind: 'settled', attemptId: CANARY.attempt, at: INTENT_AT, transport: 'submit_threw' },
+]);
 
 // ── Seams ───────────────────────────────────────────────────────────────────
 
@@ -504,11 +514,18 @@ test('OP-7: each door commits its modelled target, releases the confirmation cla
         }, label);
         assert.deepEqual(Object.keys(event).sort(), ['at', 'meta', 'type'], `${label}: no reason, no free text`);
 
+        // r4 S8: only the bind door appends one operator acceptance fact; the
+        // other doors leave the ledger byte-identical.
+        const expectedLedger = c.door === 'bind'
+          ? [...SETTLED_LEDGER, { kind: 'acceptance', attemptId: null, providerMessageId: MESSAGE_ID, source: 'operator', at: NOW_ISO }]
+          : [...SETTLED_LEDGER];
+        assert.deepEqual(after.confirmationEmailDispatchLedger, expectedLedger, `${label}: ledger`);
+
         // Every other field is untouched.
         const strip = (record: OrderRecord) => {
           const copy: Record<string, unknown> = { ...record };
           for (const key of ['confirmationEmailState', 'confirmationEmailHoldReason', 'emailResendClaimId', 'emailResendClaimKind',
-            'emailResendClaimArtifact', 'emailResendClaimAt', 'auditEvents', 'updatedAt']) delete copy[key];
+            'emailResendClaimArtifact', 'emailResendClaimAt', 'auditEvents', 'updatedAt', 'confirmationEmailDispatchLedger']) delete copy[key];
           return copy;
         };
         assert.deepEqual(strip(after), strip(JSON.parse(JSON.stringify(order))), `${label}: only the door fields moved`);
@@ -610,8 +627,12 @@ test('OP-11: concurrent operator + operator → exactly one transition', async (
   await isolated(async () => {
     const id = idOf('e2');
     const order = heldOrder(id);
+    // A deterministic, bounded barrier: both first-attempt commits must arrive
+    // before either proceeds. If one door were refused before its commit, the
+    // bound releases the other instead of hanging, and `arrived` fails below.
     let gate!: () => void;
     const both = new Promise<void>((resolve) => { gate = resolve; });
+    const bound = setTimeout(() => gate(), 2_000);
     let arrived = 0;
     const io = casOrderIo([order], async (_orderId, attempt) => {
       if (attempt !== 1) return;
@@ -622,7 +643,8 @@ test('OP-11: concurrent operator + operator → exactly one transition', async (
     const [a, b] = await Promise.all([
       call(io, id, DOORS.bind(order)),
       call(io, id, DOORS.resend(order)),
-    ]);
+    ]).finally(() => clearTimeout(bound));
+    assert.equal(arrived, 2, 'both doors reached their commit concurrently');
     const statuses = [a.status, b.status].sort();
     assert.deepEqual(statuses, [200, 409]);
     const loser = a.status === 409 ? a : b;
@@ -897,6 +919,152 @@ test('OP-22: the page renders only the projection, posts native forms to the rou
   assert.match(page, /describeConfirmationEmailOperatorResult\(/);
   const searchUses = [...page.matchAll(/\bconfirmationResultCode\b/g)].length;
   assert.equal(searchUses, 2, 'the raw code is read once and passed only to the lookup');
+});
+
+// ── r4 S8: settlement gate and evidence-covering token ─────────────────────
+
+test('r4 P-44(ii) / ET-20: a hold with recorded intent and no ledger refuses both resend doors as submitter_unsettled', async () => {
+  await isolated(async () => {
+    const id = idOf('aa1');
+    const order = heldOrder(id, { confirmationEmailDispatchLedger: undefined });
+    const io = casOrderIo([order]);
+    const before = io.bodyOf(id);
+    for (const door of [DOORS.prove, DOORS.resend]) {
+      const r = await call(io, id, door(order));
+      assert.equal(r.status, 409, door(order).action);
+      assert.deepEqual(r.json, { ok: false, error: 'submitter_unsettled' }, door(order).action);
+    }
+    assert.equal(io.bodyOf(id), before);
+    assert.equal(io.counts.commits, 0);
+  });
+});
+
+test('r4 legacy:claim: a legacy_unresolved hold refuses both resend doors (unknown legacy submission); bind stays open', async () => {
+  await isolated(async () => {
+    const id = idOf('aa3');
+    const legacy = heldOrder(id, { confirmationEmailHoldReason: 'legacy_unresolved' });
+    const io = casOrderIo([legacy]);
+    const before = io.bodyOf(id);
+    for (const door of [DOORS.prove, DOORS.resend]) {
+      const r = await call(io, id, door(legacy));
+      assert.equal(r.status, 409, door(legacy).action);
+      assert.deepEqual(r.json, { ok: false, error: 'submitter_unsettled' }, door(legacy).action);
+    }
+    assert.equal(io.bodyOf(id), before, 'no write on a refused door');
+    assert.equal(io.counts.commits, 0);
+    assert.deepEqual(projectConfirmationEmailForOperator(legacy).availableDoors, ['bind_acceptance']);
+    // Binding provider evidence is still possible, and is the only way out.
+    const bound = await call(io, id, DOORS.bind(legacy));
+    assert.equal(bound.status, 200);
+    assert.equal(io.recordOf(id).confirmationEmailState, 'RECONCILED_ACCEPTED');
+  });
+});
+
+test('r4 P-59 / P-32: the token changes on audit-only acceptance evidence and on a ledger append at the ring cap', () => {
+  const order = heldOrder(idOf('aa2'));
+  const audited = {
+    ...order,
+    auditEvents: [{ at: NOW_ISO, type: 'confirmation_reconciled', meta: { providerMessageId: MESSAGE_ID } }],
+  } as unknown as OrderRecord;
+  assert.notEqual(tokenOf(audited), tokenOf(order), 'P-59: audit-only acceptance evidence');
+  const ring = Array.from({ length: 20 }, (_, i) => ({ attemptId: `ring-${i}`, claimId: 'c', intentAt: INTENT_AT, outcome: 'ambiguous' }));
+  const full = heldOrder(idOf('aa3'), { confirmationEmailAttempts: ring, confirmationEmailDispatchLedger: undefined });
+  const appended = {
+    ...full,
+    confirmationEmailDispatchLedger: [{ kind: 'settled', attemptId: CANARY.attempt, at: NOW_ISO, transport: 'accepted', providerMessageId: MESSAGE_ID }],
+  } as unknown as OrderRecord;
+  assert.notEqual(tokenOf(appended), tokenOf(full), 'P-32: a ledger append with the ring at its cap');
+});
+
+// ── EMAIL-P60: recorded acceptance forbids the resend attestation ──────────
+
+const P60_UNION: Array<[string, Record<string, unknown>, string]> = [
+  ['ledger worker acceptance', {
+    confirmationEmailDispatchLedger: [
+      SETTLED_LEDGER[0],
+      { kind: 'settled', attemptId: CANARY.attempt, at: INTENT_AT, transport: 'accepted', providerMessageId: 'msg-p60-ledger' },
+      { kind: 'acceptance', attemptId: CANARY.attempt, providerMessageId: 'msg-p60-ledger', source: 'worker', at: INTENT_AT },
+    ],
+  }, 'msg-p60-ledger'],
+  ['receipt message id', { confirmationEmailProviderMessageId: 'msg-p60-receipt' }, 'msg-p60-receipt'],
+  ['receipt instants', { confirmationEmailSentAt: INTENT_AT, confirmationEmailAcceptedAt: INTENT_AT }, MESSAGE_ID],
+  ['confirmation_reconciled audit', {
+    auditEvents: [{ at: INTENT_AT, type: 'confirmation_reconciled', meta: { providerMessageId: 'msg-p60-audit' } }],
+  }, 'msg-p60-audit'],
+  ['attempt ring acceptance', {
+    confirmationEmailAttempts: [
+      { attemptId: CANARY.attempt, claimId: CANARY.claim, intentAt: INTENT_AT, outcome: 'accepted', providerMessageId: 'msg-p60-ring' },
+    ],
+  }, 'msg-p60-ring'],
+];
+
+for (const [index, [label, overrides, boundId]] of P60_UNION.entries()) {
+  test(`EMAIL-P60 ${label}: resend_attestation is 409 door_not_permitted with zero changes; the projection agrees; a consistent bind_acceptance stays permitted`, async (t) => {
+    await isolated(async () => {
+      const id = idOf(`6${index}a`);
+      const order = heldOrder(id, overrides);
+      const io = casOrderIo([order]);
+      const before = io.bodyOf(id);
+      const fetchBefore = FETCH_CALLS;
+      const store = storeSpy();
+      const { deps, errors } = operatorDeps(io, { storeIo: store.io });
+      const r = await call(io, id, DOORS.resend(order), { deps });
+      assert.equal(r.status, 409, label);
+      assert.deepEqual(r.json, { ok: false, error: 'door_not_permitted' }, label);
+      assert.equal(io.bodyOf(id), before, `${label}: durable bytes unchanged`);
+      assert.equal(io.counts.commits, 0, `${label}: no commit, no version change`);
+      const after = io.recordOf(id);
+      for (const key of ['emailResendClaimId', 'emailResendClaimKind', 'emailResendClaimArtifact', 'emailResendClaimAt']) {
+        assert.equal((after as unknown as Record<string, unknown>)[key], (order as unknown as Record<string, unknown>)[key], `${label}: ${key} not released`);
+      }
+      assert.equal(FETCH_CALLS, fetchBefore, `${label}: zero provider calls`);
+      assert.equal(store.calls(), 0, `${label}: the envelope store is untouched`);
+      assert.deepEqual(errors, []);
+
+      const view = projectConfirmationEmailForOperator(order);
+      assert.equal(view.availableDoors.includes('resend_attestation'), false, `${label}: the projection offers no resend door`);
+      assert.equal(view.availableDoors.includes('bind_acceptance'), true, `${label}: bind stays offered`);
+      assert.equal(view.expectedToken, tokenOf(order));
+      t.diagnostic(`EMAIL-FACTS ${JSON.stringify({
+        row: 'P60', source: label, status: r.status, error: r.json?.error ?? null, commits: io.counts.commits,
+        unmutated: io.bodyOf(id) === before, providerCalls: FETCH_CALLS - fetchBefore, storeCalls: store.calls(), doors: view.availableDoors,
+      })}`);
+
+      // Distinct: binding the consistent acceptance is still the way out.
+      const io2 = casOrderIo([order]);
+      const bound = await call(io2, id, DOORS.bind(order, boundId));
+      assert.equal(bound.status, 200, `${label}: consistent bind`);
+      assert.deepEqual(bound.json, { ok: true, result: 'reconciled_accepted' });
+      assert.equal(io2.recordOf(id).confirmationEmailState, 'RECONCILED_ACCEPTED');
+    });
+  });
+}
+
+test('EMAIL-P60 auth, origin, token and settlement checks are retained ahead of the acceptance refusal', async () => {
+  await isolated(async () => {
+    const ring = [{ attemptId: CANARY.attempt, claimId: CANARY.claim, intentAt: INTENT_AT, outcome: 'accepted', providerMessageId: 'msg-p60-ring' }];
+    const id = idOf('6fa');
+    const order = heldOrder(id, { confirmationEmailAttempts: ring });
+    const io = casOrderIo([order]);
+    const unauthed = await call(io, id, DOORS.resend(order), { authed: false });
+    assert.equal(unauthed.status, 401);
+    assert.equal(unauthed.reads.count, 0);
+    const foreign = await call(io, id, DOORS.resend(order), { origin: 'https://evil.example.invalid' });
+    assert.equal(foreign.status, 403);
+    assert.equal(foreign.reads.count, 0);
+    const stale = await call(io, id, { ...DOORS.resend(order), expectedToken: tokenOf(heldOrder(id)) });
+    assert.equal(stale.status, 409);
+    assert.deepEqual(stale.json, { ok: false, error: 'stale_record' });
+    assert.deepEqual(io.counts, { read: 0, transact: 1, commits: 0 }, 'only the stale-token CAS ran, and it aborted');
+
+    // An unsettled submitter still reports itself first.
+    const unsettled = heldOrder(idOf('6fb'), { confirmationEmailAttempts: ring, confirmationEmailDispatchLedger: undefined });
+    const io2 = casOrderIo([unsettled]);
+    const r = await call(io2, unsettled.id, DOORS.resend(unsettled));
+    assert.equal(r.status, 409);
+    assert.deepEqual(r.json, { ok: false, error: 'submitter_unsettled' });
+    assert.equal(io2.counts.commits, 0);
+  });
 });
 
 test('OP-23: no reconciliation path reaches a provider — source and file-end spies', () => {

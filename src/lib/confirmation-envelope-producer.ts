@@ -465,6 +465,36 @@ export function resolveConfirmationEnvelopeWriter(writerDeps?: ConfirmationEnvel
   return Object.freeze({ kind: 'armed', writer, orderIo });
 }
 
+/** The fence's bound order I/O, or the namespace refusal that ends the attempt. */
+export type ConfirmationFenceOrderIoResult =
+  | { readonly ok: true; readonly namespace: string; readonly orderIo: BoundOrderIo }
+  | { readonly ok: false; readonly reason: ConfirmationEnvelopeWriterRefusalReason };
+
+/**
+ * S2 (r4): the bound order I/O for the intent fence, from `env` alone and
+ * independent of the writer flag. The same namespace rules as the writer gate:
+ * the supplied environment is frozen into one snapshot, its namespace settled
+ * from that snapshot (unresolvable → refusal), compared once with the ambient
+ * namespace (CK-A; disagreement → refusal), then bound. The returned I/O is the
+ * private constructor's: provenance-verified reads and commits, CK-G before
+ * every guarded write, an unguarded post-transport commit and CK-T. Neither
+ * the binding nor the raw order I/O is returned. Reads no order and calls no
+ * SDK or order-store function.
+ */
+export function resolveConfirmationFenceOrderIo(
+  env: NodeJS.ProcessEnv,
+  injected?: ConfirmationRawOrderIo,
+): ConfirmationFenceOrderIoResult {
+  const snapshot = Object.freeze({ ...env }) as NodeJS.ProcessEnv;
+  const ns = resolveConfirmationEnvelopeWriterNamespace(snapshot);
+  if (ns.ok === false) return Object.freeze({ ok: false, reason: 'namespace_invalid' });
+  const boundary = readBoundaryNamespace();
+  if (!(boundary.ok === true && boundary.namespace === ns.namespace)) return Object.freeze({ ok: false, reason: 'namespace_disagreement' });
+  const bound = bindOrderNamespace(ns.namespace);
+  if (bound.ok === false) return Object.freeze({ ok: false, reason: 'order_binding_invalid' });
+  return Object.freeze({ ok: true, namespace: ns.namespace, orderIo: createBoundOrderIo(bound.binding, injected, ns.namespace) });
+}
+
 // ---------------------------------------------------------------------------
 // Enrollment, the render-input key and the request (architecture §4.3, §5.7)
 // ---------------------------------------------------------------------------

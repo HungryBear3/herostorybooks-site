@@ -17,6 +17,7 @@ import type { OrderRecord } from '../src/lib/orders.ts';
 import type { StoryContent } from '../src/lib/fulfillment-types.ts';
 import { retryOrderFulfillment, resendDigitalDelivery } from '../src/lib/admin-actions.ts';
 import { saveTextChangeRequest } from '../src/lib/page-review.ts';
+import { withSc1Bytes } from './support/full-page-set.ts';
 
 // Tests for delivery-email failure isolation. All identifiers and content in
 // this file are synthetic; no production incident/customer identifier is kept.
@@ -73,7 +74,8 @@ async function makeDigitalOrder(
   return order;
 }
 
-const PASS_DEPS_WITHOUT_EMAIL: FulfillmentDeps = {
+// SC1: byte-backed image reads and upload readback (owned in-memory reader).
+const PASS_DEPS_WITHOUT_EMAIL: FulfillmentDeps = withSc1Bytes({
   generateStory: async () => MOCK_STORY,
   generateImages: async (prompts) => prompts.map((_, i) => `https://img.example.com/page${i}.png`),
   buildPdf: async () => MOCK_PDF,
@@ -81,7 +83,7 @@ const PASS_DEPS_WITHOUT_EMAIL: FulfillmentDeps = {
     `https://cdn.example.com/${orderId}/${filename}`,
   sleep: async () => {},
   getBaseUrl: () => 'https://test.herostorybooks.com',
-};
+} satisfies FulfillmentDeps);
 
 // ── Test 1: digital delivery email failure → delivery_email_failed ────────────
 

@@ -18,10 +18,34 @@ import type { StoryWithMeta } from './story-generator.ts';
 import { generateStoryImageResults, requireCompleteImageResults } from './image-generator.ts';
 import type { GeneratedImageResult } from './image-generator.ts';
 import { buildPdf, buildPrintCoverPdf, buildPrintInteriorPdf, getPrintInteriorPageCount } from './pdf-builder.ts';
-import { calculateCoverDimensions, submitPrintJob } from './lulu.ts';
+import { calculateCoverDimensions, prepareStandardPrintTransport, submitPrintJob } from './lulu.ts';
 import { printDeliveryContactRefusal } from './print-delivery-contact.ts';
 import { sendDigitalDeliveryEmail, sendProofReadyEmail, sendLifecycleEmail, sendOperatorFailureAlert } from './order-email.ts';
 import { proofRenderSourceFingerprint, proofStoryFromPageArtifacts } from './review-source-identity.ts';
+import { getBlobNamespace } from './blob-namespace.ts';
+import {
+  assertStrictRenderBuffersUnchanged,
+  bindingRefusal,
+  buildProofArtifactBinding,
+  coverSafeSlug,
+  defaultReadArtifactBytes,
+  evidenceAgeWithin,
+  evidenceRefusal,
+  expeditedFactsMatchEvidence,
+  proofBuildBindingConsistent,
+  readReleaseArtifactEvidence,
+  readRenderImageInputs,
+  releaseEvidenceDigest,
+  sha256Hex,
+  strictRenderOptions,
+  verifyBindingInvariants,
+  verifyUploadedArtifact,
+  type BindingContext,
+  type ProofArtifactBindingV1,
+  type ReadArtifactBytes,
+  type ReleaseArtifactEvidence,
+  type Sc1StrictRenderOptions,
+} from './artifact-byte-binding.ts';
 
 // ── Per-page artifact selection (proof rebuild) ───────────────────────────────
 
@@ -88,12 +112,26 @@ export interface FulfillmentDeps {
    * PageArtifact. When this is set it takes precedence over generateImages.
    */
   generateImageResults?: (prompts: string[], order: OrderRecord) => Promise<GeneratedImageResult[]>;
-  buildPdf?: (story: StoryContent, order: OrderRecord, urls: (string | null)[]) => Promise<Buffer>;
-  buildPrintInteriorPdf?: (story: StoryContent, order: OrderRecord, urls: (string | null)[]) => Promise<Buffer>;
+  /** SC1 callers pass strict options (frozenImageBuffers, strictImageInputs). */
+  buildPdf?: (story: StoryContent, order: OrderRecord, urls: (string | null)[], options?: Sc1StrictRenderOptions) => Promise<Buffer>;
+  buildPrintInteriorPdf?: (story: StoryContent, order: OrderRecord, urls: (string | null)[], options?: Sc1StrictRenderOptions) => Promise<Buffer>;
   buildPrintCoverPdf?: (widthPoints: number, heightPoints: number, title: string, order: OrderRecord) => Buffer;
   calculateCoverDimensions?: (order: OrderRecord, interiorPageCount: number) => Promise<{ widthPt: number; heightPt: number }>;
   uploadArtifact?: (orderId: string, buffer: Buffer, filename: string) => Promise<string>;
   submitPrint?: (order: OrderRecord, options?: { authorization?: ExpeditedDispatchAuthorization }) => Promise<{ jobId: string }>;
+  /**
+   * SC1 prepared post-fence submit (dependency precedence 1). Called once before
+   * E2; the returned function is the only post-fence await. When injected, an
+   * also-injected submitPrint is never called.
+   */
+  prepareSubmitPrint?: (
+    order: OrderRecord,
+    options?: { authorization?: ExpeditedDispatchAuthorization },
+  ) => Promise<(fencedOrder: OrderRecord) => Promise<{ jobId: string }>>;
+  /** SC1: fetch used only by the default standard prepared Lulu transport. */
+  luluFetch?: typeof globalThis.fetch;
+  /** SC1 owned raw-byte reader seam (producer acquisition, readback, E1, E2). */
+  readArtifactBytes?: ReadArtifactBytes;
   sleep?: (ms: number) => Promise<void>;
   getBaseUrl?: () => string;
 }
@@ -304,6 +342,16 @@ async function commitProofPatchIfSourceCurrent(
       if (proofSourceFingerprint(next, currentPages) !== sourceFingerprint) {
         return { abort: false };
       }
+      // SC1: an approved book is frozen; a print job/attempt is never erased by
+      // a publication; and the candidate binding must hold against the proposed
+      // record, its current normalized pages and the live namespace.
+      if (current.reviewStatus === 'approved') return { abort: false };
+      if (current.printJobId || current.printSubmissionAttemptedAt) return { abort: false };
+      if (verifyBindingInvariants(next, {
+        print: isPrintFormat(next.bookFormat),
+        pageImageUrls: pageImageUrlsFromArtifacts(currentPages),
+      })) return { abort: false };
+      if (next.proofArtifactBinding?.namespace !== resolveBlobNamespaceOrNull()) return { abort: false };
       return { commit: next, result: true };
     },
     { notFound: () => false },
@@ -463,6 +511,7 @@ async function runWithRetry(
       // state over a concurrent refund, so terminate without another build.
       if (
         errMsg === 'proof_source_changed_during_build'
+        || errMsg.startsWith('sc1_terminal:')
         || errMsg.includes('paymentStatus=refunded')
       ) {
         const current = await getOrder(orderId);
@@ -620,12 +669,31 @@ async function runDigitalFulfillment(order: OrderRecord, claimId: string, deps: 
     pageArtifacts: seededPageArtifacts,
     layoutVersion: NEW_PROOF_LAYOUT_VERSION,
   };
-  const pdfBuffer = await _buildPdf(story, orderForBuild, allUrls);
+  // SC1: one bounded acquisition per distinct URL; the renderer consumes owned
+  // copies of exactly those bytes (no hidden fetch, no placeholder).
+  const sc1Namespace = getBlobNamespace();
+  const sc1Reader = deps.readArtifactBytes ?? defaultReadArtifactBytes;
+  const frozenInputs = await readRenderImageInputs({ urls: allUrls, orderId: order.id, namespace: sc1Namespace, reader: sc1Reader });
+  const proofRenderOptions = strictRenderOptions(frozenInputs);
+  const pdfBuffer = await _buildPdf(story, orderForBuild, allUrls, proofRenderOptions);
+  assertStrictRenderBuffersUnchanged(frozenInputs, proofRenderOptions);
   await requireClaimedFulfillmentState(order.id, claimId, {});
 
   const proofVersion = newProofVersion();
   const pdfUrl = await _upload(order.id, pdfBuffer, proofArtifactPath(proofVersion));
+  await verifyUploadedArtifact({
+    role: 'proof', url: pdfUrl, bytes: pdfBuffer, orderId: order.id, proofVersion, namespace: sc1Namespace, reader: sc1Reader,
+  });
   const sourceFingerprint = proofRenderSourceFingerprint({ story, order: orderForBuild, imageUrls: allUrls });
+  const proofArtifactBinding = buildProofArtifactBinding({
+    producer: 'runDigitalFulfillment',
+    proofVersion,
+    sourceFingerprint,
+    namespace: sc1Namespace,
+    renderInputs: frozenInputs.slots,
+    proof: { url: pdfUrl, bytes: pdfBuffer },
+    interior: null,
+  });
 
   const proofApprovalToken = order.proofApprovalToken ?? crypto.randomBytes(24).toString('hex');
   const reviewUrl = `${_getBaseUrl()}/review/${order.id}?token=${proofApprovalToken}`;
@@ -646,6 +714,21 @@ async function runDigitalFulfillment(order: OrderRecord, claimId: string, deps: 
     proofVersion,
     proofReviewedAt: null,
     proofReviewedVersion: null,
+    // SC1: bind this revision; clear stale approval digests and print state
+    // (the commit refuses rather than erase a real print job/attempt).
+    proofArtifactBinding,
+    proofReviewedBindingDigest: null,
+    wholeBookApprovedBindingDigest: null,
+    printInteriorArtifactUrl: null,
+    printInteriorMd5: null,
+    printInteriorPageCount: null,
+    printInteriorProofVersion: null,
+    printCoverArtifactUrl: null,
+    printCoverMd5: null,
+    printCoverSha256: null,
+    printSubmissionAttemptedAt: null,
+    printSubmissionProofVersion: null,
+    printSubmissionEvidenceDigest: null,
     proofApprovalToken,
     pageArtifacts: seededPageArtifacts,
     printTitle: story.title,
@@ -799,15 +882,29 @@ async function runPrintFulfillment(order: OrderRecord, claimId: string, deps: Fu
     pageArtifacts: seededPageArtifacts,
     layoutVersion: NEW_PROOF_LAYOUT_VERSION,
   };
-  const previewBuffer = await _buildPdf(story, orderForBuild, allUrls);
+  // SC1: one bounded acquisition feeds both renderers with owned copies.
+  const sc1Namespace = getBlobNamespace();
+  const sc1Reader = deps.readArtifactBytes ?? defaultReadArtifactBytes;
+  const frozenInputs = await readRenderImageInputs({ urls: allUrls, orderId: order.id, namespace: sc1Namespace, reader: sc1Reader });
+  const proofRenderOptions = strictRenderOptions(frozenInputs);
+  const previewBuffer = await _buildPdf(story, orderForBuild, allUrls, proofRenderOptions);
+  assertStrictRenderBuffersUnchanged(frozenInputs, proofRenderOptions);
   await requireClaimedFulfillmentState(order.id, claimId, {});
-  const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls);
+  const interiorRenderOptions = strictRenderOptions(frozenInputs);
+  const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls, interiorRenderOptions);
+  assertStrictRenderBuffersUnchanged(frozenInputs, interiorRenderOptions);
   await requireClaimedFulfillmentState(order.id, claimId, {});
 
   const proofVersion = newProofVersion();
   const proofUrl = await _upload(order.id, previewBuffer, proofArtifactPath(proofVersion));
+  await verifyUploadedArtifact({
+    role: 'proof', url: proofUrl, bytes: previewBuffer, orderId: order.id, proofVersion, namespace: sc1Namespace, reader: sc1Reader,
+  });
   await requireClaimedFulfillmentState(order.id, claimId, {});
   const interiorUrl = await _upload(order.id, interiorBuffer, `interiors/${proofVersion}.pdf`);
+  await verifyUploadedArtifact({
+    role: 'interior', url: interiorUrl, bytes: interiorBuffer, orderId: order.id, proofVersion, namespace: sc1Namespace, reader: sc1Reader,
+  });
   const sourceFingerprint = proofRenderSourceFingerprint({ story, order: orderForBuild, imageUrls: allUrls });
 
   const proofApprovalToken = crypto.randomBytes(24).toString('hex');
@@ -818,6 +915,15 @@ async function runPrintFulfillment(order: OrderRecord, claimId: string, deps: Fu
   // to customers.
   const reviewUrl = `${baseUrl}/review/${order.id}?token=${proofApprovalToken}`;
   const interiorPageCount = getPrintInteriorPageCount(story, order);
+  const proofArtifactBinding = buildProofArtifactBinding({
+    producer: 'runPrintFulfillment',
+    proofVersion,
+    sourceFingerprint,
+    namespace: sc1Namespace,
+    renderInputs: frozenInputs.slots,
+    proof: { url: proofUrl, bytes: previewBuffer },
+    interior: { url: interiorUrl, bytes: interiorBuffer, pageCount: interiorPageCount },
+  });
 
   // seededPageArtifacts was already computed and persisted earlier (before
   // PDF build), so we just re-use it in the final state write below.
@@ -841,8 +947,13 @@ async function runPrintFulfillment(order: OrderRecord, claimId: string, deps: Fu
     printTitle: story.title,
     printCoverArtifactUrl: null,
     printCoverMd5: null,
+    printCoverSha256: null,
     printSubmissionAttemptedAt: null,
     printSubmissionProofVersion: null,
+    printSubmissionEvidenceDigest: null,
+    proofArtifactBinding,
+    proofReviewedBindingDigest: null,
+    wholeBookApprovedBindingDigest: null,
     pageArtifacts: seededPageArtifacts,
     storyMeta,
     reviewStatus: 'in_review',
@@ -903,6 +1014,103 @@ async function runPrintFulfillment(order: OrderRecord, claimId: string, deps: Fu
 
 // ── Print production (post-approval) ──────────────────────────────────────────
 
+// SC1 release helpers (pure CAS predicates stay synchronous and I/O-free).
+
+/** Live namespace (env read only); null when it cannot be resolved. */
+function resolveBlobNamespaceOrNull(): string | null {
+  try {
+    return getBlobNamespace();
+  } catch {
+    return null;
+  }
+}
+
+/** Print applicability (existing isPrintFormat) and the record's renderer page URLs. */
+function sc1BindingContext(order: OrderRecord): BindingContext {
+  return {
+    print: isPrintFormat(order.bookFormat),
+    pageImageUrls: pageImageUrlsFromArtifacts(order.pageArtifacts ?? []),
+  };
+}
+
+/** Timing-safe capability equality on UTF-8 bytes. */
+function approvalTokenMatches(stored: string | null | undefined, presented: string): boolean {
+  if (typeof stored !== 'string' || typeof presented !== 'string') return false;
+  const left = Buffer.from(stored);
+  const right = Buffer.from(presented);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+/**
+ * E1: read only when a pre-transaction view already passes every earlier claim
+ * check, so an invalid token or an existing refusal causes zero artifact reads.
+ * The claim CAS re-evaluates everything against the fresh record.
+ */
+async function readPreclaimEvidence(
+  orderId: string,
+  token: string,
+  deps: FulfillmentDeps,
+): Promise<ReleaseArtifactEvidence | null> {
+  const view = await getOrder(orderId);
+  if (!view || !view.proofApprovalToken || !approvalTokenMatches(view.proofApprovalToken, token)) return null;
+  if (view.fulfillmentStatus === 'submitting_to_print' || view.fulfillmentStatus === 'complete' || view.printJobId) return null;
+  if (printReleaseRefusal(view, ['proof_ready'])) return null;
+  if (bindingRefusal(view, sc1BindingContext(view))) return null;
+  return readReleaseArtifactEvidence({
+    order: view,
+    includeCover: false,
+    namespace: resolveBlobNamespaceOrNull(),
+    reader: deps.readArtifactBytes ?? defaultReadArtifactBytes,
+  });
+}
+
+/**
+ * SC1 attempt-fence predicates, evaluated after the existing ones inside the
+ * fence transaction: bindingRefusal -> evidenceRefusal(E2, served cover) -> E2
+ * age -> claimed token -> live namespace === E2 === binding -> expedited facts.
+ */
+function attemptFenceRefusal(
+  current: OrderRecord,
+  e2: ReleaseArtifactEvidence,
+  args: { claimedToken: string; authorization?: ExpeditedDispatchAuthorization; nowMs: number },
+): string | null {
+  const context = sc1BindingContext(current);
+  const bindingCode = bindingRefusal(current, context);
+  if (bindingCode) return bindingCode;
+  const evidenceCode = evidenceRefusal(current, e2, { includeCover: true });
+  if (evidenceCode) return evidenceCode;
+  if (!evidenceAgeWithin(e2, args.nowMs)) return 'artifact_evidence_stale';
+  if (!approvalTokenMatches(current.proofApprovalToken, args.claimedToken)) return 'submission_attempt_fence_failed';
+  const liveNamespace = resolveBlobNamespaceOrNull();
+  const binding = current.proofArtifactBinding as ProofArtifactBindingV1;
+  if (liveNamespace === null || liveNamespace !== e2.namespace || e2.namespace !== binding.namespace) {
+    return 'artifact_namespace_mismatch';
+  }
+  if (args.authorization && !expeditedFactsMatchEvidence(args.authorization.artifact, e2)) return 'artifact_bytes_mismatch';
+  return null;
+}
+
+/**
+ * Dependency precedence (ADDENDUM 5.3): injected prepareSubmitPrint, else an
+ * injected submitPrint as the post-fence function (no default preparation, no
+ * token request), else the default lane transport. The standard default
+ * captures only the token here; its body is derived from the fenced record.
+ */
+async function preparePostFenceSubmit(
+  order: OrderRecord,
+  authorization: ExpeditedDispatchAuthorization | undefined,
+  deps: FulfillmentDeps,
+): Promise<(fencedOrder: OrderRecord) => Promise<{ jobId: string }>> {
+  const options = authorization ? { authorization } : undefined;
+  if (deps.prepareSubmitPrint) return deps.prepareSubmitPrint(order, options);
+  if (deps.submitPrint) {
+    const submit = deps.submitPrint;
+    return (fencedOrder) => submit(fencedOrder, options);
+  }
+  if (authorization) return (fencedOrder) => submitPrintJob(fencedOrder, { authorization });
+  return prepareStandardPrintTransport(order, { fetch: deps.luluFetch });
+}
+
 function printReleaseRefusal(
   order: OrderRecord,
   allowedFulfillmentStatuses: readonly string[],
@@ -946,8 +1154,11 @@ function printReleaseRefusal(
   return null;
 }
 
-async function runPrintProduction(order: OrderRecord, deps: FulfillmentDeps): Promise<void> {
-  const _submitPrint = deps.submitPrint ?? submitPrintJob;
+async function runPrintProduction(
+  order: OrderRecord,
+  deps: FulfillmentDeps,
+  release: { claimedToken: string },
+): Promise<void> {
   const _upload = deps.uploadArtifact ?? defaultUploadArtifact;
   const _calculateCoverDimensions = deps.calculateCoverDimensions ?? calculateCoverDimensions;
   const _buildPrintCoverPdf = deps.buildPrintCoverPdf ?? buildPrintCoverPdf;
@@ -963,19 +1174,56 @@ async function runPrintProduction(order: OrderRecord, deps: FulfillmentDeps): Pr
   //   - the order must not already be in print/shipped
   const initialRefusal = printReleaseRefusal(order, ['submitting_to_print']);
   if (initialRefusal) throw new Error(`Refusing print: ${initialRefusal}`);
+  const initialBindingRefusal = bindingRefusal(order, sc1BindingContext(order));
+  if (initialBindingRefusal) throw new Error(`Refusing print: ${initialBindingRefusal}`);
+  const sc1Reader = deps.readArtifactBytes ?? defaultReadArtifactBytes;
 
   let hydratedOrder = order;
   let generatedCover: Buffer | undefined;
-  if (!order.printCoverArtifactUrl || !order.printCoverMd5) {
+  // SC1 cover hydration: reuse only a complete URL + MD5 + SHA-256 tuple (its
+  // served bytes are verified at E2). A partial tuple is refused, never
+  // regenerated: the flat cover path is exclusive-create and would collide.
+  const coverTupleCount = [order.printCoverArtifactUrl, order.printCoverMd5, order.printCoverSha256].filter(Boolean).length;
+  if (coverTupleCount !== 0 && coverTupleCount !== 3) throw new Error('Refusing print: artifact_binding_missing');
+  if (coverTupleCount === 0) {
     const dims = await _calculateCoverDimensions(order, order.printInteriorPageCount);
     const coverBuffer = await _buildPrintCoverPdf(dims.widthPt, dims.heightPt, order.printTitle, order);
     generatedCover = coverBuffer;
-    const safeSlug = order.childName.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 40);
+    const safeSlug = coverSafeSlug(order.childName);
     const coverUrl = await _upload(order.id, coverBuffer, `${safeSlug}-cover.pdf`);
-    hydratedOrder = (await updateFulfillmentState(order.id, paidFulfillmentPatch(order, {
-      printCoverArtifactUrl: coverUrl,
-      printCoverMd5: md5Hex(coverBuffer),
-    }))) ?? { ...order, printCoverArtifactUrl: coverUrl, printCoverMd5: md5Hex(coverBuffer) };
+    const coverMd5 = md5Hex(coverBuffer);
+    const coverSha256 = sha256Hex(coverBuffer);
+    const expectedBindingDigest = order.proofArtifactBinding?.bindingDigest ?? null;
+    // Conditional cover commit: the claimed revision and binding must still be
+    // current, with no attempt/job and no cover tuple written meanwhile.
+    const coverCommitted = await withOrderTransaction<OrderRecord | null>(
+      order.id,
+      (current) => {
+        if (
+          current.fulfillmentStatus !== 'submitting_to_print'
+          || current.paymentStatus !== 'paid'
+          || current.refundedAt
+          || current.stripeRefundId
+          || current.refundClaimId
+          || current.proofVersion !== order.proofVersion
+          || (current.proofArtifactBinding?.bindingDigest ?? null) !== expectedBindingDigest
+          || current.printSubmissionAttemptedAt
+          || current.printJobId
+          || current.printCoverArtifactUrl
+          || current.printCoverMd5
+          || current.printCoverSha256
+        ) return { abort: null };
+        const next = applyFulfillmentPatchTo(current, {
+          printCoverArtifactUrl: coverUrl,
+          printCoverMd5: coverMd5,
+          printCoverSha256: coverSha256,
+        });
+        return { commit: next, result: next };
+      },
+      { notFound: () => null },
+    );
+    if (!coverCommitted) throw new Error('Refusing print: artifact_binding_missing');
+    hydratedOrder = coverCommitted;
   }
 
   // Cover generation is slow. Re-read and re-evaluate the complete gate at the
@@ -986,6 +1234,8 @@ async function runPrintProduction(order: OrderRecord, deps: FulfillmentDeps): Pr
     ? printReleaseRefusal(authoritative, ['submitting_to_print'])
     : 'order_not_found';
   if (boundaryRefusal) throw new Error(`Refusing print: ${boundaryRefusal}`);
+  const boundaryBindingRefusal = bindingRefusal(authoritative!, sc1BindingContext(authoritative!));
+  if (boundaryBindingRefusal) throw new Error(`Refusing print: ${boundaryBindingRefusal}`);
   if (preclaimShippingGate(order) !== 'standard' && (
     authoritative!.proofVersion !== order.proofVersion || authoritative!.proofSourceFingerprint !== order.proofSourceFingerprint ||
     authoritative!.printInteriorArtifactUrl !== order.printInteriorArtifactUrl || authoritative!.printInteriorMd5 !== order.printInteriorMd5 ||
@@ -995,13 +1245,25 @@ async function runPrintProduction(order: OrderRecord, deps: FulfillmentDeps): Pr
   // Persist the ambiguity fence BEFORE the irreversible POST. A crash or lost
   // response after this write must require provider reconciliation, never an
   // ordinary retry that could create a second physical print job.
-  const preflight = await prepareProductionDispatch(authoritative!, generatedCover);
+  const preflight = await prepareProductionDispatch(authoritative!, generatedCover, { readArtifactBytes: deps.readArtifactBytes });
   if (preflight.kind === 'hold') throw new Error(`shipping_hold:${preflight.reason}`);
   const authorization = preflight.kind === 'authorized' ? preflight.authorization : undefined;
   const expectedProofVersion = authoritative!.proofVersion;
+  // SC1: all cover work is done. Prepare the post-fence submit (standard lane:
+  // token only), then read E2 (served proof, interior, cover and page images).
+  // E2 is frozen and never refreshed inside a transaction retry.
+  const postFence = await preparePostFenceSubmit(authoritative!, authorization, deps);
+  const e2 = await readReleaseArtifactEvidence({
+    order: authoritative!,
+    includeCover: true,
+    namespace: resolveBlobNamespaceOrNull(),
+    reader: sc1Reader,
+  });
+  const fence: { refusal: string | null } = { refusal: null };
   const submissionOrder = await withOrderTransaction<OrderRecord | null>(
     order.id,
     (current) => {
+      fence.refusal = null;
       const refusal = printReleaseRefusal(current, ['submitting_to_print']);
       if (
         refusal ||
@@ -1012,20 +1274,31 @@ async function runPrintProduction(order: OrderRecord, deps: FulfillmentDeps): Pr
       ) {
         return { abort: null };
       }
+      const sc1Refusal = attemptFenceRefusal(current, e2, {
+        claimedToken: release.claimedToken,
+        authorization,
+        nowMs: Date.now(),
+      });
+      if (sc1Refusal) {
+        fence.refusal = sc1Refusal;
+        return { abort: null };
+      }
       const next = {
         ...current,
         printSubmissionAttemptedAt: new Date().toISOString(),
         printSubmissionProofVersion: expectedProofVersion,
+        printSubmissionEvidenceDigest: releaseEvidenceDigest(e2),
         updatedAt: new Date().toISOString(),
       };
       return { commit: next, result: next };
     },
     { notFound: () => null },
   );
-  if (!submissionOrder) throw new Error('Refusing print: submission_attempt_fence_failed');
+  if (!submissionOrder) throw new Error(`Refusing print: ${fence.refusal ?? 'submission_attempt_fence_failed'}`);
   const expectedSubmissionAt = submissionOrder.printSubmissionAttemptedAt;
 
-  const result = await _submitPrint(submissionOrder, authorization ? { authorization } : undefined);
+  // The only await between the committed fence and the provider POST.
+  const result = await postFence(submissionOrder);
 
   const afterPrint = await withOrderTransaction<OrderRecord | null>(
     order.id,
@@ -1111,6 +1384,8 @@ export type ProofBuildSuccess = {
   printInteriorPageCount?: number;
   printInteriorProofVersion?: string;
   printTitle?: string;
+  /** SC1: byte binding of exactly these artifacts; required at runtime. */
+  binding?: ProofArtifactBindingV1;
 };
 
 export type ProofBuildResult =
@@ -1126,7 +1401,9 @@ export function isUsableProofBuild(
   return (
     typeof r.proofUrl === 'string' && r.proofUrl.length > 0 &&
     typeof r.sourceFingerprint === 'string' && r.sourceFingerprint.length > 0 &&
-    typeof r.proofVersion === 'string' && r.proofVersion.length > 0
+    typeof r.proofVersion === 'string' && r.proofVersion.length > 0 &&
+    // SC1: a build without a self-consistent byte binding is not usable.
+    proofBuildBindingConsistent(result, false)
   );
 }
 
@@ -1140,7 +1417,8 @@ export function isUsablePrintProofBuild(
     typeof result.printInteriorMd5 === 'string' && result.printInteriorMd5.length > 0 &&
     typeof result.printInteriorPageCount === 'number' && result.printInteriorPageCount > 0 &&
     result.printInteriorProofVersion === result.proofVersion &&
-    typeof result.printTitle === 'string' && result.printTitle.length > 0
+    typeof result.printTitle === 'string' && result.printTitle.length > 0 &&
+    proofBuildBindingConsistent(result, true)
   );
 }
 
@@ -1203,7 +1481,13 @@ export async function buildProofArtifactFromPageArtifacts(
 
   let candidate: ProofBuildSuccess;
   try {
-    const pdfBuffer = await _buildPdf(story, orderForBuild, allUrls);
+    // SC1: one bounded acquisition per distinct URL feeds both renderers.
+    const sc1Namespace = getBlobNamespace();
+    const sc1Reader = deps.readArtifactBytes ?? defaultReadArtifactBytes;
+    const frozenInputs = await readRenderImageInputs({ urls: allUrls, orderId: order.id, namespace: sc1Namespace, reader: sc1Reader });
+    const proofRenderOptions = strictRenderOptions(frozenInputs);
+    const pdfBuffer = await _buildPdf(story, orderForBuild, allUrls, proofRenderOptions);
+    assertStrictRenderBuffersUnchanged(frozenInputs, proofRenderOptions);
     const afterProofRender = await getOrder(order.id);
     if (!afterProofRender) return { ok: false, error: 'order_not_found' };
     if (hasMediaBackedCustomStorySource(afterProofRender)) {
@@ -1211,9 +1495,15 @@ export async function buildProofArtifactFromPageArtifacts(
     }
     // Immutable, version-keyed path. Never reuses a published proof path.
     const proofUrl = await _upload(order.id, pdfBuffer, proofArtifactPath(proofVersion));
+    await verifyUploadedArtifact({
+      role: 'proof', url: proofUrl, bytes: pdfBuffer, orderId: order.id, proofVersion, namespace: sc1Namespace, reader: sc1Reader,
+    });
     candidate = { ok: true, proofUrl, sourceFingerprint, proofVersion };
+    let interiorForBinding: { url: string; bytes: Buffer; pageCount: number } | null = null;
     if (isPrintFormat(order.bookFormat)) {
-      const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls);
+      const interiorRenderOptions = strictRenderOptions(frozenInputs);
+      const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls, interiorRenderOptions);
+      assertStrictRenderBuffersUnchanged(frozenInputs, interiorRenderOptions);
       const afterInteriorRender = await getOrder(order.id);
       if (!afterInteriorRender) return { ok: false, error: 'order_not_found' };
       if (hasMediaBackedCustomStorySource(afterInteriorRender)) {
@@ -1228,7 +1518,25 @@ export async function buildProofArtifactFromPageArtifacts(
       candidate.printInteriorPageCount = getPrintInteriorPageCount(story, orderForBuild);
       candidate.printInteriorProofVersion = proofVersion;
       candidate.printTitle = story.title;
+      const interiorUrlForBinding = candidate.printInteriorArtifactUrl ?? '';
+      await verifyUploadedArtifact({
+        role: 'interior', url: interiorUrlForBinding, bytes: interiorBuffer, orderId: order.id, proofVersion, namespace: sc1Namespace, reader: sc1Reader,
+      });
+      interiorForBinding = {
+        url: interiorUrlForBinding,
+        bytes: interiorBuffer,
+        pageCount: candidate.printInteriorPageCount ?? 0,
+      };
     }
+    candidate.binding = buildProofArtifactBinding({
+      producer: 'buildProofArtifactFromPageArtifacts',
+      proofVersion,
+      sourceFingerprint,
+      namespace: sc1Namespace,
+      renderInputs: frozenInputs.slots,
+      proof: { url: proofUrl, bytes: pdfBuffer },
+      interior: interiorForBinding,
+    });
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -1284,6 +1592,10 @@ export async function rebuildProofFromPageArtifacts(
     proofVersion: built.proofVersion,
     proofReviewedAt: null,
     proofReviewedVersion: null,
+    // SC1: the binding moves with the revision; both approval digests clear.
+    proofArtifactBinding: built.binding ?? null,
+    proofReviewedBindingDigest: null,
+    wholeBookApprovedBindingDigest: null,
     ...(isPrintFormat(order.bookFormat) && isUsablePrintProofBuild(built)
       ? {
           printInteriorArtifactUrl: built.printInteriorArtifactUrl,
@@ -1293,8 +1605,10 @@ export async function rebuildProofFromPageArtifacts(
           printTitle: built.printTitle,
           printCoverArtifactUrl: null,
           printCoverMd5: null,
+          printCoverSha256: null,
           printSubmissionAttemptedAt: null,
           printSubmissionProofVersion: null,
+          printSubmissionEvidenceDigest: null,
         }
       : {}),
   });
@@ -1486,6 +1800,8 @@ export async function approvePrintProof(
   deps: FulfillmentDeps = {},
 ): Promise<{ ok: boolean; error?: string }> {
   type ClaimResult = { claimed: true; order: OrderRecord } | { claimed: false; ok: boolean; error?: string };
+  // SC1 E1: bounded pre-claim evidence, read outside the transaction and frozen.
+  const e1 = await readPreclaimEvidence(orderId, token, deps);
   let claim: ClaimResult;
   try {
     claim = await withOrderTransaction<ClaimResult>(
@@ -1512,6 +1828,12 @@ export async function approvePrintProof(
         }
         const refusal = printReleaseRefusal(order, ['proof_ready']);
         if (refusal) return { abort: { claimed: false, ok: false, error: refusal } };
+        // SC1: binding checks, then E1 evidence checks, before the shipping hold.
+        const sc1BindingCode = bindingRefusal(order, sc1BindingContext(order));
+        if (sc1BindingCode) return { abort: { claimed: false, ok: false, error: sc1BindingCode } };
+        if (!e1) return { abort: { claimed: false, ok: false, error: 'print_release_busy' } };
+        const sc1EvidenceCode = evidenceRefusal(order, e1, { includeCover: false });
+        if (sc1EvidenceCode) return { abort: { claimed: false, ok: false, error: sc1EvidenceCode } };
 
         if (preclaimShippingGate(order) === 'hold') {
           const read = readOrderInitialShipping(order);
@@ -1549,7 +1871,7 @@ export async function approvePrintProof(
   // ambiguous response can create a second physical job. A failure is parked
   // for explicit reconciliation against the durable submitting_to_print claim.
   try {
-    await runPrintProduction(claim.order, deps);
+    await runPrintProduction(claim.order, deps, { claimedToken: token });
     return { ok: true };
   } catch (error) {
     const expedited = readOrderInitialShipping(claim.order).kind !== 'absent';
@@ -1568,7 +1890,7 @@ export async function approvePrintProof(
         }
         // Standard-lane detail is a fixed refusal code or a Lulu phase/HTTP class:
         // provider and transport text can echo the delivery contact.
-        const detail = expedited || /^(?:Refusing print: (?:not_print_order|order_not_paid|order_refunded|refund_in_progress|print_already_submitted|proof_not_ready|whole_book_not_approved|pages_not_accepted|incomplete_page_set|proof_unavailable|proof_stale|proof_ack_missing|proof_ack_stale|print_artifacts_missing|print_interior_stale|shipping_address_missing|shipping_contact_missing|order_not_found|submission_attempt_fence_failed)|print_job_binding_requires_reconciliation|Lulu (?:auth failed [1-5]\d\d|auth unavailable|API error [1-5]\d\d|print-job transport failed|print-job response unreadable|API success response missing print job id; outcome requires reconciliation))$/.test(message)
+        const detail = expedited || /^(?:Refusing print: (?:not_print_order|order_not_paid|order_refunded|refund_in_progress|print_already_submitted|proof_not_ready|whole_book_not_approved|pages_not_accepted|incomplete_page_set|proof_unavailable|proof_stale|proof_ack_missing|proof_ack_stale|print_artifacts_missing|print_interior_stale|shipping_address_missing|shipping_contact_missing|order_not_found|submission_attempt_fence_failed|binding_missing|binding_corrupt|artifact_binding_missing|artifact_bytes_mismatch|artifact_unreadable|artifact_oversize|artifact_unsupported_scheme|artifact_namespace_mismatch|artifact_evidence_deadline|artifact_evidence_stale)|print_job_binding_requires_reconciliation|Lulu (?:auth failed [1-5]\d\d|auth unavailable|API error [1-5]\d\d|print-job transport failed|print-job response unreadable|API success response missing print job id; outcome requires reconciliation))$/.test(message)
           ? message
           : 'print_error_detail_withheld';
         const next: OrderRecord = {

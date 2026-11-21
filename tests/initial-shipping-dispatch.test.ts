@@ -21,10 +21,18 @@ const { createPrivateShippingDraftAccess } = await import('../src/lib/initial-sh
 const { receiptDigest, classifySignedPayment, recordPrivateReceipt } = await import('../src/lib/initial-shipping-settlement.ts');
 const { sha256, planInitialShippingProduct, parseInitialShippingCommercialPolicy } = await import('../src/lib/initial-shipping-contract.ts');
 const { PROVIDER, POLICY_RAW, CONTACT, FP, ORDER, fakePrivateSdk, fakeLuluFetch, syntheticOrderBlob, fakeMarkerStore } = await import('./support/initial-shipping-fixture.ts');
-const { padPageSet } = await import('./support/full-page-set.ts');
+const { padPageSet, createSc1Fixture, sc1ImageBytesFor, sc1ProofVersion } = await import('./support/full-page-set.ts');
+const { buildProofArtifactBinding, sha256Hex } = await import('../src/lib/artifact-byte-binding.ts');
+const { pageImageUrlsFromArtifacts } = await import('../src/lib/fulfillment.ts');
+const { getBlobNamespace } = await import('../src/lib/blob-namespace.ts');
 const pdf = Buffer.from('%PDF-1.4\nsynthetic immutable bytes\n%%EOF');
 const md5 = createHash('md5').update(pdf).digest('hex');
 const artifact = (name: string) => `https://syntheticorders.public.blob.vercel-storage.com/orders/${ORDER}/${name}.pdf`;
+// SC1 role paths (ADDENDUM 2.1): revision-keyed proof/interior leaves, flat cover slug leaf.
+const PV = sc1ProofVersion('v1');
+const PROOF_URL = artifact(`proofs/${PV}`);
+const INTERIOR_URL = artifact(`interiors/${PV}`);
+const COVER_URL = artifact('synthetic-child-cover');
 async function journey(run: (j: any) => Promise<void>) {
   const env = { ...process.env }; const orders = syntheticOrderBlob(); files = orders.files; sdk = fakePrivateSdk();
   const privateGet = sdk.io.get;
@@ -84,17 +92,32 @@ async function journey(run: (j: any) => Promise<void>) {
       checkoutIntakeMediaRetention: { status: 'active', activatedAt: new Date().toISOString() }, initialShipping: metadata,
       initialShippingSettlement: { version: 1, state: 'committed', receiptDigest: receiptDigest(payment), reason: null, updatedAt: new Date().toISOString() },
       fulfillmentStatus: 'proof_ready', status: 'preview_ready', reviewStatus: 'approved', layoutVersion: 'modern_full_bleed',
-      pageArtifacts: normalizePageArtifactTextLayouts(padPageSet([])), proofApprovalToken: 'synthetic-approval', proofVersion: 'proof-v1',
-      proofReviewedVersion: 'proof-v1', proofReviewedAt: new Date().toISOString(), storyArtifactUrl: artifact('proof'),
-      printInteriorArtifactUrl: artifact('interior'), printInteriorMd5: md5, printInteriorPageCount: 32, printInteriorProofVersion: 'proof-v1',
-      printCoverArtifactUrl: artifact('cover'), printCoverMd5: md5, printTitle: 'Synthetic book' };
+      pageArtifacts: normalizePageArtifactTextLayouts(padPageSet([])), proofApprovalToken: 'synthetic-approval', proofVersion: PV,
+      proofReviewedVersion: PV, proofReviewedAt: new Date().toISOString(), storyArtifactUrl: PROOF_URL,
+      printInteriorArtifactUrl: INTERIOR_URL, printInteriorMd5: md5, printInteriorPageCount: 32, printInteriorProofVersion: PV,
+      printCoverArtifactUrl: COVER_URL, printCoverMd5: md5, printCoverSha256: sha256Hex(pdf), printTitle: 'Synthetic book' };
     order.updatedAt = new Date().toISOString(); // retention activation must not postdate updatedAt
     order.proofSourceFingerprint = proofSourceFingerprint(order);
+    // SC1: a genuine binding over the exact bytes the store serves (real PNG page hashes).
+    const pageUrls = pageImageUrlsFromArtifacts(order.pageArtifacts);
+    const renderInputs = [pageUrls[0] ?? null, ...pageUrls].map((url, index) => {
+      const bytes = sc1ImageBytesFor(String(url));
+      return { slot: index, pageIndex: index === 0 ? null : index - 1, url: url as string, sha256: sha256Hex(bytes), bytes: bytes.byteLength };
+    });
+    order.proofArtifactBinding = buildProofArtifactBinding({ producer: 'runPrintFulfillment', proofVersion: PV,
+      sourceFingerprint: order.proofSourceFingerprint, namespace: getBlobNamespace(), renderInputs,
+      proof: { url: PROOF_URL, bytes: pdf }, interior: { url: INTERIOR_URL, bytes: pdf, pageCount: 32 } });
+    order.proofReviewedBindingDigest = order.proofArtifactBinding.bindingDigest;
+    order.wholeBookApprovedBindingDigest = order.proofArtifactBinding.bindingDigest;
+    // SC1 E1/E2 evidence reader only: registered store bytes and real PNG page bytes. The dispatch
+    // keeps its own fenced fetch reader (globalThis.fetch below), so its reads/refusals stay observable.
+    const sc1 = createSc1Fixture();
+    for (const url of [PROOF_URL, INTERIOR_URL, COVER_URL]) sc1.serve(url, pdf);
     order.checkoutIntake.orderContractDigest = checkoutIntakeOrderContractDigest(order);
     const path = `orders/${ORDER}.json`; files.set(path, { body: JSON.stringify(order), version: 1 });
     process.env.HSB_INITIAL_EXPEDITED_QUOTES_ENABLED = 'false'; process.env.HSB_INITIAL_EXPEDITED_CHECKOUT_ENABLED = 'false';
     const edit = (patch: any) => { const f = files.get(path)!; files.set(path, { body: JSON.stringify({ ...JSON.parse(f.body), ...patch }), version: f.version + 1 }); };
-    try { await run({ order, posts, reads, sdk, edit, read: () => getOrderAuthoritative(ORDER), approve: (deps: any = {}) => approvePrintProof(ORDER, 'synthetic-approval', deps),
+    try { await run({ order, posts, reads, sdk, edit, read: () => getOrderAuthoritative(ORDER), approve: (deps: any = {}) => approvePrintProof(ORDER, 'synthetic-approval', { readArtifactBytes: sc1.reader, ...deps }),
       adapter: orders.adapter,
       mode: (v: string) => { mode = v; }, hook: (fn: any) => { hook = fn; } }); }
     catch (error) { if (error instanceof Error && error.cause) throw error.cause; throw error; }
@@ -120,11 +143,11 @@ for (const mode of ['lost','error']) test(`provider ${mode} is sanitized and fen
   assert.ok(!JSON.stringify(o).includes(CONTACT.name)); assert.ok(!o.printJobId);
 }));
 test('proof replacement during slow cover cannot authorize old generated cover for a new proof', () => journey(async j => {
-  j.edit({ printCoverArtifactUrl: null, printCoverMd5: null });
+  j.edit({ printCoverArtifactUrl: null, printCoverMd5: null, printCoverSha256: null });
   const result = await j.approve({ calculateCoverDimensions: async () => {
     j.edit({ proofVersion: 'proof-v2', proofReviewedVersion: 'proof-v2', printInteriorProofVersion: 'proof-v2' });
     return { widthPt: 1200, heightPt: 600 };
-  }, buildPrintCoverPdf: () => pdf, uploadArtifact: async () => artifact('cover') });
+  }, buildPrintCoverPdf: () => pdf, uploadArtifact: async () => COVER_URL });
   assert.equal(result.ok, false); assert.equal(j.posts.length, 0); assert.ok(!(await j.read()).printSubmissionAttemptedAt);
 }));
 test('standard approval retains original payload and never reads private dispatch artifacts', () => journey(async j => {
@@ -147,7 +170,7 @@ for (const mode of ['uncommitted','malformed','private-malformed','wrong-account
     if (mode === 'layout') j.edit({ layoutVersion: 'legacy_bottom_band' });
     if (mode === 'md5') j.edit({ printInteriorMd5: '0'.repeat(32) });
     if (mode === 'foreign-url') j.edit({ printInteriorArtifactUrl: 'https://foreign.public.blob.vercel-storage.com/orders/x/interior.pdf' });
-    if (mode === 'foreign-path') j.edit({ printInteriorArtifactUrl: artifact('interior').replace('/orders/', '/foreign/') });
+    if (mode === 'foreign-path') j.edit({ printInteriorArtifactUrl: INTERIOR_URL.replace('/orders/', '/foreign/') });
     if (mode === 'proof-source') j.edit({ proofSourceFingerprint: '0'.repeat(64) });
     if (mode === 'refunded') j.edit({ paymentStatus: 'refunded', refundedAt: new Date().toISOString() });
     const result = await j.approve(); assert.equal(result.ok, false); assert.equal(j.posts.length, 0);
@@ -206,15 +229,15 @@ for (const mode of ['refund','proof','receipt','artifact','expiry']) test(`canon
   finally { Date.now = clock; }
 }));
 test('refund during cover remains refunded with zero POST', () => journey(async j => {
-  j.edit({ printCoverArtifactUrl: null, printCoverMd5: null });
+  j.edit({ printCoverArtifactUrl: null, printCoverMd5: null, printCoverSha256: null });
   assert.equal((await j.approve({ calculateCoverDimensions: async () => { j.edit({ paymentStatus: 'refunded', refundedAt: new Date().toISOString() }); return { widthPt: 1200, heightPt: 600 }; },
-    buildPrintCoverPdf: () => pdf, uploadArtifact: async () => artifact('cover') })).ok, false);
+    buildPrintCoverPdf: () => pdf, uploadArtifact: async () => COVER_URL })).ok, false);
   assert.equal((await j.read()).paymentStatus, 'refunded'); assert.equal(j.posts.length, 0);
 }));
 test('generated cover reuses its exact bytes instead of refetching', () => journey(async j => {
-  j.edit({ printCoverArtifactUrl: null, printCoverMd5: null });
+  j.edit({ printCoverArtifactUrl: null, printCoverMd5: null, printCoverSha256: null });
   assert.equal((await j.approve({ calculateCoverDimensions: async () => ({ widthPt: 1200, heightPt: 600 }), buildPrintCoverPdf: () => pdf,
-    uploadArtifact: async () => artifact('cover') })).ok, true);
+    uploadArtifact: async () => COVER_URL })).ok, true);
   assert.equal(j.posts.length, 1); assert.equal(j.reads.length, 2);
 }));
 test('final artifact authorization contains actual SHA256, and copied capability cannot authorize the adapter', () => journey(async j => {
@@ -225,7 +248,7 @@ test('final artifact authorization contains actual SHA256, and copied capability
   const expected = createHash('sha256').update(pdf).digest('hex');
   assert.deepEqual([preflight.authorization.artifact.interiorSha256, preflight.authorization.artifact.coverSha256, preflight.authorization.artifact.proofSha256], [expected, expected, expected]);
   assert.ok(Object.isFrozen(preflight.authorization));
-  await assert.rejects(() => submitPrintJob({ ...j.order, printSubmissionAttemptedAt: new Date().toISOString(), printSubmissionProofVersion: 'proof-v1' },
+  await assert.rejects(() => submitPrintJob({ ...j.order, printSubmissionAttemptedAt: new Date().toISOString(), printSubmissionProofVersion: PV },
     { authorization: { ...preflight.authorization } }), /shipping_dispatch_authorization_required/);
   assert.equal(j.posts.length, 0);
 }));

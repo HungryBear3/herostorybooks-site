@@ -88,7 +88,7 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -157,6 +157,20 @@ function localStore<T>(fn: () => Promise<T> | T): Promise<T> {
     },
     fn,
   ).finally(() => rmSync(dir, { recursive: true, force: true }));
+}
+
+/**
+ * History foundation (R7): `persistOrder`/`persistNewOrder` now refuse to
+ * CREATE a record that already carries confirmation history. A held or frozen
+ * record is pre-existing stored history, so it is seeded as raw stored bytes
+ * in the local store layout (`<storeDir>/<id>.json`), exactly as a record
+ * written before this slice would exist. This never bypasses R7 for a write
+ * under test; every assertion below still runs through the real readers.
+ */
+function seedStoredHistoricalOrder(order: OrderRecord): void {
+  const dir = process.env.HSB_ORDER_STORE_DIR;
+  assert.ok(dir, 'seedStoredHistoricalOrder needs the temporary local store');
+  writeFileSync(path.join(dir, `${order.id}.json`), `${JSON.stringify(order, null, 2)}\n`, 'utf8');
 }
 
 /** The schedulers are fire-and-forget, so wait on observable state. */
@@ -374,10 +388,19 @@ interface RuntimeRule {
 /** Runtime reach into the new modules is permitted from exactly these places,
  *  per specifier (A3-4 R2 GA-1: a non-empty array of rules per file). */
 const RUNTIME_IMPORT_ALLOWLIST: Record<string, RuntimeRule[]> = {
-  'src/lib/confirmation-email-delivery.ts': [{
-    specifier: /confirmation-email-state(?:\.ts)?$/,
-    bindings: ['isConfirmationEmailHeldState'],
-  }],
+  // r4 S6 (GUARD-DECLARATION-CORRECTION2-SEALED): the held set, the legacy
+  // classifier for the fenced first touch, and the two ledger readers; the
+  // envelope canonicalizer and digest for the fenced frame. Nothing else.
+  'src/lib/confirmation-email-delivery.ts': [
+    {
+      specifier: /confirmation-email-state(?:\.ts)?$/,
+      bindings: ['isConfirmationEmailHeldState', 'classifyLegacyConfirmationRecord', 'unsettledSubmitters', 'ledgerAcceptanceIds'],
+    },
+    {
+      specifier: /confirmation-email-envelope(?:\.ts)?$/,
+      bindings: ['digestConfirmationRequest', 'canonicalizeConfirmationRequest'],
+    },
+  ],
   // A3-2: the private envelope store validates what it returns.
   'src/lib/confirmation-envelope-config.ts': [{
     specifier: /confirmation-email-envelope(?:\.ts)?$/,
@@ -410,14 +433,28 @@ const RUNTIME_IMPORT_ALLOWLIST: Record<string, RuntimeRule[]> = {
     },
     {
       specifier: /confirmation-email-state(?:\.ts)?$/,
-      bindings: ['appendConfirmationEmailAttempt', 'evaluateConfirmationEmailTransition', 'evaluateFirstDispatchIntentWrite'],
+      // r4 S5: plus the ledger append and the two ledger readers (sealed).
+      bindings: ['appendConfirmationEmailAttempt', 'evaluateConfirmationEmailTransition', 'evaluateFirstDispatchIntentWrite',
+        'appendLedgerFact', 'unsettledSubmitters', 'ledgerAcceptanceIds'],
     },
   ],
   // A3-6: the reaper and the operator doors ask the model, append the attempt
-  // and close the projected state over the model's own list.
+  // and close the projected state over the model's own list. r4 S8: plus the
+  // ledger append and the two ledger readers (sealed).
   'src/lib/confirmation-email-reconciliation.ts': [{
     specifier: /confirmation-email-state(?:\.ts)?$/,
-    bindings: ['CONFIRMATION_EMAIL_STATES', 'appendConfirmationEmailAttempt', 'evaluateConfirmationEmailTransition'],
+    bindings: ['CONFIRMATION_EMAIL_STATES', 'appendConfirmationEmailAttempt', 'evaluateConfirmationEmailTransition',
+      'appendLedgerFact', 'unsettledSubmitters', 'ledgerAcceptanceIds'],
+  }],
+  // History foundation (T1): orders.ts runs the R3/R4 comparator inside every
+  // record writer, so it reaches exactly the three pure state predicates at
+  // runtime. Binding and whole-ledger validation stay internal to orders.ts.
+  // No transition evaluator, attempt writer, append helper, envelope,
+  // transport or storage authority is granted; its two type-only imports are
+  // unchanged.
+  'src/lib/orders.ts': [{
+    specifier: /confirmation-email-state(?:\.ts)?$/,
+    bindings: ['isConfirmationEmailStateValue', 'isPermittedConfirmationStateEdge', 'validateConfirmationLedgerAppend'],
   }],
 };
 
@@ -529,23 +566,48 @@ test('I1-2: nothing outside the accepted boundary reaches the envelope or state 
 
 test('I1-2: the accepted type-only boundary in orders.ts is present and still type-only', () => {
   const refs = findModuleReferences('src/lib/orders.ts');
-  assert.equal(refs.length, 2, 'orders.ts must carry exactly the two accepted imports');
-  for (const ref of refs) {
-    assert.equal(ref.typeOnly, true, `${ref.specifier} must be imported as types only`);
-  }
+  // History foundation: the two accepted type-only imports plus exactly one
+  // named runtime import of the three pure history predicates.
+  assert.equal(refs.length, 3, 'orders.ts must carry exactly the two type-only imports and the one history import');
+  const typeRefs = refs.filter((ref) => ref.typeOnly);
+  const runtimeRefs = refs.filter((ref) => !ref.typeOnly);
   assert.deepEqual(
-    refs.map((ref) => ref.specifier).sort(),
+    typeRefs.map((ref) => ref.specifier).sort(),
     ['./confirmation-email-envelope.ts', './confirmation-email-state.ts'],
-    'both accepted type-only imports must remain',
+    'both accepted type-only imports must remain type-only',
   );
+  assert.equal(runtimeRefs.length, 1, 'exactly one runtime import');
+  assert.equal(runtimeRefs[0].specifier, './confirmation-email-state.ts', 'the envelope module is never reached at runtime');
+  assert.deepEqual(
+    [...runtimeRefs[0].bindings].sort(),
+    ['isConfirmationEmailStateValue', 'isPermittedConfirmationStateEdge', 'validateConfirmationLedgerAppend'],
+    'only the three pure history predicates are reached at runtime',
+  );
+  assert.deepEqual(runtimeReachOffenders('src/lib/orders.ts', refs), []);
+  // Real negative: one extra binding (the transition evaluator) is refused.
+  const widened = refs.map((ref) => (ref.typeOnly ? ref : { ...ref, bindings: [...ref.bindings, 'evaluateConfirmationEmailTransition'] }));
+  assert.equal(runtimeReachOffenders('src/lib/orders.ts', widened).length, 1, 'a widened runtime import must be refused');
+  // The earlier five-binding form (ledger + binding predicates) is refused too.
+  const fiveBindings = refs.map((ref) => (ref.typeOnly ? ref : { ...ref, bindings: [...ref.bindings, 'isValidConfirmationLedger', 'isConfirmationRequestBinding'] }));
+  assert.equal(runtimeReachOffenders('src/lib/orders.ts', fiveBindings).length, 1, 'the five-binding import must be refused');
 });
 
-test('I1-2: the delivery module reaches the state module for the held set and nothing else', () => {
+test('I1-2: the delivery module reaches the state and envelope modules through exactly the sealed sets', () => {
   const refs = findModuleReferences('src/lib/confirmation-email-delivery.ts');
-  assert.equal(refs.length, 1, 'delivery must carry exactly one reference to the new modules');
-  assert.equal(refs[0].typeOnly, false, 'the held-set predicate is a runtime value, as accepted');
-  assert.deepEqual(refs[0].bindings, ['isConfirmationEmailHeldState']);
-  assert.match(refs[0].specifier, /confirmation-email-state(?:\.ts)?$/);
+  assert.equal(refs.length, 2, 'delivery must carry exactly two references to the new modules');
+  assert.ok(refs.every((ref) => ref.typeOnly === false), 'both are runtime named imports');
+  const state = refs.find((ref) => /confirmation-email-state(?:\.ts)?$/.test(ref.specifier))!;
+  const envelope = refs.find((ref) => /confirmation-email-envelope(?:\.ts)?$/.test(ref.specifier))!;
+  assert.deepEqual(state.bindings, ['isConfirmationEmailHeldState', 'classifyLegacyConfirmationRecord', 'unsettledSubmitters', 'ledgerAcceptanceIds']);
+  assert.deepEqual(envelope.bindings, ['digestConfirmationRequest', 'canonicalizeConfirmationRequest']);
+  assert.deepEqual(runtimeReachOffenders('src/lib/confirmation-email-delivery.ts', refs), []);
+  // Real negatives: an extra state binding, an extra envelope binding, an
+  // alias-free second statement, and the transition evaluator are refused.
+  const widen = (match: RegExp, extra: string) => refs.map((ref) => (match.test(ref.specifier) ? { ...ref, bindings: [...ref.bindings, extra] } : ref));
+  assert.equal(runtimeReachOffenders('src/lib/confirmation-email-delivery.ts', widen(/confirmation-email-state/, 'appendLedgerFact')).length, 1);
+  assert.equal(runtimeReachOffenders('src/lib/confirmation-email-delivery.ts', widen(/confirmation-email-state/, 'evaluateConfirmationEmailTransition')).length, 1);
+  assert.equal(runtimeReachOffenders('src/lib/confirmation-email-delivery.ts', widen(/confirmation-email-envelope/, 'buildConfirmationEmailEnvelope')).length, 1);
+  assert.equal(runtimeReachOffenders('src/lib/confirmation-email-delivery.ts', [...refs, { ...state }]).length, 1, 'a second statement is refused');
 });
 
 /** Every field the candidate added to `OrderRecord`. Nothing writes them yet;
@@ -562,13 +624,18 @@ const NEW_RECORD_FIELDS = [
   'confirmationEmailHoldReason',
   // A3-7: declared only; nothing writes it until OD-3.
   'confirmationEmailRetentionHoldUntil',
+  // History foundation: declared and enforced (R2/R3) in orders.ts only; no
+  // producer writes them in this slice.
+  'confirmationEmailRequestBinding',
+  'confirmationEmailDispatchLedger',
 ] as const;
 
 const FIELD_READER_ALLOWLIST = new Set([
   'src/lib/orders.ts',                      // the declaration itself
   'src/lib/confirmation-email-state.ts',    // the model that defines them
   'src/lib/confirmation-email-envelope.ts',
-  'src/lib/confirmation-email-delivery.ts', // reads confirmationEmailState for the hold
+  // r4 (sealed): delivery is NOT broadly exempt; it has an exact per-file
+  // grant in RECORD_FIELD_GRANTS below.
   ...CANDIDATE_TESTS,
 ]);
 
@@ -593,6 +660,9 @@ const CONFIRMATION_REF_READER_ALLOWLIST = new Set([
   'src/lib/confirmation-email-dispatch.ts',
   // A3-6: door 2 refuses without a valid ref; the projection shows its view.
   'src/lib/confirmation-email-reconciliation.ts',
+  // r4 S6 (sealed delivery_envelope_ref_read): read-only presence test of the
+  // ref for binding-only PPDF admission; never a write (pinned below).
+  'src/lib/confirmation-email-delivery.ts',
   // A3-7: the inert retention planner validates the ref and reads its tombstone.
   'src/lib/confirmation-envelope-retention.ts',
   ...CANDIDATE_TESTS,
@@ -619,6 +689,9 @@ const RECORD_FIELD_GRANTS: Record<string, readonly string[]> = {
     'confirmationEmailAcceptedAt',
     'confirmationEmailAttempts',
     'confirmationEmailHoldReason',
+    // r4 S5 (sealed dispatch_fields).
+    'confirmationEmailRequestBinding',
+    'confirmationEmailDispatchLedger',
   ],
   // A3-6: the reaper (T9) and the operator doors (T10-T12) commit the
   // transition fields. The retired inline envelope stays out of reach.
@@ -631,6 +704,16 @@ const RECORD_FIELD_GRANTS: Record<string, readonly string[]> = {
     'confirmationEmailAcceptedAt',
     'confirmationEmailAttempts',
     'confirmationEmailHoldReason',
+    // r4 S8 (sealed reconciliation_fields).
+    'confirmationEmailRequestBinding',
+    'confirmationEmailDispatchLedger',
+  ],
+  // r4 S6 (sealed delivery_fields): the hold read, and the binding and ledger
+  // read by the binding-only PPDF admission. Exactly these three.
+  'src/lib/confirmation-email-delivery.ts': [
+    'confirmationEmailState',
+    'confirmationEmailRequestBinding',
+    'confirmationEmailDispatchLedger',
   ],
   // A3-7: the inert planner reads the state, the acceptance anchor and the
   // hold. It names no attempt, intent, provider or hold-reason field.
@@ -713,14 +796,29 @@ test('A3-3: the retired inline envelope is still pinned independently of the ref
   assert.equal(namesRecordField(dto, 'confirmationEmailEnvelope'), false);
 });
 
-test('I1-2: the delivery module touches only the hold field, and only to read it', () => {
+test('I1-2: the delivery module names exactly its sealed fields, and only to read them', () => {
   const source = readRepoFile('src/lib/confirmation-email-delivery.ts');
+  const granted = ['confirmationEmailState', 'confirmationEmailRequestBinding', 'confirmationEmailDispatchLedger'];
   for (const field of NEW_RECORD_FIELDS) {
-    if (field === 'confirmationEmailState') continue;
-    assert.ok(!source.includes(field), `delivery must not reference ${field} at all`);
+    if (granted.includes(field)) continue;
+    assert.equal(namesRecordField(source, field), false, `delivery must not reference ${field} at all`);
   }
-  // A commit object assigning the field would be a write; only the read exists.
-  assert.doesNotMatch(source, /confirmationEmailState\s*:/, 'delivery must not write the state field');
+  assert.deepEqual(fieldNameOffenders(DELIVERY, source), []);
+  // Real negatives: any other transition field, or the retired inline envelope, is an offender.
+  assert.deepEqual(fieldNameOffenders(DELIVERY, `${source}\norder.confirmationEmailHoldReason;`), [`${DELIVERY} references confirmationEmailHoldReason`]);
+  assert.deepEqual(fieldNameOffenders(DELIVERY, `${source}\norder.confirmationEmailEnvelope;`), [`${DELIVERY} references confirmationEmailEnvelope`]);
+  // A commit object assigning a field would be a write; only reads exist —
+  // delivery writes none of its three fields and never the ref.
+  // An object-literal key (not a member read such as `order.field : x` in a
+  // ternary) is a write; so is an assignment through a member.
+  const writesKey = (text: string, field: string) => new RegExp(`(?<![.\\w$])${field}\\s*:(?!:)`).test(text);
+  for (const field of [...granted, CONFIRMATION_REF_FIELD]) {
+    assert.equal(writesKey(source, field), false, `delivery must not write ${field}`);
+    assert.doesNotMatch(source, new RegExp(`\\.${field}\\s*=[^=]`), `delivery must not assign ${field}`);
+  }
+  // Real negatives for the write detector, and the read form it must not flag.
+  assert.equal(writesKey('return { ...latest, confirmationEmailDispatchLedger: ledger };', 'confirmationEmailDispatchLedger'), true);
+  assert.equal(writesKey('const x = ok ? order.confirmationEmailDispatchLedger : [];', 'confirmationEmailDispatchLedger'), false);
   assert.match(
     source,
     /isConfirmationEmailHeldState\(order\.confirmationEmailState\)/,
@@ -809,7 +907,7 @@ for (const scheduler of ['setImmediate', 'after'] as const) {
       for (const state of CONFIRMATION_EMAIL_HELD_STATES) {
         _resetConfirmationEmailInFlightForTest();
         const order = heldOrder(state);
-        await persistOrder(order);
+        seedStoredHistoricalOrder(order);
         const before = JSON.stringify(await getOrderAuthoritative(order.id));
 
         let sends = 0;
@@ -854,7 +952,7 @@ test('I1-3: the shared delivery entry point refuses a held record before any cla
   await localStore(async () => {
     for (const state of CONFIRMATION_EMAIL_HELD_STATES) {
       const order = heldOrder(state);
-      await persistOrder(order);
+      seedStoredHistoricalOrder(order);
       let sends = 0;
 
       const outcome = await deliverOrderConfirmationEmail(order.id, {
@@ -1004,7 +1102,7 @@ test('I1-3/A3-4 R2: the frozen-envelope states never reach transport through del
             const envelopeWriter = writer === 'armed'
               ? { env: armedWriterEnv(), storeIo: store.io, orderIo: orderIo.io }
               : undefined;
-            if (writer === 'absent') await persistOrder(order);
+            if (writer === 'absent') seedStoredHistoricalOrder(order);
             const before = writer === 'absent'
               ? JSON.stringify(await getOrderAuthoritative(order.id))
               : orderIo.bodyOf(order.id);
@@ -1361,28 +1459,44 @@ function decisionClosureOffenders(source: string): string[] {
 // ── GA-7e / GA-7f: one ambient namespace read, compared only; two env reads ─
 
 /** The GA-7e call-site pins: one `getBlobNamespace(process.env)` inside
- *  `readBoundaryNamespace`, called only by the gate and the agreement check;
- *  one `bindOrderNamespace(` inside the gate, on the snapshot's namespace. */
+ *  `readBoundaryNamespace`, called only by the gate, the agreement check and
+ *  (S1/S2 amendment) exactly once by the fence order-I/O resolver; exactly two
+ *  `bindOrderNamespace(` calls, one in the gate and one in the fence resolver,
+ *  each on its own frozen snapshot's namespace. */
+const FENCE_ORDER_IO_RESOLVER = 'resolveConfirmationFenceOrderIo';
+
 function namespaceCallSiteOffenders(source: string, declarations: Map<string, string>): string[] {
   const offenders: string[] = [];
   const reader = declarations.get('readBoundaryNamespace') ?? '';
   const gate = declarations.get('resolveConfirmationEnvelopeWriter') ?? '';
   const agrees = declarations.get('boundaryAgrees') ?? '';
+  const fence = declarations.get(FENCE_ORDER_IO_RESOLVER) ?? '';
 
   if (countOf(source, /\bgetBlobNamespace\s*\(/) !== 1 || !reader.includes('getBlobNamespace(process.env)')) {
     offenders.push('GA-7e: the producer must hold exactly one getBlobNamespace( call, getBlobNamespace(process.env) in readBoundaryNamespace');
   }
-  const callers = countOf(source, /\breadBoundaryNamespace\s*\(/) - countOf(source, /\bfunction\s+readBoundaryNamespace\s*\(/);
-  const allowedCalls = countOf(gate, /\breadBoundaryNamespace\s*\(/) + countOf(agrees, /\breadBoundaryNamespace\s*\(/);
-  if (callers !== allowedCalls || countOf(gate, /\breadBoundaryNamespace\s*\(/) < 1 || countOf(agrees, /\breadBoundaryNamespace\s*\(/) < 1) {
-    offenders.push('GA-7e: readBoundaryNamespace( may be called only by resolveConfirmationEnvelopeWriter and boundaryAgrees');
+  const readerCall = /\breadBoundaryNamespace\s*\(/;
+  const callers = countOf(source, readerCall) - countOf(source, /\bfunction\s+readBoundaryNamespace\s*\(/);
+  const allowedCalls = countOf(gate, readerCall) + countOf(agrees, readerCall) + countOf(fence, readerCall);
+  if (
+    callers !== allowedCalls
+    || countOf(gate, readerCall) < 1
+    || countOf(agrees, readerCall) < 1
+    || countOf(fence, readerCall) !== 1
+    || !/\breadBoundaryNamespace\(\)/.test(fence)
+  ) {
+    offenders.push(`GA-7e: readBoundaryNamespace( may be called only by resolveConfirmationEnvelopeWriter, boundaryAgrees and once, argument-free, by ${FENCE_ORDER_IO_RESOLVER}`);
   }
   if (
-    countOf(source, /\bbindOrderNamespace\s*\(/) !== 1
+    countOf(source, /\bbindOrderNamespace\s*\(/) !== 2
+    || countOf(gate, /\bbindOrderNamespace\s*\(/) !== 1
+    || countOf(fence, /\bbindOrderNamespace\s*\(/) !== 1
     || !gate.includes('bindOrderNamespace(ns.namespace)')
+    || !fence.includes('bindOrderNamespace(ns.namespace)')
     || !/const ns = resolveConfirmationEnvelopeWriterNamespace\(snapshot\)/.test(gate)
+    || !/const ns = resolveConfirmationEnvelopeWriterNamespace\(snapshot\)/.test(fence)
   ) {
-    offenders.push('GA-7e: exactly one bindOrderNamespace(ns.namespace), in the gate, on the frozen snapshot namespace');
+    offenders.push(`GA-7e: exactly two bindOrderNamespace(ns.namespace), one in the gate and one in ${FENCE_ORDER_IO_RESOLVER}, each on its frozen snapshot namespace`);
   }
   return offenders;
 }
@@ -1493,11 +1607,23 @@ function storeImporterOffenders(file: string, source: string): string[] {
     .map((statement) => `${file} -> ${statement.specifier} (${statement.kind})`);
 }
 
-const DELIVERY_PRODUCER_BINDINGS = ['resolveConfirmationEnvelopeWriter', 'snapshotConfirmationEnvelope'];
-const DELIVERY_ORDER_BINDINGS = ['getOrderAuthoritative', 'withOrderTransaction'];
+// r4 S6 (GUARD-DECLARATION-CORRECTION2-SEALED): the producer's two entry
+// points plus the fence order I/O and the render-input key; the config module
+// only through the fence resolver and the two public binding constants.
+const DELIVERY_PRODUCER_BINDINGS = [
+  'resolveConfirmationEnvelopeWriter', 'snapshotConfirmationEnvelope', 'resolveConfirmationFenceOrderIo', 'confirmationRenderInputsKey',
+];
+const DELIVERY_CONFIG_BINDINGS = [
+  'resolveConfirmationIntentFenceConfig', 'CONFIRMATION_ENVELOPE_ACCOUNT_LABEL', 'CONFIRMATION_ENVELOPE_TEMPLATE_VERSION',
+];
+// r4 S6 (sealed delivery_orders_imports_added): the pure binding validator.
+const DELIVERY_ORDER_BINDINGS = ['getOrderAuthoritative', 'withOrderTransaction', 'isConfirmationRequestBinding'];
+/** The one whole-object environment default delivery may carry (sealed H3). */
+const DELIVERY_ENV_DEFAULT = 'const fenceEnv = deps.intentFence?.env ?? process.env;';
 
-/** GA-9: one named runtime import of the producer's two entry points, no store
- *  or config reach, no namespace or environment read. */
+/** GA-9: one named runtime import of the producer's sealed bindings, one named
+ *  config import of the sealed set, no store reach, no namespace read, and one
+ *  whole-object environment default inside deliverOrderConfirmationEmail. */
 function deliveryProducerImportOffenders(source: string): string[] {
   const offenders: string[] = [];
   const statements = importStatementsIn(source);
@@ -1509,13 +1635,24 @@ function deliveryProducerImportOffenders(source: string): string[] {
   if (countOf(source, /['"][^'"]*confirmation-envelope-producer(?:\.ts)?['"]/) !== producerEdges.length) {
     offenders.push('GA-9: delivery names the producer module outside its import statements');
   }
-  for (const statement of statements) {
-    if (STORE_SPECIFIER_RE.test(statement.specifier) || CONFIG_SPECIFIER_RE.test(statement.specifier)) {
-      offenders.push(`GA-9: delivery reaches ${statement.specifier}`);
-    }
+  const configEdges = statements.filter((statement) => CONFIG_SPECIFIER_RE.test(statement.specifier));
+  if (configEdges.length !== 1 || configEdges[0].kind !== 'named' || !sameBindings(configEdges[0].bindings, DELIVERY_CONFIG_BINDINGS)) {
+    offenders.push(`GA-9: delivery must import exactly ${DELIVERY_CONFIG_BINDINGS.join(', ')} from the config, in one statement`);
   }
-  const ambient = source.match(/\bgetBlobNamespace\b|\bwithBlobNamespace\b|\bprocess\.env\b/);
+  if (countOf(source, /['"][^'"]*confirmation-envelope-config(?:\.ts)?['"]/) !== configEdges.length) {
+    offenders.push('GA-9: delivery names the config module outside its import statements');
+  }
+  for (const statement of statements) {
+    if (STORE_SPECIFIER_RE.test(statement.specifier)) offenders.push(`GA-9: delivery reaches ${statement.specifier}`);
+  }
+  const ambient = source.match(/\bgetBlobNamespace\b|\bwithBlobNamespace\b|\bprocess\.env\s*(?:\.|\[)/);
   if (ambient) offenders.push(`GA-9: delivery reads ${ambient[0]}`);
+  const envSites = countOf(source, /\bprocess\.env\b/);
+  const entry = source.slice(source.indexOf('export async function deliverOrderConfirmationEmail('), source.indexOf('export function bindingOnlyPpdfAdmission('));
+  if (envSites !== 1 || !entry.includes(DELIVERY_ENV_DEFAULT)) {
+    offenders.push(`GA-9: delivery must carry exactly one whole-object environment default (${envSites} sites)`);
+  }
+  if (/\bdispatchFrozenConfirmationRequest\b/.test(source)) offenders.push('GA-9: delivery names the frozen transport');
   return offenders;
 }
 
@@ -1580,7 +1717,25 @@ test('A3-4 R2 GA-8 (GD-6): only the producer and the candidate suites import the
 });
 
 test('A3-4 R2 GA-9 (GD-7): the delivery module reaches the producer through one pinned import', () => {
-  assert.deepEqual(deliveryProducerImportOffenders(readRepoFile(DELIVERY)), []);
+  const source = readRepoFile(DELIVERY);
+  assert.deepEqual(deliveryProducerImportOffenders(source), []);
+  // r4 real negatives: an extra config binding, a second config statement, a
+  // store edge, a member env read, a second env site and the transport name.
+  const configLine = "  CONFIRMATION_ENVELOPE_TEMPLATE_VERSION,\n} from './confirmation-envelope-config.ts';";
+  assert.ok(source.includes(configLine), 'the config import shape is as pinned');
+  const mutants: Array<[string, string]> = [
+    ['extra config binding', source.replace(configLine, "  CONFIRMATION_ENVELOPE_TEMPLATE_VERSION,\n  resolveConfirmationReconciliationCapability,\n} from './confirmation-envelope-config.ts';")],
+    ['second config statement', `${source}\nimport { CONFIRMATION_INTENT_FENCE_ENV } from './confirmation-envelope-config.ts';`],
+    ['store edge', `${source}\nimport { createConfirmationEnvelopeStore } from './confirmation-envelope-store.ts';`],
+    ['member env read', `${source}\nconst flag = process.env.HSB_CONFIRMATION_INTENT_FENCE;`],
+    ['second env site', `${source}\nconst again = deps.env ?? process.env;`],
+    ['transport name', `${source}\nvoid dispatchFrozenConfirmationRequest;`],
+    ['extra producer binding', source.replace('  confirmationRenderInputsKey,\n} from', '  confirmationRenderInputsKey,\n  composeConfirmationRequest,\n} from')],
+  ];
+  for (const [label, mutant] of mutants) {
+    assert.notEqual(mutant, source, `${label}: the mutation applied`);
+    assert.ok(deliveryProducerImportOffenders(mutant).length > 0, `${label} must be an offender`);
+  }
 });
 
 test('A3-4 R2 GA-7d (GD-15): the decision closure is synchronous, store-free and environment-free', () => {
@@ -1706,6 +1861,17 @@ export function resolveConfirmationEnvelopeWriter(writerDeps) {
   if (config.armed !== true) return { kind: 'disarmed', reason: config.reason, orderIo };
   const created = createConfirmationEnvelopeStore(snapshot, writerDeps.storeIo);
   return { kind: 'armed', writer: { namespace: ns.namespace, epochMs: config.epochMs, store: created.value }, orderIo };
+}
+
+export function resolveConfirmationFenceOrderIo(env, injected) {
+  const snapshot = Object.freeze({ ...env });
+  const ns = resolveConfirmationEnvelopeWriterNamespace(snapshot);
+  if (ns.ok !== true) return { ok: false, reason: 'namespace_invalid' };
+  const boundary = readBoundaryNamespace();
+  if (!(boundary.ok === true && boundary.namespace === ns.namespace)) return { ok: false, reason: 'namespace_disagreement' };
+  const bound = bindOrderNamespace(ns.namespace);
+  if (bound.ok !== true) return { ok: false, reason: 'order_binding_invalid' };
+  return { ok: true, namespace: ns.namespace, orderIo: createBoundOrderIo(bound.binding, injected, ns.namespace) };
 }
 
 function isConfirmationEnvelopeEnrolled(order, epochMs) {
@@ -1944,6 +2110,79 @@ test('A3-4 R2 GA-13 XN-6: a read that passes the literal read outcome is an offe
   }
 });
 
+// ── S1/S2 GA-7e amendment: the fence order-I/O resolver's exact sites ───────
+
+const MODEL_FENCE_BIND = '  const bound = bindOrderNamespace(ns.namespace);\n  if (bound.ok !== true) return { ok: false, reason: \'order_binding_invalid\' };\n  return { ok: true';
+const MODEL_FENCE_BOUNDARY = "  const boundary = readBoundaryNamespace();\n  if (!(boundary.ok === true && boundary.namespace === ns.namespace)) return { ok: false, reason: 'namespace_disagreement' };\n  const bound = bindOrderNamespace(ns.namespace);\n  if (bound.ok !== true) return { ok: false";
+const MODEL_FENCE_SNAPSHOT = 'export function resolveConfirmationFenceOrderIo(env, injected) {\n  const snapshot = Object.freeze({ ...env });';
+const ga7e = (source: string) => namespaceSourceOffenders(source).filter((o) => o.startsWith('GA-7e'));
+
+test('S1/S2 GA-7e: real tree — getBlobNamespace once, bindOrderNamespace exactly twice, readBoundaryNamespace at its three sites', () => {
+  const source = readRepoFile(PRODUCER);
+  const declarations = moduleLevelDeclarations(source);
+  const fence = declarations.get(FENCE_ORDER_IO_RESOLVER) ?? '';
+  const gate = declarations.get('resolveConfirmationEnvelopeWriter') ?? '';
+  assert.ok(fence.length > 0, `${FENCE_ORDER_IO_RESOLVER} must be a module-level declaration`);
+  assert.equal(countOf(source, /\bgetBlobNamespace\s*\(/), 1);
+  assert.equal(countOf(source, /\bbindOrderNamespace\s*\(/), 2);
+  assert.equal(countOf(gate, /\bbindOrderNamespace\(ns\.namespace\)/), 1);
+  assert.equal(countOf(fence, /\bbindOrderNamespace\(ns\.namespace\)/), 1);
+  assert.equal(countOf(source, /\breadBoundaryNamespace\s*\(/) - countOf(source, /\bfunction\s+readBoundaryNamespace\s*\(/), 3);
+  assert.equal(countOf(fence, /\breadBoundaryNamespace\(\)/), 1);
+  assert.equal(countOf(fence, /\bprocess\.env\b/), 0, 'the fence resolver reads only the environment it is given');
+  assert.equal(countOf(fence, /\bcreateBoundOrderIo\(bound\.binding, injected, ns\.namespace\)/), 1, 'it composes the private constructor once');
+  assert.ok(!/export\s+function\s+createBoundOrderIo\b|export\s*\{[^}]*\bcreateBoundOrderIo\b/.test(source), 'the private constructor is not exported');
+  assert.deepEqual(ga7e(source), []);
+  assert.deepEqual(namespaceSourceOffenders(source).filter((o) => o.startsWith('GA-7f')), [], 'GA-7f: process.env still exactly twice');
+});
+
+test('S1/S2 GA-13 XN-7: a fence resolver that is missing is an offender', () => {
+  const start = MODEL_PRODUCER.indexOf('export function resolveConfirmationFenceOrderIo(');
+  const end = MODEL_PRODUCER.indexOf('\n}\n', start) + 3;
+  assert.ok(start > 0 && end > start);
+  const source = MODEL_PRODUCER.slice(0, start) + MODEL_PRODUCER.slice(end);
+  assert.ok(ga7e(source).some((o) => o.includes('exactly two bindOrderNamespace(ns.namespace)')));
+  assert.ok(ga7e(source).some((o) => o.includes('readBoundaryNamespace( may be called only')));
+});
+
+test('S1/S2 GA-13 XN-8: a second bindOrderNamespace in the fence resolver is an offender', () => {
+  const source = variant(MODEL_PRODUCER, MODEL_FENCE_BIND, `  const extra = bindOrderNamespace(ns.namespace);\n${MODEL_FENCE_BIND}`);
+  assert.ok(ga7e(source).some((o) => o.includes('exactly two bindOrderNamespace(ns.namespace)')));
+});
+
+test('S1/S2 GA-13 XN-9: an extra bindOrderNamespace site outside the gate and the fence resolver is an offender', () => {
+  const source = `${MODEL_PRODUCER}\nfunction rebindLater(ns) {\n  return bindOrderNamespace(ns.namespace);\n}\n`;
+  assert.ok(ga7e(source).some((o) => o.includes('exactly two bindOrderNamespace(ns.namespace)')));
+});
+
+test('S1/S2 GA-13 XN-10: the fence resolver binding the ambient namespace (wrong argument) is an offender', () => {
+  const source = variant(MODEL_PRODUCER, MODEL_FENCE_BIND, MODEL_FENCE_BIND.replace('bindOrderNamespace(ns.namespace)', 'bindOrderNamespace(boundary.namespace)'));
+  assert.ok(ga7e(source).some((o) => o.includes('exactly two bindOrderNamespace(ns.namespace)')));
+});
+
+test('S1/S2 GA-13 XN-11: the fence resolver reading the ambient environment is an offender (GA-7e and GA-7f)', () => {
+  const ambient = variant(MODEL_PRODUCER, MODEL_FENCE_SNAPSHOT, 'export function resolveConfirmationFenceOrderIo(env, injected) {\n  const snapshot = Object.freeze({ ...process.env });');
+  assert.ok(namespaceSourceOffenders(ambient).some((o) => o.startsWith('GA-7f: process.env must appear exactly twice')));
+  // And a resolver that binds a namespace not settled from its own snapshot.
+  const unsnapshotted = variant(MODEL_PRODUCER, MODEL_FENCE_SNAPSHOT, 'export function resolveConfirmationFenceOrderIo(env, injected) {\n  const snapshot = env;\n  const fresh = Object.freeze({ ...env });');
+  const rebound = variant(unsnapshotted, '  const ns = resolveConfirmationEnvelopeWriterNamespace(snapshot);\n  if (ns.ok !== true) return { ok: false', '  const ns = resolveConfirmationEnvelopeWriterNamespace(fresh);\n  if (ns.ok !== true) return { ok: false');
+  assert.ok(ga7e(rebound).some((o) => o.includes('exactly two bindOrderNamespace(ns.namespace)')));
+});
+
+test('S1/S2 GA-13 XN-12: a second or argument-bearing boundary read in the fence resolver is an offender', () => {
+  const twice = variant(MODEL_PRODUCER, MODEL_FENCE_BOUNDARY, `  const again = readBoundaryNamespace();\n${MODEL_FENCE_BOUNDARY}`);
+  assert.ok(ga7e(twice).some((o) => o.includes('readBoundaryNamespace( may be called only')));
+  const withArgument = variant(MODEL_PRODUCER, MODEL_FENCE_BOUNDARY, MODEL_FENCE_BOUNDARY.replace('readBoundaryNamespace()', 'readBoundaryNamespace(env)'));
+  assert.ok(ga7e(withArgument).some((o) => o.includes('readBoundaryNamespace( may be called only')));
+  const elsewhere = `${MODEL_PRODUCER}\nfunction peekAmbient() {\n  return readBoundaryNamespace();\n}\n`;
+  assert.ok(ga7e(elsewhere).some((o) => o.includes('readBoundaryNamespace( may be called only')));
+});
+
+test('S1/S2 GA-13 XN-13: a second getBlobNamespace in the fence resolver is an offender', () => {
+  const source = variant(MODEL_PRODUCER, MODEL_FENCE_BOUNDARY, `  const ambientNs = getBlobNamespace(env);\n${MODEL_FENCE_BOUNDARY}`);
+  assert.ok(ga7e(source).some((o) => o.startsWith('GA-7e: the producer must hold exactly one getBlobNamespace(')));
+});
+
 // ══ A3-5 — the frozen dispatcher, pinned (GD-1 … GD-5, RL-2, RL-3) ═════════
 //
 // Pure checkers over source text, each also run on a synthetic offender so a
@@ -2016,9 +2255,18 @@ function frozenTransportOffenders(source: string): string[] {
 
 /** GD-2. The dispatcher's runtime and type edges, exactly. */
 const DISPATCH_RUNTIME_IMPORTS: ReadonlyArray<{ specifier: RegExp; bindings: string[] }> = [
-  { specifier: /^\.\/confirmation-email-state\.ts$/, bindings: ['appendConfirmationEmailAttempt', 'evaluateConfirmationEmailTransition', 'evaluateFirstDispatchIntentWrite'] },
+  // r4 S5 (sealed): plus the ledger append and the two ledger readers.
+  {
+    specifier: /^\.\/confirmation-email-state\.ts$/,
+    bindings: ['appendConfirmationEmailAttempt', 'evaluateConfirmationEmailTransition', 'evaluateFirstDispatchIntentWrite',
+      'appendLedgerFact', 'unsettledSubmitters', 'ledgerAcceptanceIds'],
+  },
   { specifier: /^\.\/confirmation-email-envelope\.ts$/, bindings: ['digestConfirmationRequest'] },
+  // r4 S5 (sealed transport_import_and_call): the real frozen transport, called
+  // exactly once, inside dispatchFencedAttempt (pinned below).
+  { specifier: /^\.\/order-email\.ts$/, bindings: ['dispatchFrozenConfirmationRequest'] },
 ];
+const FENCED_ATTEMPT_FN = 'dispatchFencedAttempt';
 const DISPATCH_TYPE_SPECIFIERS: readonly RegExp[] = [
   /^\.\/confirmation-email-state\.ts$/,
   /^\.\/confirmation-email-envelope\.ts$/,
@@ -2058,8 +2306,16 @@ function dispatchImportOffenders(source: string): string[] {
   // AM-S4 / B9 / GA-8: no edge of any kind to the store, its config or the ref.
   const named = source.match(/['"][^'"]*(?:confirmation-envelope-(?:store|config|ref)|@vercel\/blob|resend)(?:\.ts)?['"]/);
   if (named) offenders.push(`GD-2: names ${named[0]}`);
-  const transport = source.match(/\bfetch\s*\(|\bnew Resend\b|\bsendWithFallback\b|\bsendOrderConfirmationEmail\b|\bdispatchFrozenConfirmationRequest\b/);
+  const transport = source.match(/\bfetch\s*\(|\bnew Resend\b|\bsendWithFallback\b|\bsendOrderConfirmationEmail\b/);
   if (transport) offenders.push(`GD-2: transport reach ${transport[0]}`);
+  // No alias of the transport binding: the call-site pin reads its real name.
+  if (/\bdispatchFrozenConfirmationRequest\s+as\b/.test(source)) offenders.push('GD-2: the transport binding is aliased');
+  // The one transport call: exactly one call site, inside dispatchFencedAttempt.
+  const calls = countOf(source, /\bdispatchFrozenConfirmationRequest\s*\(/);
+  const fenced = moduleLevelDeclarations(source).get(FENCED_ATTEMPT_FN) ?? '';
+  if (calls !== 1 || countOf(fenced, /\bdispatchFrozenConfirmationRequest\s*\(/) !== 1) {
+    offenders.push(`GD-2: dispatchFrozenConfirmationRequest must be called exactly once, inside ${FENCED_ATTEMPT_FN} (${calls} calls)`);
+  }
   if (countOf(source, /\bprocess\.env\b/) !== 1) offenders.push('GD-2: process.env must appear exactly once (the supplied-environment default)');
   return offenders;
 }
@@ -2087,7 +2343,8 @@ function dispatchReleaseOffenders(source: string): string[] {
 
 /** GD-4. Delivery reaches the dispatcher through exactly its two entry points. */
 const DISPATCH_SPECIFIER_RE = /confirmation-email-dispatch(?:\.ts)?$/;
-const DELIVERY_DISPATCH_BINDINGS = ['dispatchFrozenConfirmation', 'resolveFrozenDispatcher'];
+// r4 S6 (sealed delivery_dispatch_imports): plus the fenced attempt.
+const DELIVERY_DISPATCH_BINDINGS = ['dispatchFrozenConfirmation', 'resolveFrozenDispatcher', 'dispatchFencedAttempt'];
 
 function deliveryDispatchImportOffenders(source: string): string[] {
   const edges = importStatementsIn(source).filter((statement) => DISPATCH_SPECIFIER_RE.test(statement.specifier));
@@ -2176,7 +2433,9 @@ test('A3-5 RL-2: no default caller injects a frozen transport, and the real bind
   for (const file of listSourceFiles()) {
     if (!file.startsWith('src/') && !file.startsWith('scripts/')) continue;
     const source = readFileSync(path.join(REPO_ROOT, file), 'utf8');
-    if (file !== ORDER_EMAIL && /\bdispatchFrozenConfirmationRequest\b/.test(source)) offenders.push(`${file} names the real frozen transport`);
+    // r4 S5: the dispatcher is the sole default caller (GD-2 pins the one call
+    // inside dispatchFencedAttempt); every other file still may not name it.
+    if (file !== ORDER_EMAIL && file !== DISPATCH && /\bdispatchFrozenConfirmationRequest\b/.test(source)) offenders.push(`${file} names the real frozen transport`);
     if (file !== DELIVERY && file !== DISPATCH && /\bfrozenDispatch\b/.test(source)) offenders.push(`${file} injects frozenDispatch`);
     if (file !== SWEEP && /\badmitAwaitingFrozenDispatch\b/.test(source)) offenders.push(`${file} opts the sweep in`);
   }
@@ -2211,6 +2470,16 @@ test('A3-5 GD-2/GD-3 synthetic: a store edge, a config type edge, a release and 
   assert.notDeepEqual(dispatchImportOffenders(`import type { ConfirmationEnvelopeStorageRefusal } from '${config}';\n${real}`), []);
   assert.notDeepEqual(dispatchImportOffenders(`import { sendOrderConfirmationEmail } from './order-email.ts';\n${real}`), []);
   assert.notDeepEqual(dispatchImportOffenders(`import { randomUUID } from 'node:crypto';\n${real}`), [], 'node:crypto is not on the §2 allowlist');
+  // r4 transport negatives: a second call site, a call outside the fenced
+  // attempt, an extra order-email binding and an alias are all seen.
+  assert.ok(dispatchImportOffenders(`${real}\nfunction again() { return dispatchFrozenConfirmationRequest(null as never, 'k'); }\n`).some((o) => o.includes('exactly once')));
+  const fencedBody = moduleLevelDeclarations(real).get(FENCED_ATTEMPT_FN)!;
+  assert.ok(fencedBody.includes('dispatchFrozenConfirmationRequest('), 'the call sits in the fenced attempt');
+  const moved = real.replace(fencedBody, fencedBody.replace('dispatchFrozenConfirmationRequest(', 'sendFrozen('))
+    + '\nfunction sendFrozen(...a: never[]) { return dispatchFrozenConfirmationRequest(...a); }\n';
+  assert.ok(dispatchImportOffenders(moved).some((o) => o.includes('exactly once')), 'a call moved outside dispatchFencedAttempt');
+  assert.notDeepEqual(dispatchImportOffenders(real.replace('import { dispatchFrozenConfirmationRequest } from', 'import { dispatchFrozenConfirmationRequest, sendOrderConfirmationEmail } from')), []);
+  assert.notDeepEqual(dispatchImportOffenders(real.replace('import { dispatchFrozenConfirmationRequest } from', 'import { dispatchFrozenConfirmationRequest as send } from')), []);
   assert.notDeepEqual(dispatchReleaseOffenders(`${real}\nvoid releaseConfirmationEmailClaim;\n`), []);
   const body = moduleLevelDeclarations(real).get(RECEIPT_FAILED_COMMIT_FN);
   assert.ok(body, `${RECEIPT_FAILED_COMMIT_FN} must exist`);
@@ -2226,7 +2495,7 @@ test('A3-5 GD-2/GD-3 synthetic: a store edge, a config type edge, a release and 
 
 test('A3-5 GD-4/GD-5 synthetic: an extra dispatch binding and an edited legacy tail are seen', () => {
   const delivery = readRepoFile(DELIVERY);
-  const extra = delivery.replace('resolveFrozenDispatcher }', 'resolveFrozenDispatcher, classifyFrozenDispatchResult }');
+  const extra = delivery.replace('resolveFrozenDispatcher, dispatchFencedAttempt }', 'resolveFrozenDispatcher, dispatchFencedAttempt, classifyFrozenDispatchResult }');
   assert.notEqual(extra, delivery);
   assert.notDeepEqual(deliveryDispatchImportOffenders(extra), []);
   const edited = delivery.replace("    await release('receipt_write_failed');\n", '');

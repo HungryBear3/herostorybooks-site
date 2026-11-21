@@ -839,7 +839,7 @@ test('FD-6: accepted while the claim moved — held as claim_lost_after_acceptan
   });
 });
 
-test('FD-6 / MP-13: accepted after the record left our attempt — no write at all', async () => {
+test('FD-6 / MP-13: accepted after the record left our attempt — r4: a ledger-only settlement, no state, receipt or claim write', async () => {
   await withAmbient({}, async () => {
     for (const moved of [
       { confirmationEmailAttemptId: 'attempt-other' },
@@ -851,7 +851,17 @@ test('FD-6 / MP-13: accepted after the record left our attempt — no write at a
       const before = w.orderIo.commits.length;
       const run = await dispatch(w, t.transport);
       assert.deepEqual(run.outcome, { status: 'receipt_unrecorded', reason: 'claim_lost' }, JSON.stringify(moved));
-      assert.equal(w.orderIo.commits.length - before, 1, 'only the intent commit');
+      assert.equal(w.orderIo.commits.length - before, 2, 'the intent commit, then the ledger-only settlement');
+      const late = w.orderIo.commits.at(-1)!;
+      assert.deepEqual(delta(late.before as never, late.after as never), ['confirmationEmailDispatchLedger'], 'ledger only');
+      const record = w.orderIo.record()!;
+      for (const [key, value] of Object.entries(moved)) assert.equal((record as unknown as Record<string, unknown>)[key], value);
+      assert.equal(record.emailResendClaimId, CLAIM_ID, 'nothing released the claim');
+      assert.equal(record.confirmationEmailSentAt ?? null, null, 'no receipt');
+      assert.deepEqual(
+        ((record.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>).map((fact) => fact.kind),
+        ['intent', 'settled', 'acceptance'],
+      );
     }
   });
 });
@@ -894,7 +904,7 @@ for (const [label, result, target] of POST_SEND_ROWS) {
     });
   });
 
-  test(`FD-17: a ${label} outcome write that finds the record moved returns claim_lost and writes nothing`, async () => {
+  test(`FD-17: a ${label} outcome write that finds the record moved returns claim_lost and writes only the ledger settlement`, async () => {
     await withAmbient({}, async () => {
       for (const moved of [
         { confirmationEmailAttemptId: 'attempt-other' },
@@ -906,8 +916,15 @@ for (const [label, result, target] of POST_SEND_ROWS) {
         const before = w.orderIo.commits.length;
         const run = await dispatch(w, t.transport);
         assert.deepEqual(run.outcome, { status: 'receipt_unrecorded', reason: 'claim_lost' }, JSON.stringify(moved));
-        assert.equal(w.orderIo.commits.length - before, 1, 'only the intent commit');
+        // r4 ET-11: the late outcome is settled on the ledger and nothing else.
+        assert.equal(w.orderIo.commits.length - before, 2, 'the intent commit, then the ledger-only settlement');
+        const late = w.orderIo.commits.at(-1)!;
+        assert.deepEqual(delta(late.before as never, late.after as never), ['confirmationEmailDispatchLedger'], 'ledger only');
         const record = w.orderIo.record()!;
+        assert.deepEqual(
+          ((record.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>).map((fact) => fact.kind),
+          ['intent', 'settled'],
+        );
         for (const [key, value] of Object.entries(moved)) assert.equal((record as unknown as Record<string, unknown>)[key], value);
         assert.equal(record.emailResendClaimId, CLAIM_ID, 'nothing released the claim');
         assert.equal(t.calls.length, 1);
@@ -1119,30 +1136,33 @@ test('FD-13: the receipt commit writes state, sentAt, acceptedAt and the message
 
 // ── FD-14: the write set of every commit kind, and no canary movement ──────
 
+// r4: every commit of an attempt also appends its ledger facts (intent at C2,
+// settled [+ acceptance] at the terminal commit).
+const LEDGER_KEY = 'confirmationEmailDispatchLedger';
 const WRITE_SET_INTENT = [
   'confirmationEmailAttemptId', 'confirmationEmailDispatchDeadlineAt', 'confirmationEmailFirstDispatchIntentAt',
-  'confirmationEmailState', ...CLAIM_KEYS, 'updatedAt',
+  'confirmationEmailState', ...CLAIM_KEYS, 'updatedAt', LEDGER_KEY,
 ].sort();
 // The attempt reads its clock once, so a terminal commit's `updatedAt` equals
 // the intent commit's and is not in its delta.
-const RELEASE_HOLD = ['confirmationEmailAttempts', 'confirmationEmailHoldReason', 'confirmationEmailState', ...CLAIM_KEYS].sort();
+const RELEASE_HOLD = ['confirmationEmailAttempts', 'confirmationEmailHoldReason', 'confirmationEmailState', ...CLAIM_KEYS, LEDGER_KEY].sort();
 
 const WRITE_SET_CASES: Array<{ label: string; result?: FrozenDispatchTransportResult; tamper?: (w: World) => void; script?: MemScript; terminal: string[] }> = [
   {
     label: 'C3 accepted',
     result: ACCEPTED,
     terminal: ['confirmationEmailAcceptedAt', 'confirmationEmailAttempts', 'confirmationEmailDispatchDeadlineAt',
-      'confirmationEmailProviderMessageId', 'confirmationEmailSentAt', 'confirmationEmailState', ...CLAIM_KEYS].sort(),
+      'confirmationEmailProviderMessageId', 'confirmationEmailSentAt', 'confirmationEmailState', ...CLAIM_KEYS, LEDGER_KEY].sort(),
   },
   { label: 'T5 pre-dispatch', result: { kind: 'not_submitted', cause: 'client_construction' },
-    terminal: ['confirmationEmailAttempts', 'confirmationEmailState', ...CLAIM_KEYS].sort() },
+    terminal: ['confirmationEmailAttempts', 'confirmationEmailState', ...CLAIM_KEYS, LEDGER_KEY].sort() },
   { label: 'T7 ambiguous', result: { kind: 'no_message_id' }, terminal: RELEASE_HOLD },
   { label: 'F4 fence', tamper: (w) => w.orderIo.patch({ confirmationEmailFrom: 'Other <other@example.invalid>' }), terminal: RELEASE_HOLD },
   {
     label: 'T8 receipt failed',
     result: ACCEPTED,
     script: { throwOnCommit: (next) => (next.confirmationEmailState === 'ACCEPTED' ? new Error('synthetic') : null) },
-    terminal: ['confirmationEmailAttempts', 'confirmationEmailHoldReason', 'confirmationEmailState'].sort(),
+    terminal: ['confirmationEmailAttempts', 'confirmationEmailHoldReason', 'confirmationEmailState', LEDGER_KEY].sort(),
   },
 ];
 
@@ -1360,6 +1380,265 @@ test('FD-16: the dispatch flag is read once, and only with the writer armed and 
     }
   });
 });
+
+// ── r4 S5: claim ownership (P-48, INV-10) and late settlement (ET-11) ──────
+
+test('r4 P-48: a proven pre-submit outcome never clears a claim of another kind', async () => {
+  await withAmbient({}, async () => {
+    const w = world();
+    await snapshot(w);
+    const t = frozenTransport(w, [{ kind: 'not_submitted', cause: 'missing_resend_api_key' }], {
+      onSend: () => w.orderIo.patch({ emailResendClaimKind: 'digital_delivery' }),
+    });
+    const run = await dispatch(w, t.transport);
+    assert.deepEqual(run.outcome, { status: 'failed', reason: 'send_error', errorClass: 'missing_resend_api_key' });
+    const record = w.orderIo.record()!;
+    assert.equal(record.confirmationEmailState, 'PROVABLY_PRE_DISPATCH_FAILED', 'the T5 outcome still lands');
+    assert.equal(record.emailResendClaimId, CLAIM_ID, 'another kind\'s claim is untouched');
+    assert.equal(record.emailResendClaimKind, 'digital_delivery');
+    assert.equal(record.emailResendClaimAt, DISPATCH_NOW);
+  });
+});
+
+test('r4 P-48b: an acceptance under a claim of another kind is held claim_lost_after_acceptance, claim kept', async () => {
+  await withAmbient({}, async () => {
+    const w = world();
+    await snapshot(w);
+    const t = frozenTransport(w, [ACCEPTED], { onSend: () => w.orderIo.patch({ emailResendClaimKind: 'digital_delivery' }) });
+    const run = await dispatch(w, t.transport);
+    assert.deepEqual(run.outcome, { status: 'receipt_unrecorded', reason: 'claim_lost' });
+    const record = w.orderIo.record()!;
+    assert.equal(record.confirmationEmailState, 'RECONCILIATION_REQUIRED');
+    assert.equal(record.confirmationEmailHoldReason, 'claim_lost_after_acceptance');
+    assert.equal(record.emailResendClaimId, CLAIM_ID);
+    assert.equal(record.emailResendClaimKind, 'digital_delivery');
+    assert.equal(record.confirmationEmailSentAt ?? null, null);
+  });
+});
+
+test('r4 ET-11: an acceptance after the record left the attempt is appended to the ledger only', async () => {
+  await withAmbient({}, async () => {
+    const w = world();
+    await snapshot(w);
+    const t = frozenTransport(w, [ACCEPTED], {
+      onSend: () => w.orderIo.patch({ confirmationEmailState: 'RECONCILIATION_REQUIRED', confirmationEmailHoldReason: 'deadline_exceeded' }),
+    });
+    const run = await dispatch(w, t.transport);
+    assert.deepEqual(run.outcome, { status: 'receipt_unrecorded', reason: 'claim_lost' });
+    const record = w.orderIo.record()!;
+    assert.equal(record.confirmationEmailState, 'RECONCILIATION_REQUIRED', 'state unchanged');
+    assert.equal(record.confirmationEmailHoldReason, 'deadline_exceeded');
+    assert.equal(record.emailResendClaimId, CLAIM_ID, 'claim unchanged');
+    assert.equal(record.confirmationEmailSentAt ?? null, null, 'no receipt');
+    assert.equal(record.confirmationEmailProviderMessageId ?? null, null, 'no receipt id');
+    const ledger = (record.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>;
+    assert.deepEqual(ledger.map((fact) => fact.kind), ['intent', 'settled', 'acceptance']);
+    assert.equal(ledger[0].attemptId, ATTEMPT_ID);
+    assert.equal(ledger[0].path, 'frozen');
+    assert.deepEqual(ledger[1], { kind: 'settled', attemptId: ATTEMPT_ID, at: DISPATCH_NOW, transport: 'accepted', providerMessageId: MESSAGE_ID });
+    assert.deepEqual(ledger[2], { kind: 'acceptance', attemptId: ATTEMPT_ID, providerMessageId: MESSAGE_ID, source: 'worker', at: DISPATCH_NOW });
+  });
+});
+
+// ── EMAIL-P09: live-clock transport budget at the frozen entrypoint ────────
+//
+// Intent deadline 90s, transport budget 60s: once the live clock, read again at
+// the committed-intent → pre-transport barrier, is 30s or more past the intent
+// instant, the attempt must not reach the SDK. The clock is advanced by the
+// real adapter's post-write hook right after the intent CAS lands; both the
+// delivery `now` dependency and `Date.now` follow it.
+
+const P09_ROWS: Array<[string, number, boolean]> = [
+  ['original +91s, beyond the 90s intent deadline, is refused', 91_000, false],
+  ['exact +30s threshold (90s deadline - 60s budget) is refused', 30_000, false],
+  ['+29s, one second of budget slack, reaches the SDK and is accepted', 29_000, true],
+];
+
+async function dispatchUnderLiveClock(deltaMs: number) {
+  let clock = DISPATCH_NOW_MS;
+  const w = world([paidOrder()], {
+    afterCommit: (committed) => {
+      if (committed.confirmationEmailState === 'DISPATCH_INTENT_RECORDED') clock = DISPATCH_NOW_MS + deltaMs;
+    },
+  });
+  await snapshot(w);
+  const t = frozenTransport(w, [ACCEPTED]);
+  w.store.script.get.push('serve');
+  const logs: string[] = [];
+  const errors: string[] = [];
+  const start = w.orderIo.commits.length;
+  const gets = w.store.count('get');
+  const realNow = Date.now;
+  Date.now = () => clock;
+  let outcome: ConfirmationEmailDeliveryOutcome;
+  try {
+    outcome = await deliverOrderConfirmationEmail(ORDER_ID, {
+      ...deliveryDeps(w, { flag: 'true', frozen: armedFrozen(t.transport), logs, errors }),
+      now: () => clock,
+    });
+  } finally {
+    Date.now = realNow;
+  }
+  return { w, t, outcome, logs, errors, commits: w.orderIo.commits.slice(start), gets: w.store.count('get') - gets };
+}
+
+for (const [label, deltaMs, positive] of P09_ROWS) {
+  test(`EMAIL-P09 frozen dispatch: ${label}`, async (tc) => {
+    await withAmbient({}, async () => {
+      const run = await dispatchUnderLiveClock(deltaMs);
+      const [intent] = run.commits;
+      assert.equal(intent.after.confirmationEmailState, 'DISPATCH_INTENT_RECORDED');
+      assert.equal(intent.after.confirmationEmailDispatchDeadlineAt, new Date(DISPATCH_NOW_MS + 90_000).toISOString(), '90s intent deadline');
+      assert.equal(run.gets, 1, 'one envelope read');
+      assert.equal(LEGACY_SEND_CALLS, 0);
+      const record = run.w.orderIo.record()!;
+      const ledger = (record.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>;
+      if (positive) {
+        assert.deepEqual(run.outcome, { status: 'sent' });
+        assert.equal(run.t.calls.length, 1, 'the fake SDK transport was reached once');
+        assert.equal(record.confirmationEmailState, 'ACCEPTED');
+        assert.equal(record.confirmationEmailProviderMessageId, MESSAGE_ID);
+        assert.deepEqual(ledger.map((fact) => fact.kind), ['intent', 'settled', 'acceptance']);
+        for (const key of CLAIM_KEYS) assert.equal((record as unknown as Record<string, unknown>)[key], null);
+      } else {
+        assert.equal(run.t.calls.length, 0, 'zero transport calls past the budget');
+        assert.deepEqual(run.outcome, { status: 'snapshot_deferred', reason: 'transport_budget_elapsed' });
+        assert.equal(run.commits.length, 2, 'the intent commit, then one ledger settlement');
+        assert.equal(record.confirmationEmailDispatchDeadlineAt, new Date(DISPATCH_NOW_MS + 90_000).toISOString(), 'the intent deadline stays');
+        assert.deepEqual(delta(run.commits[1].before as never, run.commits[1].after as never), ['confirmationEmailDispatchLedger'], 'ledger-only settlement');
+        assert.equal(record.confirmationEmailState, 'DISPATCH_INTENT_RECORDED', 'no state change');
+        assert.equal(record.emailResendClaimId, CLAIM_ID, 'the claim is not released');
+        assert.equal(record.emailResendClaimKind, 'order_confirmation');
+        assert.equal(record.emailResendClaimAt, DISPATCH_NOW);
+        assert.equal(record.confirmationEmailSentAt ?? null, null);
+        assert.equal((record.confirmationEmailAttempts ?? []).length, 0, 'no attempt ring entry');
+        assert.deepEqual(ledger.map((fact) => fact.kind), ['intent', 'settled']);
+        assert.equal(ledger[1].attemptId, ATTEMPT_ID);
+        assert.equal(ledger[1].transport, 'refused_before_transport');
+      }
+      assertNoCanaryInLogs(run);
+      tc.diagnostic(`EMAIL-FACTS ${JSON.stringify({
+        row: 'P09-frozen', deltaMs, outcome: run.outcome, state: record.confirmationEmailState,
+        ledger: ledger.map((fact) => (fact.kind === 'settled' ? `settled:${String(fact.transport)}` : String(fact.kind))),
+        transportCalls: run.t.calls.length, commits: run.commits.length, claimRetained: record.emailResendClaimId === CLAIM_ID,
+      })}`);
+    });
+  });
+}
+
+// ── EMAIL-P41: a late worker acceptance after a terminal acceptance ────────
+//
+// The bound acceptance is the receipt, else the operator ledger acceptance,
+// else the confirmation_reconciled audit id. A different worker id is a durable
+// conflicting_acceptance incident beside its settlement; the terminal decision
+// and every original fact are preserved.
+
+const P41_OTHER_ID = 'a35f0000-0000-4000-8000-0000000000ff';
+const P41_AT = '2026-10-15T13:01:30.000Z';
+
+type P41Row = { label: string; patch: (ledger: unknown[]) => Record<string, unknown>; conflict: boolean };
+
+const RELEASED = { emailResendClaimId: null, emailResendClaimKind: null, emailResendClaimArtifact: null, emailResendClaimAt: null };
+const operatorAcceptance = (id: string) => ({ kind: 'acceptance', attemptId: null, providerMessageId: id, source: 'operator', at: P41_AT });
+const reconciledAudit = (id: string) => ({
+  at: P41_AT, type: 'confirmation_reconciled',
+  meta: { door: 'bind_acceptance', fromHoldReason: 'deadline_exceeded', toState: 'RECONCILED_ACCEPTED', attemptCount: 0, evidenceKind: 'provider_message_id', providerMessageId: id },
+});
+
+const P41_ROWS: P41Row[] = [
+  {
+    label: 'bind_acceptance recorded a different id on the operator ledger',
+    patch: (ledger) => ({
+      ...RELEASED, confirmationEmailState: 'RECONCILED_ACCEPTED', confirmationEmailHoldReason: null,
+      confirmationEmailDispatchLedger: [...ledger, operatorAcceptance(P41_OTHER_ID)], auditEvents: [reconciledAudit(P41_OTHER_ID)],
+    }),
+    conflict: true,
+  },
+  {
+    label: 'only a confirmation_reconciled audit names a different id',
+    patch: () => ({
+      ...RELEASED, confirmationEmailState: 'RECONCILED_ACCEPTED', confirmationEmailHoldReason: null, auditEvents: [reconciledAudit(P41_OTHER_ID)],
+    }),
+    conflict: true,
+  },
+  {
+    label: 'the ACCEPTED receipt names a different id',
+    patch: () => ({
+      ...RELEASED, confirmationEmailState: 'ACCEPTED', confirmationEmailHoldReason: null,
+      confirmationEmailSentAt: P41_AT, confirmationEmailAcceptedAt: P41_AT, confirmationEmailProviderMessageId: P41_OTHER_ID,
+    }),
+    conflict: true,
+  },
+  {
+    label: 'the receipt is preferred: it matches the worker id while an audit names another',
+    patch: () => ({
+      ...RELEASED, confirmationEmailState: 'ACCEPTED', confirmationEmailHoldReason: null,
+      confirmationEmailSentAt: P41_AT, confirmationEmailAcceptedAt: P41_AT, confirmationEmailProviderMessageId: MESSAGE_ID,
+      auditEvents: [reconciledAudit(P41_OTHER_ID)],
+    }),
+    conflict: false,
+  },
+  {
+    label: 'same id on the operator ledger is no conflict',
+    patch: (ledger) => ({
+      ...RELEASED, confirmationEmailState: 'RECONCILED_ACCEPTED', confirmationEmailHoldReason: null,
+      confirmationEmailDispatchLedger: [...ledger, operatorAcceptance(MESSAGE_ID)], auditEvents: [reconciledAudit(MESSAGE_ID)],
+    }),
+    conflict: false,
+  },
+];
+
+for (const row of P41_ROWS) {
+  test(`EMAIL-P41 late worker acceptance: ${row.label}${row.conflict ? ' → durable conflicting_acceptance incident' : ' → settlement only'}`, async (tc) => {
+    await withAmbient({}, async () => {
+      const w = world();
+      await snapshot(w);
+      let patched: OrderRecord | null = null;
+      const t = frozenTransport(w, [ACCEPTED], {
+        onSend: () => {
+          const ledger = (w.orderIo.record()!.confirmationEmailDispatchLedger ?? []) as unknown[];
+          w.orderIo.patch(row.patch(ledger));
+          patched = w.orderIo.record();
+        },
+      });
+      const start = w.orderIo.commits.length;
+      const run = await dispatch(w, t.transport);
+      assert.deepEqual(run.outcome, { status: 'receipt_unrecorded', reason: 'claim_lost' });
+      assert.equal(t.calls.length, 1);
+      assert.equal(w.orderIo.commits.length - start, 2, 'the intent commit, then the late ledger-only settlement');
+      const late = w.orderIo.commits.at(-1)!;
+      assert.deepEqual(delta(late.before as never, late.after as never), ['confirmationEmailDispatchLedger'], 'ledger only');
+      const before = patched as unknown as OrderRecord;
+      const record = w.orderIo.record()!;
+      for (const key of ['confirmationEmailState', 'confirmationEmailHoldReason', 'confirmationEmailProviderMessageId', 'confirmationEmailSentAt',
+        'confirmationEmailAcceptedAt', 'auditEvents', ...CLAIM_KEYS]) {
+        assert.deepEqual((record as unknown as Record<string, unknown>)[key], (before as unknown as Record<string, unknown>)[key], `${key} preserved`);
+      }
+      const prior = (before.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>;
+      const ledger = (record.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>;
+      assert.deepEqual(ledger.slice(0, prior.length), prior, 'original ledger facts preserved as a prefix');
+      const appended = ledger.slice(prior.length);
+      assert.deepEqual(appended.slice(0, 2), [
+        { kind: 'settled', attemptId: ATTEMPT_ID, at: DISPATCH_NOW, transport: 'accepted', providerMessageId: MESSAGE_ID },
+        { kind: 'acceptance', attemptId: ATTEMPT_ID, providerMessageId: MESSAGE_ID, source: 'worker', at: DISPATCH_NOW },
+      ]);
+      const incidents = ledger.filter((fact) => fact.kind === 'incident' && fact.type === 'conflicting_acceptance');
+      if (row.conflict) {
+        assert.equal(incidents.length, 1, 'one durable conflicting_acceptance incident');
+        assert.deepEqual(incidents[0].attemptIds, [ATTEMPT_ID]);
+        assert.ok(!ledger.some((fact) => fact.kind === 'incident_closed' && fact.incidentId === incidents[0].incidentId), 'the conflict stays open');
+      } else {
+        assert.equal(incidents.length, 0, 'no conflict incident for a consistent id');
+        assert.equal(appended.length, 2);
+      }
+      tc.diagnostic(`EMAIL-FACTS ${JSON.stringify({
+        row: 'P41', conflict: row.conflict, state: record.confirmationEmailState,
+        appended: appended.map((fact) => (fact.kind === 'incident' ? `incident:${String(fact.type)}` : String(fact.kind))),
+        transportCalls: t.calls.length, terminalPreserved: record.confirmationEmailState === before.confirmationEmailState,
+      })}`);
+    });
+  });
+}
 
 // ── File-end isolation evidence ─────────────────────────────────────────────
 

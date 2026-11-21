@@ -26,6 +26,7 @@ import {
   type RebuildDeps,
 } from '../src/lib/rebuild-print-order.ts';
 import { proofSourceFingerprint } from '../src/lib/fulfillment.ts';
+import { createSc1Fixture } from './support/full-page-set.ts';
 
 function makeTmp() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'hsb-rebuild-print-'));
@@ -120,11 +121,20 @@ function fakeDeps(): RebuildDeps {
       })),
     buildPdf: async () => Buffer.from('%PDF-1.4 mock-proof'),
     buildPrintInteriorPdf: async () => Buffer.from('%PDF-1.4 mock-interior'),
-    uploadArtifact: async (orderId, _buffer, filename) =>
-      `https://rebuilt.example/${orderId}/${filename}`,
+    // SC1 synthetic byte binding: the upload seam records the exact bytes at
+    // the same URL shape, and the owned reader serves them (plus real PNG page
+    // images) for the frozen acquisition and the upload readback.
+    uploadArtifact: async (orderId, buffer, filename) => {
+      const url = `https://rebuilt.example/${orderId}/${filename}`;
+      sc1Rebuild.uploads.set(url, Buffer.from(buffer));
+      return url;
+    },
+    readArtifactBytes: sc1Rebuild.reader,
     now: () => new Date('2026-05-01T10:00:00Z'),
   };
 }
+
+const sc1Rebuild = createSc1Fixture();
 
 // ── Safety contract ──────────────────────────────────────────────────────────
 
@@ -447,7 +457,7 @@ test('rebuildPrintOrder: stale slow build cannot overwrite a newer order version
     deps.buildPdf = async () => {
       markStarted();
       await mayFinish;
-      return Buffer.from('%PDF stale proof');
+      return Buffer.from('%PDF-1.4 stale proof');
     };
 
     const pending = rebuildPrintOrder(before.id, { dryRun: false }, deps);

@@ -44,14 +44,21 @@ import {
   CONFIRMATION_EMAIL_STATES,
   appendConfirmationEmailAttempt,
   evaluateConfirmationEmailTransition,
+  appendLedgerFact,
+  unsettledSubmitters,
+  ledgerAcceptanceIds,
 } from './confirmation-email-state.ts';
+import {
+  resolveConfirmationIntentFenceConfig,
+  resolveConfirmationReconciliationCapability,
+} from './confirmation-envelope-config.ts';
 import type {
   ConfirmationEmailAttemptRecord,
   ConfirmationEmailEvent,
   ConfirmationEmailHoldReason,
   ConfirmationEmailState,
 } from './confirmation-email-state.ts';
-import { resolveConfirmationEnvelopeWriter } from './confirmation-envelope-producer.ts';
+import { resolveConfirmationEnvelopeWriter, resolveConfirmationFenceOrderIo } from './confirmation-envelope-producer.ts';
 import type { BoundOrderIo, ConfirmationEnvelopeWriterDeps } from './confirmation-envelope-producer.ts';
 import {
   CONFIRMATION_ENVELOPE_REF_ORDER_ID_RE,
@@ -95,11 +102,35 @@ type ReconciliationGate =
   | { readonly bound: true; readonly orderIo: BoundOrderIo }
   | { readonly bound: false; readonly kind: 'off' | 'refused' };
 
-/** The writer gate, reduced to its order I/O. Off or refused binds nothing. */
+/**
+ * The writer gate, reduced to its order I/O. Refused binds nothing. With the
+ * writer off, r4 S8 binds through the intent fence or the reconciliation
+ * capability (either armed) over the fence's bound order I/O; neither armed
+ * binds nothing. The one whole-environment default of this module.
+ */
 function resolveReconciliationGate(writer: ConfirmationEnvelopeWriterDeps | undefined): ReconciliationGate {
   const gate = resolveConfirmationEnvelopeWriter(writer);
-  if (gate.kind === 'off' || gate.kind === 'refused') return { bound: false, kind: gate.kind };
-  return { bound: true, orderIo: gate.orderIo };
+  if (gate.kind === 'refused') return { bound: false, kind: 'refused' };
+  if (gate.kind !== 'off') return { bound: true, orderIo: gate.orderIo };
+  const env = writer?.env ?? process.env;
+  if (resolveConfirmationIntentFenceConfig(env).armed !== true
+    && resolveConfirmationReconciliationCapability(env).armed !== true) return { bound: false, kind: 'off' };
+  const fenced = resolveConfirmationFenceOrderIo(env, writer?.orderIo);
+  if (fenced.ok === false) return { bound: false, kind: 'refused' };
+  return { bound: true, orderIo: fenced.orderIo };
+}
+
+/** Is any unsettled-submitter incident on the ledger still open? */
+function hasOpenSubmitterIncident(order: OrderRecord): boolean {
+  const ledger: readonly unknown[] = Array.isArray(order.confirmationEmailDispatchLedger) ? order.confirmationEmailDispatchLedger : [];
+  const open = new Set<unknown>();
+  for (const fact of ledger) {
+    const f = fact as Record<string, unknown> | null;
+    if (f === null || typeof f !== 'object') continue;
+    if (f.kind === 'incident' && f.type === 'unsettled_submitter') open.add(f.incidentId);
+    else if (f.kind === 'incident_closed') open.delete(f.incidentId);
+  }
+  return open.size > 0;
 }
 
 function attemptsOf(order: OrderRecord): readonly ConfirmationEmailAttemptRecord[] | null {
@@ -238,9 +269,26 @@ export function decideConfirmationEmailReap(
     reason: decision.holdReason,
     meta: { basis: lease.basis, toState: decision.to, attemptCount: attempts.length },
   };
+  // r4 ET-10: a reaped attempt whose submitter never settled is an incident
+  // on the ledger; one whose every submitter settled appends nothing.
+  const unsettled = unsettledSubmitters(latest);
+  let ledgerPatch: Partial<OrderRecord> = {};
+  if (unsettled.length > 0) {
+    const prior: readonly unknown[] = Array.isArray(latest.confirmationEmailDispatchLedger) ? latest.confirmationEmailDispatchLedger : [];
+    const appended = appendLedgerFact(prior, {
+      kind: 'incident',
+      incidentId: typeof observed.attemptId === 'string' && observed.attemptId.length > 0 ? observed.attemptId : prior.length,
+      type: 'unsettled_submitter',
+      attemptIds: [...unsettled],
+      at: nowIso,
+    });
+    if (appended.ok !== true) return { abort: { status: 'moved' } };
+    ledgerPatch = { confirmationEmailDispatchLedger: appended.ledger as OrderRecord['confirmationEmailDispatchLedger'] };
+  }
   return {
     commit: {
       ...latest,
+      ...ledgerPatch,
       confirmationEmailState: decision.to,
       confirmationEmailHoldReason: decision.holdReason,
       confirmationEmailAttempts: attempts,
@@ -337,7 +385,8 @@ export type ConfirmationEmailOperatorRefusal =
   | 'stale_record'
   | 'door_not_permitted'
   | 'evidence_conflict'
-  | 'claim_other_kind';
+  | 'claim_other_kind'
+  | 'submitter_unsettled';
 
 export type ConfirmationEmailOperatorErrorCode =
   | ConfirmationEmailOperatorRefusal
@@ -374,8 +423,51 @@ export function computeConfirmationEmailReconciliationToken(order: OrderRecord):
     dispatchDeadlineAt: scalar(order.confirmationEmailDispatchDeadlineAt),
     attemptCount: attempts === null ? -1 : attempts.length,
     claimId: scalar(order.emailResendClaimId),
+    // r4 S8 (P-59/P-32): every piece of evidence a door decision rests on, so a
+    // ledger append at the ring cap or audit-only acceptance changes the token.
+    evidence: reconciliationEvidence(order),
   });
   return createHash('sha256').update(canonical).digest('hex');
+}
+
+/** The `confirmation_*` audit subsequence: append-only evidence. */
+function confirmationAuditEvents(order: OrderRecord): readonly ReviewAuditEvent[] {
+  const events: unknown = order.auditEvents;
+  if (!Array.isArray(events)) return [];
+  return events.filter((event) => event !== null && typeof event === 'object'
+    && typeof (event as { type?: unknown }).type === 'string'
+    && ((event as { type: string }).type).startsWith('confirmation_')) as ReviewAuditEvent[];
+}
+
+/** Provider message ids an operator bound through the audit trail. */
+function auditAcceptanceIds(order: OrderRecord): readonly string[] {
+  const ids: string[] = [];
+  for (const event of confirmationAuditEvents(order)) {
+    const meta: unknown = (event as { meta?: unknown }).meta;
+    const id = meta !== null && typeof meta === 'object' ? (meta as { providerMessageId?: unknown }).providerMessageId : undefined;
+    if (typeof id === 'string' && id.length > 0 && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/** Ledger, attempt ring, receipt, audit acceptance and binding, as one hash. */
+function reconciliationEvidence(order: OrderRecord): string {
+  let serialized: string;
+  try {
+    serialized = JSON.stringify([
+      order.confirmationEmailDispatchLedger ?? null,
+      order.confirmationEmailAttempts ?? null,
+      order.confirmationEmailSentAt ?? null,
+      order.confirmationEmailAcceptedAt ?? null,
+      order.confirmationEmailProviderMessageId ?? null,
+      auditAcceptanceIds(order),
+      confirmationAuditEvents(order),
+      order.confirmationEmailRequestBinding ?? null,
+    ]);
+  } catch {
+    serialized = 'unserializable';
+  }
+  return createHash('sha256').update(serialized).digest('hex');
 }
 
 /** Provider acceptance this record already knows about: ids, and whether any exists. */
@@ -384,6 +476,11 @@ function recordedAcceptance(order: OrderRecord): { readonly any: boolean; readon
   if (attempts === null) return null;
   const ids = new Set<string>();
   let any = false;
+  // r4 S8: the acceptance union — ledger and audit evidence count too.
+  for (const id of [...ledgerAcceptanceIds(order), ...auditAcceptanceIds(order)]) {
+    any = true;
+    ids.add(id);
+  }
   for (const attempt of attempts) {
     const entry: unknown = attempt;
     if (entry === null || typeof entry !== 'object') return null;
@@ -420,6 +517,16 @@ function claimDisposition(order: OrderRecord): 'none' | 'confirmation' | 'claim_
 function doorRefusal(order: OrderRecord, action: ConfirmationEmailOperatorAction): ConfirmationEmailOperatorRefusal | null {
   if (order.confirmationEmailState !== RECONCILIATION_REQUIRED) return 'not_held';
   if (claimDisposition(order) === 'claim_other_kind') return 'claim_other_kind';
+  // r4 S8 (P-44): no resend door while a submitter may still be in flight.
+  if ((action === 'prove_non_acceptance' || action === 'resend_attestation')
+    && (unsettledSubmitters(order).length > 0 || hasOpenSubmitterIncident(order))) return 'submitter_unsettled';
+  // P60: recorded acceptance anywhere in the union (ledger, receipt, audit,
+  // attempt ring) — or a history that cannot be read — forbids attesting an
+  // out-of-band resend. Binding the acceptance stays the way out.
+  if (action === 'resend_attestation') {
+    const acceptance = recordedAcceptance(order);
+    if (acceptance === null || acceptance.any) return 'door_not_permitted';
+  }
   if (action === 'prove_non_acceptance') {
     const hold: unknown = order.confirmationEmailHoldReason;
     if (hold === 'receipt_write_failed' || hold === 'claim_lost_after_acceptance') return 'door_not_permitted';
@@ -446,7 +553,7 @@ const RELEASED_CLAIM = Object.freeze({
 const HOLD_REASONS: readonly ConfirmationEmailHoldReason[] = [
   'ambiguous_dispatch', 'receipt_write_failed', 'claim_lost_after_acceptance', 'provider_body_conflict',
   'provider_concurrent_request', 'account_binding_mismatch', 'digest_mismatch', 'payload_purged',
-  'deadline_exceeded', 'legacy_unresolved', 'snapshot_refused',
+  'deadline_exceeded', 'legacy_unresolved', 'snapshot_refused', 'attempt_budget_exhausted',
 ];
 
 /** A closed member, `null` when absent, `'unrecognized'` otherwise. */
@@ -497,8 +604,19 @@ function decideOperatorDoor(latest: OrderRecord, input: DoorInput, nowIso: strin
       ...(input.action === 'bind_acceptance' && input.providerMessageId !== null ? { providerMessageId: input.providerMessageId } : {}),
     },
   };
+  // r4 S8: the bind door records the operator's acceptance on the ledger.
+  let ledgerPatch: Partial<OrderRecord> = {};
+  if (input.action === 'bind_acceptance' && input.providerMessageId !== null) {
+    const prior: readonly unknown[] = Array.isArray(latest.confirmationEmailDispatchLedger) ? latest.confirmationEmailDispatchLedger : [];
+    const appended = appendLedgerFact(prior, {
+      kind: 'acceptance', attemptId: null, providerMessageId: input.providerMessageId, source: 'operator', at: nowIso,
+    });
+    if (appended.ok !== true) return refuse('evidence_conflict');
+    ledgerPatch = { confirmationEmailDispatchLedger: appended.ledger as OrderRecord['confirmationEmailDispatchLedger'] };
+  }
   const commit: OrderRecord = {
     ...latest,
+    ...ledgerPatch,
     confirmationEmailState: decision.to,
     confirmationEmailHoldReason: null,
     ...(claimDisposition(latest) === 'confirmation' ? RELEASED_CLAIM : {}),
@@ -569,6 +687,7 @@ const STATUS: Readonly<Record<ConfirmationEmailOperatorErrorCode, number>> = {
   door_not_permitted: 409,
   evidence_conflict: 409,
   claim_other_kind: 409,
+  submitter_unsettled: 409,
   reconciliation_unavailable: 409,
   unexpected: 500,
 };
@@ -725,6 +844,7 @@ const RESULT_MESSAGES: ReadonlyMap<string, string> = new Map<ConfirmationEmailOp
   ['door_not_permitted', 'Nothing changed: that action is not permitted for this hold.'],
   ['evidence_conflict', 'Nothing changed: that message id does not match the acceptance already recorded.'],
   ['claim_other_kind', 'Nothing changed: another email operation holds this order.'],
+  ['submitter_unsettled', 'Nothing changed: an earlier send attempt has no settled outcome yet. Check the provider before resolving.'],
   ['reconciliation_unavailable', 'Nothing changed: reconciliation is not available in this deployment.'],
   ['unexpected', 'Nothing changed: something went wrong. Check the logs before retrying.'],
 ]);

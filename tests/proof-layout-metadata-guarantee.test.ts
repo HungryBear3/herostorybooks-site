@@ -21,6 +21,7 @@ import {
   NEW_PROOF_LAYOUT_VERSION,
   type StoryContent,
 } from '../src/lib/fulfillment-types.ts';
+import { withSc1Bytes } from './support/full-page-set.ts';
 
 // A 24-page story whose pages carry NO (or invalid) textLayout — the case that
 // would fail a modern book without the guarantee.
@@ -32,7 +33,8 @@ const STORY_NO_LAYOUT: StoryContent = {
   })),
 };
 
-const DEPS: FulfillmentDeps = {
+// SC1: byte-backed image reads and upload readback (owned in-memory reader).
+const DEPS: FulfillmentDeps = withSc1Bytes<FulfillmentDeps>({
   generateStory: async () => STORY_NO_LAYOUT,
   generateImages: async (prompts) => prompts.map((_, i) => `https://cdn.example.invalid/p${i}.jpg`),
   buildPdf: async () => Buffer.from('%PDF-1.4 mock'),
@@ -43,7 +45,7 @@ const DEPS: FulfillmentDeps = {
   submitPrint: async () => ({ jobId: 'job-1' }),
   sleep: async () => {},
   getBaseUrl: () => 'https://test.invalid',
-};
+});
 
 function makeTmp() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'hsb-meta-guarantee-'));

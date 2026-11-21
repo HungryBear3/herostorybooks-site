@@ -16,7 +16,15 @@ import { createOrderRecord, getOrder, persistOrder, type OrderRecord, type PageA
 import { publishProofGuarded } from '../src/lib/page-review.ts';
 import { retryOrderFulfillment } from '../src/lib/admin-actions.ts';
 import { validateStoryPageSet } from '../src/lib/story-page-contract.ts';
-import { fillerPage, padPageSet } from './support/full-page-set.ts';
+import {
+  createSc1Fixture,
+  fillerPage,
+  padPageSet,
+  sc1BindSeed,
+  sc1BoundBuild,
+  withSc1Bytes,
+  type Sc1Fixture,
+} from './support/full-page-set.ts';
 
 const TOKEN = 'synthetic-proof-token';
 const NOW = '2026-08-05T12:00:00.000Z';
@@ -77,14 +85,21 @@ function printOrder(id: string, overrides: Partial<OrderRecord> = {}): OrderReco
   return order;
 }
 
-function printDeps(onSubmit?: () => Promise<{ jobId: string }>): FulfillmentDeps {
-  return {
+function printDeps(onSubmit?: () => Promise<{ jobId: string }>, fixture?: Sc1Fixture): FulfillmentDeps {
+  const deps: FulfillmentDeps = {
     calculateCoverDimensions: async () => ({ widthPt: 1200, heightPt: 650 }),
-    buildPrintCoverPdf: () => Buffer.from('%PDF synthetic cover'),
+    buildPrintCoverPdf: () => Buffer.from('%PDF-1.4 synthetic cover'),
     uploadArtifact: async (id, _buffer, filename) => `https://example.invalid/${id}/${filename}`,
     submitPrint: onSubmit ?? (async () => ({ jobId: 'synthetic-print-job' })),
     sleep: async () => {},
   };
+  // SC1: opt-in byte backing over the same fixture that bound the seed.
+  return fixture ? withSc1Bytes<FulfillmentDeps>(deps, fixture) : deps;
+}
+
+/** A print-ready seed carrying a genuine SC1 binding (ack + approval digests). */
+function boundPrintOrder(id: string, fixture: Sc1Fixture): OrderRecord {
+  return sc1BindSeed(printOrder(id), { fixture, acknowledged: true, approved: true });
 }
 
 test('story contract validates the exact image selected by the renderer', () => {
@@ -148,12 +163,12 @@ test('proof publication refuses a partial authoritative book', async () => {
       proofReviewedVersion: null,
     });
     await persistOrder(order);
-    const result = await publishProofGuarded(order.id, {
-      ok: true,
+    // SC1: a genuinely bound build, so the partial-book refusal is what is exercised.
+    const result = await publishProofGuarded(order.id, sc1BoundBuild(order, {
+      tag: 'proof-v2',
       proofUrl: 'https://example.invalid/new-proof.pdf',
       sourceFingerprint: proofSourceFingerprint(order) ?? 'synthetic-partial-fingerprint',
-      proofVersion: 'proof-v2',
-    });
+    }));
     assert.equal(result.refreshed, false);
     assert.equal(result.error, 'incomplete_page_set');
     assert.equal((await getOrder(order.id))?.storyArtifactUrl, null);
@@ -176,17 +191,14 @@ test('proof publication refuses when authoritative order becomes media-backed', 
     });
     await persistOrder(order);
     const before = await getOrder(order.id);
-    const result = await publishProofGuarded(order.id, {
-      ok: true,
+    // SC1: a genuinely bound print build, so the media-story refusal is what is exercised.
+    const result = await publishProofGuarded(order.id, sc1BoundBuild(order, {
+      tag: 'proof-media-race',
       proofUrl: 'https://example.invalid/must-not-publish.pdf',
-      sourceFingerprint: proofSourceFingerprint(order),
-      proofVersion: 'proof-media-race',
-      printInteriorArtifactUrl: 'https://example.invalid/must-not-publish-interior.pdf',
-      printInteriorMd5: '0123456789abcdef0123456789abcdef',
-      printInteriorPageCount: 24,
-      printInteriorProofVersion: 'proof-media-race',
+      interiorUrl: 'https://example.invalid/must-not-publish-interior.pdf',
+      sourceFingerprint: proofSourceFingerprint(order) ?? 'synthetic-media-fingerprint',
       printTitle: 'Must not publish',
-    });
+    }));
     assert.equal(result.refreshed, false);
     assert.equal(result.error, 'media_story_manual_review_required');
     assert.deepEqual(await getOrder(order.id), before);
@@ -213,17 +225,18 @@ test('rebuilt print proof renders and persists a same-revision print interior', 
       printInteriorProofVersion: null,
     });
     await persistOrder(order);
-    const built = await buildProofArtifactFromPageArtifacts(order.id, {
+    // SC1: real PNG page bytes and recorded upload readback via the owned fixture.
+    const built = await buildProofArtifactFromPageArtifacts(order.id, withSc1Bytes<FulfillmentDeps>({
       buildPdf: async (_story, rendererOrder) => {
         renderedLayout = rendererOrder.layoutVersion;
-        return Buffer.from('%PDF synthetic');
+        return Buffer.from('%PDF-1.4 synthetic');
       },
       buildPrintInteriorPdf: async () => {
         interiorRendered = true;
-        return Buffer.from('%PDF synthetic interior');
+        return Buffer.from('%PDF-1.4 synthetic interior');
       },
       uploadArtifact: async (_id, _buffer, filename) => `https://example.invalid/${filename}`,
-    });
+    }));
     assert.equal(built.ok, true);
     const published = await publishProofGuarded(order.id, built);
     assert.equal(published.refreshed, true, published.error);
@@ -275,14 +288,15 @@ test('concurrent print release acquires one durable claim and submits at most on
   const submitWait = new Promise<void>((resolve) => { releaseSubmit = resolve; });
   const submitStarted = new Promise<void>((resolve) => { signalSubmitStarted = resolve; });
   try {
-    const order = printOrder('ord_synthetic_single_flight');
+    const fixture = createSc1Fixture();
+    const order = boundPrintOrder('ord_synthetic_single_flight', fixture);
     await persistOrder(order);
     const deps = printDeps(async () => {
       submitCalls += 1;
       signalSubmitStarted();
       await submitWait;
       return { jobId: 'synthetic-single-job' };
-    });
+    }, fixture);
     const first = approvePrintProof(order.id, TOKEN, deps);
     const second = approvePrintProof(order.id, TOKEN, deps);
     await Promise.race([
@@ -304,12 +318,13 @@ test('ambiguous provider failure keeps durable claim and ordinary admin retry fa
   const dir = makeTmp();
   let submitCalls = 0;
   try {
-    const order = printOrder('ord_synthetic_ambiguous_submit');
+    const fixture = createSc1Fixture();
+    const order = boundPrintOrder('ord_synthetic_ambiguous_submit', fixture);
     await persistOrder(order);
     const first = await approvePrintProof(order.id, TOKEN, printDeps(async () => {
       submitCalls += 1;
       throw new Error('synthetic response lost after provider acceptance');
-    }));
+    }, fixture));
     assert.equal(first.ok, false);
     assert.equal(first.error, 'print_submission_ambiguous');
     const after = await getOrder(order.id);
@@ -320,7 +335,7 @@ test('ambiguous provider failure keeps durable claim and ordinary admin retry fa
     const retry = await retryOrderFulfillment(order.id, printDeps(async () => {
       submitCalls += 1;
       return { jobId: 'must-not-submit-twice' };
-    }));
+    }, fixture));
     assert.equal(retry.ok, false);
     assert.equal(!retry.ok && retry.status, 409);
     assert.equal(submitCalls, 1);

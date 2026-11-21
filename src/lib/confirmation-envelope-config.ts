@@ -452,6 +452,58 @@ export function resolveConfirmationEnvelopeWriterNamespace(
   }
 }
 
+// ---------------------------------------------------------------------------
+// S1 (r4): the intent fence and the reconciliation capability. Pure: each
+// reads only the environment object it is given. Both are default-off and
+// independent of the writer: neither reads the writer flag, and neither
+// applies the writer's Vercel activation interlock. They reuse the writer's
+// private epoch rule and its namespace resolver.
+// ---------------------------------------------------------------------------
+
+/** The intent-fence flag. Only the exact literal `true` arms it. */
+export const CONFIRMATION_INTENT_FENCE_ENV = 'HSB_CONFIRMATION_INTENT_FENCE';
+
+/** The reconciliation capability flag. Only the exact literal `true` arms it. */
+export const CONFIRMATION_RECONCILIATION_ENV = 'HSB_CONFIRMATION_RECONCILIATION';
+
+/** Every reason an S1 configuration does not arm, in evaluation order. */
+export type ConfirmationFlagConfigRefusal =
+  | 'flag_off'
+  | 'epoch_missing'
+  | 'epoch_invalid'
+  | 'epoch_before_floor'
+  | 'namespace_invalid';
+
+export type ConfirmationFlagConfig =
+  | {
+      readonly armed: true;
+      readonly epochMs: number;
+      readonly epochAt: string;
+      /** `getBlobNamespace` evaluated on the environment this was given. */
+      readonly namespace: string;
+    }
+  | { readonly armed: false; readonly reason: ConfirmationFlagConfigRefusal };
+
+/** Flag (and nothing else when off), then the writer's epoch rule, then the namespace. */
+function resolveConfirmationFlagConfig(env: NodeJS.ProcessEnv, flagEnv: string): ConfirmationFlagConfig {
+  if (env[flagEnv] !== 'true') return Object.freeze({ armed: false, reason: 'flag_off' });
+  const epoch = resolveWriterEpoch(env);
+  if (epoch.ok === false) return Object.freeze({ armed: false, reason: epoch.reason });
+  const namespace = resolveConfirmationEnvelopeWriterNamespace(env);
+  if (namespace.ok === false) return Object.freeze({ armed: false, reason: 'namespace_invalid' });
+  return Object.freeze({ armed: true, epochMs: epoch.epochMs, epochAt: epoch.epochAt, namespace: namespace.namespace });
+}
+
+/** The intent fence's configuration from `env`, or the first reason it does not arm. */
+export function resolveConfirmationIntentFenceConfig(env: NodeJS.ProcessEnv): ConfirmationFlagConfig {
+  return resolveConfirmationFlagConfig(env, CONFIRMATION_INTENT_FENCE_ENV);
+}
+
+/** The reconciliation capability from `env`, or the first reason it does not arm. */
+export function resolveConfirmationReconciliationCapability(env: NodeJS.ProcessEnv): ConfirmationFlagConfig {
+  return resolveConfirmationFlagConfig(env, CONFIRMATION_RECONCILIATION_ENV);
+}
+
 /**
  * What is wrong with the writer's own configuration in `env` — the epoch, the
  * binding constants, the dedicated credential and the namespace — or null.

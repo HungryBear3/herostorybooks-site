@@ -11,6 +11,7 @@ import { getBlobNamespace, applyBlobNamespace } from './blob-namespace.ts';
 import { produceShippingQuote } from './shipping-quote.ts';
 import { podPackageIdForFormat, prepareExpeditedPrintTransport, type LuluJobResult } from './lulu.ts';
 import type { OrderRecord } from './orders.ts';
+import { coverSafeSlug, type ReadArtifactBytes } from './artifact-byte-binding.ts';
 import {
   deepFreeze, digestJson, readOrderInitialShipping, type InitialShippingHoldReason,
   type InitialShippingOrderMetadataV1, type InitialShippingProviderQualificationV1, providerBindingDigest,
@@ -101,19 +102,36 @@ function artifactIdentity(order: OrderRecord): string {
     order.proofReviewedVersion, order.proofReviewedAt, order.proofApprovedAt, order.reviewStatus, order.pageArtifacts,
     order.storyArtifactUrl, order.printInteriorArtifactUrl, order.printInteriorMd5, order.printInteriorPageCount,
     order.printInteriorProofVersion, order.printCoverArtifactUrl, order.printCoverMd5, order.printTitle,
-    order.checkoutIntake, order.checkoutIntentFingerprint, order.stripeSessionId, order.stripePaymentIntentId]);
+    order.checkoutIntake, order.checkoutIntentFingerprint, order.stripeSessionId, order.stripePaymentIntentId,
+    // SC1: the grant is bound to the exact byte binding and served cover bytes.
+    order.proofArtifactBinding?.bindingDigest ?? null, order.printCoverSha256 ?? null]);
 }
 
-async function artifactDigest(order: OrderRecord, value: string | null | undefined, md5: string | null | undefined,
+type DispatchArtifactRole = 'proof' | 'interior' | 'cover';
+const DISPATCH_PROOF_VERSION_RE = /^pv_[0-9a-z]+_[0-9a-f]{16}$/;
+
+/** Same role validator as the evidence reader: nested proof/interior revision leaves, flat cover slug leaf. */
+function dispatchRoleLeaf(order: OrderRecord, role: DispatchArtifactRole): string | null {
+  if (role === 'cover') {
+    const slug = coverSafeSlug(order.childName);
+    return /^[a-z0-9-]{1,40}$/.test(slug) ? `${slug}-cover.pdf` : null;
+  }
+  const pv = order.proofVersion;
+  if (typeof pv !== 'string' || !DISPATCH_PROOF_VERSION_RE.test(pv)) return null;
+  return role === 'proof' ? `proofs/${pv}.pdf` : `interiors/${pv}.pdf`;
+}
+
+async function artifactDigest(order: OrderRecord, role: DispatchArtifactRole, value: string | null | undefined, md5: string | null | undefined,
   token: string, namespace: string, generated?: Buffer): Promise<string> {
   let url: URL;
   try {
     const { storeId } = parseBlobToken(token, 'dispatch');
     url = new URL(value!);
-    const prefix = '/' + applyBlobNamespace(`orders/${order.id}/`, namespace);
-    const leaf = url.pathname.slice(prefix.length);
+    const leaf = dispatchRoleLeaf(order, role);
+    if (!leaf || /[/\\?#%]/.test(order.id)) throw new Error();
+    const expectedPath = '/' + applyBlobNamespace(`orders/${order.id}/${leaf}`, namespace);
     if (url.origin !== `https://${storeId.toLowerCase()}.public.blob.vercel-storage.com` || url.username || url.password ||
-      url.search || url.hash || !url.pathname.startsWith(prefix) || !/^[a-zA-Z0-9._-]+\.pdf$/.test(leaf) ||
+      url.search || url.hash || url.pathname !== expectedPath ||
       url.href !== value || (md5 != null && !/^[a-f0-9]{32}$/.test(md5))) throw new Error();
   } catch { return hold('dispatch_artifact_drift'); }
   const hash = createHash('sha256'); const legacy = createHash('md5'); let size = 0; let signature = Buffer.alloc(0);
@@ -128,6 +146,9 @@ async function artifactDigest(order: OrderRecord, value: string | null | undefin
     return hash.digest('hex');
   };
   if (generated) { consume(generated); return finish(); }
+  // The dispatch artifact facts always come from this qualified fenced reader.
+  // An injected SC1 evidence reader (E1/E2) never replaces it: E2 is compared
+  // against these independently read facts at the attempt fence.
   const controller = new AbortController(); let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => {
@@ -166,7 +187,12 @@ export function productionAuthorizationMatches(auth: ExpeditedDispatchAuthorizat
 }
 
 /** Paid obligations are reconciled even with sales flags OFF. No browser lease/capability. */
-export async function prepareProductionDispatch(order: OrderRecord, generatedCover?: Buffer): Promise<DispatchPreflight> {
+export async function prepareProductionDispatch(
+  order: OrderRecord,
+  generatedCover?: Buffer,
+  // Accepted for caller compatibility only; the SC1 evidence reader is not a dispatch reader.
+  _options: { readArtifactBytes?: ReadArtifactBytes } = {},
+): Promise<DispatchPreflight> {
   const read = readOrderInitialShipping(order);
   if (read.kind === 'absent') return { kind: 'standard' };
   if (read.kind === 'malformed') return { kind: 'hold', reason: 'metadata_malformed' };
@@ -207,9 +233,9 @@ export async function prepareProductionDispatch(order: OrderRecord, generatedCov
       order.proofVersion !== order.proofReviewedVersion) hold('dispatch_artifact_drift');
     const token = process.env.BLOB_READ_WRITE_TOKEN!;
     const artifact: FinalArtifactFacts = { interiorPageCount: order.printInteriorPageCount, podPackageId: product.podPackageId, layoutVersion: product.layoutVersion,
-      interiorSha256: await artifactDigest(order, order.printInteriorArtifactUrl, order.printInteriorMd5, token, namespace),
-      coverSha256: await artifactDigest(order, order.printCoverArtifactUrl, order.printCoverMd5, token, namespace, generatedCover),
-      proofSha256: await artifactDigest(order, order.storyArtifactUrl, null, token, namespace) };
+      interiorSha256: await artifactDigest(order, 'interior', order.printInteriorArtifactUrl, order.printInteriorMd5, token, namespace),
+      coverSha256: await artifactDigest(order, 'cover', order.printCoverArtifactUrl, order.printCoverMd5, token, namespace, generatedCover),
+      proofSha256: await artifactDigest(order, 'proof', order.storyArtifactUrl, null, token, namespace) };
     // Resolve authentication before the canonical attempt fence, never await it after the fence.
     const transport = await prepareExpeditedPrintTransport(provider!);
     const result = await preflightExpeditedDispatch({ order, artifact, draftStore: access.store, intakeId: intakeId!, provider, now: Date.now,

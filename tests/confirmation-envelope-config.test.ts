@@ -634,3 +634,111 @@ test('CF-18: the writer namespace resolver is pure and agrees with getBlobNamesp
   }
   assert.deepEqual(ambientReads, [], 'the resolver must read only the environment it is given');
 });
+
+// ── S1 (r4): the intent-fence config and the reconciliation capability ──────
+//
+// Looked up through the namespace import so a missing export is a runtime
+// assertion failure, not an invalid named import.
+
+const S1_FENCE_ENV = 'HSB_CONFIRMATION_INTENT_FENCE';
+const S1_RECONCILIATION_ENV = 'HSB_CONFIRMATION_RECONCILIATION';
+const S1_EPOCH_ENV = 'HSB_CONFIRMATION_ENVELOPE_WRITER_EPOCH';
+const S1_EPOCH = '2026-10-01T00:00:00.000Z';
+
+type S1Result = { armed: true; epochMs: number; epochAt: string; namespace: string } | { armed: false; reason: string };
+
+function s1Resolver(name: 'resolveConfirmationIntentFenceConfig' | 'resolveConfirmationReconciliationCapability'): (env: NodeJS.ProcessEnv) => S1Result {
+  const fn = (envelopeConfig as unknown as Record<string, unknown>)[name];
+  assert.equal(typeof fn, 'function', `S1: ${name} must be exported by confirmation-envelope-config`);
+  return fn as (env: NodeJS.ProcessEnv) => S1Result;
+}
+
+const S1_CASES = [
+  ['resolveConfirmationIntentFenceConfig', S1_FENCE_ENV, S1_RECONCILIATION_ENV],
+  ['resolveConfirmationReconciliationCapability', S1_RECONCILIATION_ENV, S1_FENCE_ENV],
+] as const;
+
+for (const [name, flag, other] of S1_CASES) {
+  test(`S1 ${name}: default off, and only the exact literal 'true' arms it`, () => {
+    const resolve = s1Resolver(name);
+    assert.deepEqual(resolve(asEnv({})), { armed: false, reason: 'flag_off' });
+    for (const value of ['1', 'TRUE', 'True', ' true', 'true ', 'yes', 'enabled', '']) {
+      assert.deepEqual(resolve(asEnv({ [flag]: value, [S1_EPOCH_ENV]: S1_EPOCH })), { armed: false, reason: 'flag_off' }, JSON.stringify(value));
+    }
+    // The other S1 flag never arms this one.
+    assert.deepEqual(resolve(asEnv({ [other]: 'true', [S1_EPOCH_ENV]: S1_EPOCH })), { armed: false, reason: 'flag_off' });
+    const armed = resolve(asEnv({ [flag]: 'true', [S1_EPOCH_ENV]: S1_EPOCH }));
+    assert.deepEqual(armed, { armed: true, epochMs: Date.parse(S1_EPOCH), epochAt: S1_EPOCH, namespace: '' });
+    assert.ok(Object.isFrozen(armed), 'the resolved config is frozen');
+  });
+
+  test(`S1 ${name}: independent of the writer flag, and no VERCEL-only disarm`, () => {
+    const resolve = s1Resolver(name);
+    // Writer flag armed, S1 flag absent: still off.
+    assert.deepEqual(resolve(asEnv({ [CONFIRMATION_ENVELOPE_WRITER_ENV]: 'true', [S1_EPOCH_ENV]: S1_EPOCH })), { armed: false, reason: 'flag_off' });
+    // S1 flag armed with the writer flag absent, false or garbage: armed the same.
+    for (const writer of [undefined, 'false', 'garbage']) {
+      assert.equal(resolve(asEnv({ [flag]: 'true', [S1_EPOCH_ENV]: S1_EPOCH, [CONFIRMATION_ENVELOPE_WRITER_ENV]: writer })).armed, true, String(writer));
+    }
+    // Unlike the writer, a Vercel deployment does not disarm it.
+    const vercel = resolve(asEnv({ [flag]: 'true', [S1_EPOCH_ENV]: S1_EPOCH, VERCEL: '1', HSB_BLOB_NAMESPACE: 'ns-a' }));
+    assert.deepEqual(vercel, { armed: true, epochMs: Date.parse(S1_EPOCH), epochAt: S1_EPOCH, namespace: 'ns-a' });
+    assert.deepEqual(
+      envelopeConfig.resolveConfirmationEnvelopeWriterConfig(asEnv({ [CONFIRMATION_ENVELOPE_WRITER_ENV]: 'true', [S1_EPOCH_ENV]: S1_EPOCH, VERCEL: '1', HSB_BLOB_NAMESPACE: 'ns-a' })),
+      { armed: false, reason: 'activation_interlock' },
+      'control: the writer still disarms on Vercel',
+    );
+    // Control: the writer resolver itself is unchanged by the S1 flag.
+    assert.deepEqual(envelopeConfig.resolveConfirmationEnvelopeWriterConfig(asEnv({ [flag]: 'true', [S1_EPOCH_ENV]: S1_EPOCH })), { armed: false, reason: 'flag_off' });
+  });
+
+  test(`S1 ${name}: the private epoch rules and the namespace rule, in order`, () => {
+    const resolve = s1Resolver(name);
+    const env = (extra: Record<string, string | undefined>) => asEnv({ [flag]: 'true', [S1_EPOCH_ENV]: S1_EPOCH, ...extra });
+    assert.deepEqual(resolve(env({ [S1_EPOCH_ENV]: undefined })), { armed: false, reason: 'epoch_missing' });
+    assert.deepEqual(resolve(env({ [S1_EPOCH_ENV]: '' })), { armed: false, reason: 'epoch_missing' });
+    for (const bad of ['garbage', '2026-10-01T00:00:00Z', ' 2026-10-01T00:00:00.000Z', '2026-02-30T00:00:00.000Z']) {
+      assert.deepEqual(resolve(env({ [S1_EPOCH_ENV]: bad })), { armed: false, reason: 'epoch_invalid' }, bad);
+    }
+    assert.deepEqual(resolve(env({ [S1_EPOCH_ENV]: '2026-09-21T12:48:51.664Z' })), { armed: false, reason: 'epoch_before_floor' });
+    assert.equal(resolve(env({ [S1_EPOCH_ENV]: CONFIRMATION_EMAIL_LEGACY_T193_FLOOR_AT })).armed, true, 'the floor itself is admitted');
+    // Epoch is checked before the namespace.
+    assert.deepEqual(resolve(env({ [S1_EPOCH_ENV]: undefined, HSB_BLOB_NAMESPACE: 'a/b' })), { armed: false, reason: 'epoch_missing' });
+    for (const ns of ['a/b', ' ns-a']) {
+      assert.deepEqual(resolve(env({ HSB_BLOB_NAMESPACE: ns })), { armed: false, reason: 'namespace_invalid' }, ns);
+    }
+    assert.deepEqual(resolve(env({ VERCEL_ENV: 'preview' })), { armed: false, reason: 'namespace_invalid' });
+    const namespaced = resolve(env({ HSB_BLOB_NAMESPACE: 'ns-a' }));
+    assert.equal(namespaced.armed === true ? namespaced.namespace : null, 'ns-a');
+  });
+
+  test(`S1 ${name}: reads only the environment it is given, and never the writer flag`, () => {
+    const resolve = s1Resolver(name);
+    const reads: string[] = [];
+    const recording = (values: Record<string, string | undefined>) => new Proxy({ ...values }, {
+      get(target, key, receiver) {
+        if (typeof key === 'string') reads.push(key);
+        return Reflect.get(target, key, receiver);
+      },
+    }) as NodeJS.ProcessEnv;
+    const ambient = process.env;
+    const ambientReads: string[] = [];
+    process.env = new Proxy({ ...ambient }, {
+      get(target, key, receiver) {
+        if (typeof key === 'string') ambientReads.push(key);
+        return Reflect.get(target, key, receiver);
+      },
+    }) as NodeJS.ProcessEnv;
+    try {
+      resolve(recording({ [flag]: 'true', [S1_EPOCH_ENV]: S1_EPOCH, [CONFIRMATION_ENVELOPE_WRITER_ENV]: 'true' }));
+      resolve(recording({}));
+    } finally {
+      process.env = ambient;
+    }
+    assert.deepEqual(ambientReads, [], 'no ambient environment read');
+    assert.ok(reads.includes(flag), 'its own flag is read');
+    assert.ok(!reads.includes(CONFIRMATION_ENVELOPE_WRITER_ENV), 'the writer flag is never read');
+    assert.ok(!reads.includes(other), 'the other S1 flag is never read');
+    assert.ok(!reads.includes(CONFIRMATION_ENVELOPE_TOKEN_ENV), 'no store credential is read');
+  });
+}

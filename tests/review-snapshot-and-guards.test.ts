@@ -22,7 +22,7 @@ import path from 'node:path';
 import { createOrderRecord, getOrder, persistOrder } from '../src/lib/orders.ts';
 import type { OrderRecord, PageArtifact } from '../src/lib/orders.ts';
 import { proofSourceFingerprint } from '../src/lib/fulfillment.ts';
-import { padPageSet } from './support/full-page-set.ts';
+import { padPageSet, sc1BindSeed, sc1BoundBuild, sc1ProofVersion } from './support/full-page-set.ts';
 import {
   acceptPage,
   acknowledgeProofReview,
@@ -39,7 +39,10 @@ import { ensureRecommendedTextLayout, NEW_PROOF_LAYOUT_VERSION } from '../src/li
 const REPO = process.cwd();
 const NOW = '2026-08-03T12:00:00.000Z';
 const TOKEN = 'fa90'.repeat(12);
-const IMMUTABLE_PROOF = 'https://example.invalid/orders/ord_snap/proofs/v4.pdf';
+// SC1: proof revisions are in the exact newProofVersion grammar.
+const V4 = sc1ProofVersion('v4');
+const V5 = sc1ProofVersion('v5');
+const IMMUTABLE_PROOF = `https://example.invalid/orders/ord_snap/proofs/${V4}.pdf`;
 
 function page(i: number, o: Partial<PageArtifact> = {}): PageArtifact {
   return {
@@ -59,7 +62,7 @@ function makeOrder(id: string, o: Partial<OrderRecord> = {}): OrderRecord {
     paymentStatus: 'paid', reviewStatus: 'in_review', layoutVersion: NEW_PROOF_LAYOUT_VERSION,
     storyArtifactUrl: IMMUTABLE_PROOF,
     proofSourceFingerprint: null,
-    proofVersion: 'v4', proofReviewedAt: NOW, proofReviewedVersion: 'v4',
+    proofVersion: V4, proofReviewedAt: NOW, proofReviewedVersion: V4,
     proofApprovalToken: TOKEN, pageArtifacts: pages, auditEvents: [], ...o,
   };
   order.pageArtifacts = order.pageArtifacts?.map((artifact) => ({
@@ -69,7 +72,10 @@ function makeOrder(id: string, o: Partial<OrderRecord> = {}): OrderRecord {
   if (o.proofSourceFingerprint === undefined) {
     order.proofSourceFingerprint = proofSourceFingerprint(order);
   }
-  return order;
+  // SC1 synthetic byte binding of the seeded proof (and the ack digest).
+  return order.storyArtifactUrl && order.proofSourceFingerprint
+    ? sc1BindSeed(order, { acknowledged: Boolean(order.proofReviewedAt) })
+    : order;
 }
 function makeTmp() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'hsb-snap-'));
@@ -92,8 +98,8 @@ test('REQ8: the snapshot carries the immutable persisted proof URL and its exact
     const snap = await getReviewSnapshot('ord_snap', { reviewToken: TOKEN });
     assert.ok(snap, 'snapshot must render for a valid capability');
     assert.equal(snap.storyArtifactUrl, IMMUTABLE_PROOF, 'the persisted immutable URL');
-    assert.equal(snap.proofVersion, 'v4', 'the exact revision is exposed');
-    assert.equal(snap.proofReviewedVersion, 'v4');
+    assert.equal(snap.proofVersion, V4, 'the exact revision is exposed');
+    assert.equal(snap.proofReviewedVersion, V4);
     assert.equal(snap.proofFresh, true, 'fingerprint matches the current pages');
     assert.equal(snap.proofAvailable, true);
   } finally {
@@ -108,7 +114,7 @@ test('REQ8: a second read (reload/reopen) is byte-identical — no session-local
     const a = await getReviewSnapshot('ord_snap', { reviewToken: TOKEN });
     const b = await getReviewSnapshot('ord_snap', { reviewToken: TOKEN });
     assert.deepEqual(a, b, 'reopening yields the same snapshot');
-    assert.ok(a?.storyArtifactUrl?.includes('/proofs/v4.pdf'), 'URL identifies the artifact itself');
+    assert.ok(a?.storyArtifactUrl?.includes(`/proofs/${V4}.pdf`), 'URL identifies the artifact itself');
     assert.doesNotMatch(String(a?.storyArtifactUrl), /[?&]v=/, 'no cache-busting nonce is needed');
   } finally {
     cleanup(dir);
@@ -159,13 +165,13 @@ test('REQ8: successful mutations return the exact committed review snapshot', as
     const ackId = 'ord_snapshot_ack';
     await persistOrder(makeOrder(ackId, { proofReviewedAt: null, proofReviewedVersion: null }));
     const acked = await acknowledgeProofReview(ackId, {
-      proofVersion: 'v4',
+      proofVersion: V4,
       actor: customerReviewActor(TOKEN),
       now: new Date(NOW),
     });
     assert.equal(acked.ok, true);
     assert.deepEqual(acked.snapshot, await getReviewSnapshot(ackId, { reviewToken: TOKEN }));
-    assert.equal(acked.snapshot?.proofReviewedVersion, 'v4');
+    assert.equal(acked.snapshot?.proofReviewedVersion, V4);
 
     const approveId = 'ord_snapshot_approve';
     await persistOrder(makeOrder(approveId));
@@ -198,7 +204,7 @@ test('REQ8: idempotent acknowledgment retries return the exact current snapshot'
     const orderId = 'ord_ack_retry_snapshot';
     await persistOrder(makeOrder(orderId));
     const result = await acknowledgeProofReview(orderId, {
-      proofVersion: 'v4',
+      proofVersion: V4,
       actor: customerReviewActor(TOKEN),
       now: new Date(NOW),
     });
@@ -289,12 +295,12 @@ test('REQ15: production wording workflow reaches fresh proof, acknowledgment, an
         buildProof: async (id) => {
           const current = await getOrder(id);
           assert.ok(current);
-          return {
-            ok: true as const,
-            proofUrl: 'https://example.invalid/orders/ord_synthetic_wording_resolution/proofs/v5.pdf',
-            sourceFingerprint: proofSourceFingerprint(current),
-            proofVersion: 'v5',
-          };
+          // SC1: a mocked build must carry a genuine byte binding of its pages.
+          return sc1BoundBuild(current, {
+            tag: 'v5',
+            sourceFingerprint: proofSourceFingerprint(current)!,
+            proofUrl: `https://example.invalid/orders/ord_synthetic_wording_resolution/proofs/${V5}.pdf`,
+          });
         },
       },
     );
@@ -306,10 +312,10 @@ test('REQ15: production wording workflow reaches fresh proof, acknowledgment, an
       resolved.snapshot?.pageArtifacts[0].customerRequestedChange?.lifecycleStatus,
       'resolved',
     );
-    assert.equal(resolved.snapshot?.proofVersion, 'v5');
+    assert.equal(resolved.snapshot?.proofVersion, V5);
 
     const acked = await acknowledgeProofReview(orderId, {
-      proofVersion: 'v5',
+      proofVersion: V5,
       actor: customerReviewActor(TOKEN),
       now: new Date(NOW),
     });

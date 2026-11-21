@@ -12,16 +12,19 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import {
+  __resetOrderStoreAdapterFactoryForTests,
   createOrderRecord,
   getOrderAuthoritative,
   persistOrder,
+  readOrderVersionedInNamespace,
   withOrderTransaction,
+  withOrderTransactionInNamespace,
   type OrderRecord,
 } from '../src/lib/orders.ts';
 import {
@@ -74,8 +77,13 @@ function withEnv<T>(env: Record<string, string | undefined>, fn: () => Promise<T
     });
 }
 
+const LOCAL_STORE_PREFIX = path.join(os.tmpdir(), 'hsb-confirmation-email-');
+
+/** The fresh mkdtemp root of the localStore currently running, and only that. */
+let OWNED_LOCAL_STORE_ROOT: string | null = null;
+
 function localStore<T>(fn: () => Promise<T> | T): Promise<T> {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'hsb-confirmation-email-'));
+  const dir = mkdtempSync(LOCAL_STORE_PREFIX);
   return withEnv(
     {
       HSB_REQUIRE_DURABLE_PERSISTENCE: 'false',
@@ -84,8 +92,88 @@ function localStore<T>(fn: () => Promise<T> | T): Promise<T> {
       VERCEL: undefined,
       NODE_ENV: 'development',
     },
-    fn,
+    async () => {
+      const outer = OWNED_LOCAL_STORE_ROOT;
+      OWNED_LOCAL_STORE_ROOT = dir;
+      try {
+        return await fn();
+      } finally {
+        OWNED_LOCAL_STORE_ROOT = outer;
+      }
+    },
   ).finally(() => rmSync(dir, { recursive: true, force: true }));
+}
+
+/** True when a record carries any confirmation history R7 forbids on a create. */
+function carriesConfirmationHistory(order: OrderRecord): boolean {
+  const record = order as unknown as Record<string, unknown>;
+  const present = (key: string) => record[key] !== undefined && record[key] !== null;
+  return [
+    'confirmationEmailState',
+    'confirmationEmailSentAt',
+    'confirmationEmailAcceptedAt',
+    'confirmationEmailProviderMessageId',
+    'confirmationEmailFirstDispatchIntentAt',
+    'confirmationEmailFrom',
+    'confirmationEmailIdempotencyKey',
+    'confirmationEmailRequestBinding',
+    'confirmationEmailDispatchLedger',
+  ].some(present)
+    || (Array.isArray(record.auditEvents)
+      && (record.auditEvents as Array<{ type?: unknown }>).some((event) => typeof event?.type === 'string' && event.type.startsWith('confirmation_')));
+}
+
+/**
+ * SYNTHETIC HISTORICAL fixture. History foundation R7 correctly refuses to
+ * CREATE a record that already carries confirmation history, but these tests
+ * exercise readers of records that exist with history (pre-foundation or
+ * earlier lifecycle writes). Such a record is seeded as raw stored bytes in the
+ * active owned local store — never through a writer, never as a bypass for a
+ * write under test. Guards:
+ *  - only inside the localStore that created this exact fresh mkdtemp root,
+ *    with that root as the active store dir, no blob token and no durable mode;
+ *  - only for a record that really carries history (empty history must use
+ *    the real persistOrder);
+ *  - path derived like the local adapter: pathname `orders/<id>.json`
+ *    (under the captured namespace) maps to `<root>/<basename>`; no escape;
+ *  - create-only ('wx'), exact readback, and the authoritative reader must
+ *    return the complete record before any handler runs.
+ */
+async function seedSyntheticHistoricalOrder(order: OrderRecord): Promise<void> {
+  const root = OWNED_LOCAL_STORE_ROOT;
+  assert.ok(root !== null, 'historical seeding only inside an active localStore');
+  assert.ok(root.startsWith(LOCAL_STORE_PREFIX), 'the root is this file\'s fresh mkdtemp root');
+  assert.equal(process.env.HSB_ORDER_STORE_DIR, root, 'the active store dir is the owned root');
+  assert.equal(process.env.BLOB_READ_WRITE_TOKEN, undefined, 'no blob store');
+  assert.equal(process.env.HSB_REQUIRE_DURABLE_PERSISTENCE, 'false');
+  assert.ok(carriesConfirmationHistory(order), `${order.id}: empty-history records must use the real persistOrder`);
+  assert.match(order.id, /^ord_[a-z0-9_]+$/, 'a synthetic order id with no path characters');
+  const namespace = process.env.HSB_BLOB_NAMESPACE ?? '';
+  assert.match(namespace, /^[a-z0-9-]*$/, 'a valid captured namespace');
+  const pathname = `${namespace ? `${namespace}/` : ''}orders/${order.id}.json`;
+  const basename = pathname.slice(pathname.lastIndexOf('/') + 1);
+  assert.equal(basename, `${order.id}.json`);
+  const file = path.join(root, basename);
+  assert.equal(path.dirname(file), root, 'no path escape');
+  // A real pre-existing historical record has no in-process recent-commit
+  // entry. The real writer evicts the id's entry when it creates a record;
+  // a raw seed cannot, so start from the fresh-process cache state with the
+  // module's existing reset export (this file installs no adapter override).
+  __resetOrderStoreAdapterFactoryForTests();
+  // Exactly the bytes the real writer would serialize for this record.
+  const body = JSON.stringify(order, null, 2);
+  writeFileSync(file, body, { encoding: 'utf8', flag: 'wx' });
+  assert.equal(readFileSync(file, 'utf8'), body, 'exact raw readback');
+  const authoritative = await getOrderAuthoritative(order.id);
+  assert.ok(authoritative !== null, `${order.id}: the authoritative reader must see the seeded record`);
+  assert.equal(JSON.stringify(authoritative, null, 2), body, `${order.id}: authoritative readback is the complete record`);
+  assert.equal(process.env.HSB_BLOB_NAMESPACE ?? '', namespace, 'namespace unchanged');
+}
+
+/** Seed one PA-2/PA-3 record: real persistOrder for empty history, the historical fixture otherwise. */
+async function seedForDisposition(order: OrderRecord): Promise<void> {
+  if (carriesConfirmationHistory(order)) await seedSyntheticHistoricalOrder(order);
+  else await persistOrder(order);
 }
 
 function makePaidOrder(
@@ -162,7 +250,7 @@ test('the sweep delivers and records a paid order whose confirmation email was n
 
 test('a second sweep pass over an already-confirmed order sends nothing', async () => {
   await localStore(async () => {
-    await persistOrder(makePaidOrder('ord_already', {
+    await seedSyntheticHistoricalOrder(makePaidOrder('ord_already', {
       confirmationEmailSentAt: '2026-09-21T17:00:00.000Z',
     }));
     let sends = 0;
@@ -1430,7 +1518,7 @@ test('A2: delivery on a held record is blocked and issues no provider call', asy
   await localStore(async () => {
     for (const state of HELD_STATES) {
       const order = heldOrder(state);
-      await persistOrder(order);
+      await seedSyntheticHistoricalOrder(order);
       let sends = 0;
 
       const outcome = await deliverOrderConfirmationEmail(order.id, {
@@ -1450,7 +1538,7 @@ test('A2: delivery on a held record is blocked and issues no provider call', asy
 test('A2: a held record is left byte-identical by a blocked delivery', async () => {
   await localStore(async () => {
     const order = heldOrder('RECONCILIATION_REQUIRED');
-    await persistOrder(order);
+    await seedSyntheticHistoricalOrder(order);
     const before = JSON.stringify(await getOrderAuthoritative(order.id));
 
     await deliverOrderConfirmationEmail(order.id, {
@@ -1465,7 +1553,7 @@ test('A2: a held record is left byte-identical by a blocked delivery', async () 
 test('A2: 1000 sweep ticks over a full hold queue issue zero provider calls', async () => {
   await localStore(async () => {
     const held = HELD_STATES.map((state) => heldOrder(state));
-    for (const order of held) await persistOrder(order);
+    for (const order of held) await seedSyntheticHistoricalOrder(order);
     let sends = 0;
 
     for (let tick = 0; tick < 1000; tick += 1) {
@@ -1676,7 +1764,7 @@ test('PA-2: with the writer absent every pre-existing disposition is byte-identi
     const observed: typeof PA2_GOLDEN = {};
     for (const [label, overrides] of PA2_CASES) {
       const id = `ord_pa2_${label.replace(/-/g, '_')}`;
-      await persistOrder(makePaidOrder(id, overrides));
+      await seedForDisposition(makePaidOrder(id, overrides));
       const transport = recordingTransport();
       const logs: string[] = [];
       const errors: string[] = [];
@@ -1697,7 +1785,7 @@ test('PA-3: with the writer absent SNAPSHOTTED and PPDF wait for the frozen disp
   await withEnv({ [WRITER_FLAG]: undefined }, () => localStore(async () => {
     for (const state of ['SNAPSHOTTED', 'PROVABLY_PRE_DISPATCH_FAILED']) {
       const id = `ord_pa3_${state.toLowerCase()}`;
-      await persistOrder(makePaidOrder(id, { confirmationEmailState: state } as Partial<OrderRecord>));
+      await seedSyntheticHistoricalOrder(makePaidOrder(id, { confirmationEmailState: state } as Partial<OrderRecord>));
       const before = JSON.stringify(await getOrderAuthoritative(id));
       const transport = throwingTransport();
       const errors: string[] = [];
@@ -1777,7 +1865,7 @@ test('RP-1 / RP-2: with the writer absent, the dispatch flag and an injected tra
       const observed: typeof PA2_GOLDEN = {};
       for (const [label, overrides] of PA2_CASES) {
         const id = `ord_pa2_${label.replace(/-/g, '_')}`;
-        await persistOrder(makePaidOrder(id, overrides));
+        await seedForDisposition(makePaidOrder(id, overrides));
         const transport = recordingTransport();
         const logs: string[] = [];
         const errors: string[] = [];
@@ -1998,6 +2086,466 @@ test('RP-3: an opted-in sweep counts frozen dispatch outcomes as sent, held and 
   });
   assert.deepEqual(await run(undefined), { ok: true, scanned: 3, eligible: 0, sent: 0, skipped: 0, blocked: 0, failed: 0, snapshotted: 0, held: 0, deferred: 0 });
   assert.deepEqual(await run(true), { ok: false, scanned: 3, eligible: 3, sent: 1, skipped: 0, blocked: 0, failed: 0, snapshotted: 0, held: 1, deferred: 1 });
+});
+
+// ── r4 S6/S7: the default intent-fenced route and binding-only PPDF ────────
+//
+// The fence is armed only by the exact config resolver (flag `true` + a valid
+// epoch + a resolvable namespace). The epoch here is the floor, so these
+// post-floor orders classify LEGACY_NEVER_DISPATCHED unless they carry legacy
+// identity. No Resend key is present, so the real transport proves the request
+// never reached the SDK.
+
+const FENCE_ENV: Record<string, string | undefined> = {
+  HSB_CONFIRMATION_INTENT_FENCE: 'true',
+  HSB_CONFIRMATION_ENVELOPE_WRITER_EPOCH: CONFIRMATION_EMAIL_SWEEP_ACTIVATION_PAID_AT,
+  HSB_CONFIRMATION_ENVELOPE_WRITER: undefined,
+  HSB_CONFIRMATION_RECONCILIATION: undefined,
+  HSB_BLOB_NAMESPACE: undefined,
+  VERCEL_ENV: undefined,
+  HSB_RESEND_API_KEY: undefined,
+  RESEND_API_KEY: undefined,
+};
+
+test('r4 P-01/P-19 default route, fence armed: intent lands before the one transport call; a missing key is proven pre-submit (PPDF)', async () => {
+  await withEnv(FENCE_ENV, () => localStore(async () => {
+    await persistOrder(makePaidOrder('ord_r4_fence'));
+    let legacySends = 0;
+    const outcome = await deliverOrderConfirmationEmail('ord_r4_fence', {
+      send: async () => { legacySends += 1; return { skipped: false as const, id: 'legacy-must-not-send' }; },
+      now: () => NOW_MS,
+      log: () => {},
+      errorLog: () => {},
+    });
+    assert.equal(legacySends, 0, 'the legacy sender is never reached with the fence armed');
+    assert.deepEqual(outcome, { status: 'failed', reason: 'send_error', errorClass: 'missing_resend_api_key' });
+    const stored = await getOrderAuthoritative('ord_r4_fence');
+    assert.equal(stored?.confirmationEmailState, 'PROVABLY_PRE_DISPATCH_FAILED');
+    assert.equal(stored?.emailResendClaimId ?? null, null, 'own claim released');
+    assert.equal(stored?.confirmationEmailFirstDispatchIntentAt, new Date(NOW_MS).toISOString());
+    const binding = stored?.confirmationEmailRequestBinding as Record<string, unknown>;
+    assert.deepEqual(Object.keys(binding).sort(), ['accountLabel', 'canonicalBytes', 'canonicalDigest', 'from', 'idempotencyKey', 'namespace', 'recipientDigest', 'schemaVersion', 'templateVersion']);
+    assert.ok(Number.isSafeInteger(binding.canonicalBytes) && (binding.canonicalBytes as number) > 0);
+    assert.equal(binding.idempotencyKey, 'order-confirmation-ord_r4_fence-primary-v1');
+    assert.equal(binding.recipientDigest, createHash('sha256').update(BUYER_EMAIL).digest('hex'));
+    const ledger = (stored?.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>;
+    assert.deepEqual(ledger.map((fact) => fact.kind), ['intent', 'settled']);
+    assert.equal(ledger[0].path, 'fenced');
+    assert.equal(ledger[0].canonicalDigest, binding.canonicalDigest);
+    assert.equal(ledger[1].transport, 'not_submitted');
+    assert.ok(!JSON.stringify(stored).includes('We received'), 'no request bytes on the record');
+  }));
+});
+
+test('r4 P-25 default route, fence armed: a stale accepted-but-unrecorded legacy claim is held legacy_unresolved, never re-sent', async () => {
+  await withEnv(FENCE_ENV, () => localStore(async () => {
+    await seedSyntheticHistoricalOrder(makePaidOrder('ord_r4_legacy', {
+      confirmationEmailFrom: SENDER_PRIMARY,
+      confirmationEmailIdempotencyKey: 'order-confirmation-ord_r4_legacy-primary-v1',
+      emailResendClaimId: 'claim-old',
+      emailResendClaimKind: 'order_confirmation',
+      emailResendClaimAt: new Date(NOW_MS - CONFIRMATION_EMAIL_CLAIM_STALE_MS - 1_000).toISOString(),
+    }));
+    let legacySends = 0;
+    const outcome = await deliverOrderConfirmationEmail('ord_r4_legacy', {
+      send: async () => { legacySends += 1; return { skipped: false as const, id: 'legacy-must-not-send' }; },
+      now: () => NOW_MS,
+      log: () => {},
+      errorLog: () => {},
+    });
+    assert.equal(legacySends, 0, 'BL-04 stale takeover must not run with the fence armed');
+    assert.deepEqual(outcome, { status: 'held', reason: 'legacy_unresolved' });
+    const stored = await getOrderAuthoritative('ord_r4_legacy');
+    assert.equal(stored?.confirmationEmailState, 'RECONCILIATION_REQUIRED');
+    assert.equal(stored?.confirmationEmailHoldReason, 'legacy_unresolved');
+    assert.equal(stored?.emailResendClaimId, 'claim-old', 'the legacy claim is kept as evidence');
+    assert.equal(stored?.emailResendClaimKind, 'order_confirmation');
+    assert.equal(stored?.emailResendClaimAt, new Date(NOW_MS - CONFIRMATION_EMAIL_CLAIM_STALE_MS - 1_000).toISOString());
+    assert.equal(stored?.confirmationEmailSentAt ?? null, null);
+    // ET-02: the first touch is audited; a ledger incident is no substitute.
+    const held = (stored?.auditEvents ?? []).filter((event) => event.type === 'confirmation_held');
+    assert.equal(held.length, 1, 'exactly one confirmation_held audit event');
+    assert.equal((held[0].meta as Record<string, unknown> | undefined)?.basis, 'legacy_first_touch');
+    assert.equal(held[0].reason, 'legacy_unresolved');
+    assert.equal(stored?.confirmationEmailAttemptId ?? null, null, 'no attempt was opened');
+    assert.equal(stored?.confirmationEmailFirstDispatchIntentAt ?? null, null, 'no intent was recorded');
+  }));
+});
+
+/** A raw NBT pair over the real store that drifts the ambient namespace right
+ *  after the intent commit lands, so CK-T refuses; `failSettle` makes the
+ *  following settlement commit throw. */
+function driftingRawOrderIo(failSettle: boolean) {
+  const seen = { commits: 0 };
+  const io = {
+    read: readOrderVersionedInNamespace,
+    transact: async (...args: Parameters<typeof withOrderTransactionInNamespace>) => {
+      seen.commits += 1;
+      if (seen.commits === 2 && failSettle) throw new Error('durable store unavailable');
+      const result = await withOrderTransactionInNamespace(...args);
+      if (seen.commits === 1) process.env.HSB_BLOB_NAMESPACE = 'ns-drifted';
+      return result;
+    },
+  };
+  return { io, seen };
+}
+
+for (const failSettle of [false, true]) {
+  test(`r4 ET-05 default route: CK-T refusal ${failSettle ? 'with a failing settlement CAS stays unsettled' : 'settles refused_before_transport only'} — DIR and claim unchanged, zero SDK`, async () => {
+    await withEnv(FENCE_ENV, () => localStore(async () => {
+      const id = failSettle ? 'ord_r4_ckt_fail' : 'ord_r4_ckt';
+      await persistOrder(makePaidOrder(id));
+      const raw = driftingRawOrderIo(failSettle);
+      let sdkClients = 0;
+      let legacySends = 0;
+      const outcome = await deliverOrderConfirmationEmail(id, {
+        send: async () => { legacySends += 1; return { skipped: false as const, id: 'legacy-must-not-send' }; },
+        now: () => NOW_MS,
+        log: () => {},
+        errorLog: () => {},
+        intentFence: {
+          orderIo: raw.io as never,
+          transportDeps: { createClient: () => { sdkClients += 1; throw new Error('the SDK must not be reached'); } },
+        },
+      });
+      delete process.env.HSB_BLOB_NAMESPACE;
+      assert.deepEqual(outcome, { status: 'snapshot_deferred', reason: 'namespace_drift' });
+      assert.equal(sdkClients, 0, 'zero SDK clients');
+      assert.equal(legacySends, 0, 'zero legacy sends');
+      assert.equal(raw.seen.commits, 2, 'the intent commit, then one settlement attempt');
+      const stored = await getOrderAuthoritative(id);
+      assert.equal(stored?.confirmationEmailState, 'DISPATCH_INTENT_RECORDED', 'no PPDF transition');
+      assert.equal(typeof stored?.emailResendClaimId, 'string', 'the claim is not released');
+      assert.equal(stored?.emailResendClaimKind, 'order_confirmation');
+      assert.equal(stored?.emailResendClaimAt, new Date(NOW_MS).toISOString());
+      assert.equal((stored?.confirmationEmailAttempts ?? []).length, 0, 'no attempt ring entry');
+      const ledger = (stored?.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>;
+      if (failSettle) {
+        assert.deepEqual(ledger.map((fact) => fact.kind), ['intent'], 'a failed settlement leaves the submitter unsettled');
+      } else {
+        assert.deepEqual(ledger.map((fact) => fact.kind), ['intent', 'settled']);
+        assert.deepEqual(ledger[1], {
+          kind: 'settled', attemptId: ledger[0].attemptId, at: new Date(NOW_MS).toISOString(), transport: 'refused_before_transport',
+        });
+      }
+    }));
+  });
+}
+
+test('r4 P-47: the sweep admits a binding-only PPDF record only when admitBindingOnlyPpdf is set', () => {
+  const cfg = { nowMs: NOW_MS, graceMs: 0, claimStaleMs: CONFIRMATION_EMAIL_CLAIM_STALE_MS, activationPaidAtMs: ACTIVATION_MS };
+  const binding = {
+    schemaVersion: 1, canonicalDigest: 'c'.repeat(64), canonicalBytes: 1200, templateVersion: 'hsb-order-confirmation-v1',
+    accountLabel: 'hsb-resend-primary-v1', namespace: '', idempotencyKey: 'order-confirmation-ord_r4_ppdf-primary-v1',
+    from: SENDER_PRIMARY, recipientDigest: 'd'.repeat(64),
+  };
+  const ledger = [
+    { kind: 'intent', attemptId: 'a1', claimId: 'c1', at: '2026-09-21T17:40:00.000Z', canonicalDigest: 'c'.repeat(64), path: 'fenced' },
+    { kind: 'settled', attemptId: 'a1', at: '2026-09-21T17:40:00.000Z', transport: 'not_submitted' },
+  ];
+  const ppdf = makePaidOrder('ord_r4_ppdf', {
+    confirmationEmailState: 'PROVABLY_PRE_DISPATCH_FAILED',
+    confirmationEmailRequestBinding: binding,
+    confirmationEmailDispatchLedger: ledger,
+    confirmationEmailFrom: SENDER_PRIMARY,
+    confirmationEmailIdempotencyKey: binding.idempotencyKey,
+    confirmationEmailFirstDispatchIntentAt: '2026-09-21T17:40:00.000Z',
+  } as Partial<OrderRecord>);
+  const admit = { ...cfg, admitBindingOnlyPpdf: true } as Parameters<typeof evaluateConfirmationEmailSweepEligibility>[1];
+  assert.deepEqual(evaluateConfirmationEmailSweepEligibility(ppdf, cfg), { eligible: false, reason: 'awaiting_frozen_dispatch' });
+  assert.deepEqual(evaluateConfirmationEmailSweepEligibility(ppdf, admit), { eligible: true, ageMs: NOW_MS - Date.parse(ppdf.paidAt!) });
+  for (const [label, overrides] of [
+    ['envelope ref', { confirmationEmailEnvelopeRef: { envelopeVersion: 1 } }],
+    ['any claim', { emailResendClaimId: 'c', emailResendClaimKind: 'order_confirmation', emailResendClaimAt: '2026-09-21T10:00:00.000Z' }],
+    ['unsettled submitter', { confirmationEmailDispatchLedger: ledger.slice(0, 1) }],
+    ['no binding', { confirmationEmailRequestBinding: null }],
+    ['refunded', { refundedAt: '2026-09-21T17:50:00.000Z' }],
+  ] as const) {
+    assert.equal(evaluateConfirmationEmailSweepEligibility({ ...ppdf, ...overrides } as unknown as OrderRecord, admit).eligible, false, label);
+  }
+});
+
+// ── EMAIL-P09: live-clock transport budget at the fenced (binding) entrypoint ─
+
+/** The real NBT over the real local store; the live clock moves right after
+ *  the intent CAS lands (the committed-intent → pre-transport barrier). */
+function fencedBarrierIo(onIntent: () => Promise<void> | void) {
+  const seen = { reads: 0, transacts: 0 };
+  const io = {
+    read: async (...args: Parameters<typeof readOrderVersionedInNamespace>) => {
+      seen.reads += 1;
+      return readOrderVersionedInNamespace(...args);
+    },
+    transact: async (...args: Parameters<typeof withOrderTransactionInNamespace>) => {
+      seen.transacts += 1;
+      const result = await withOrderTransactionInNamespace(...args);
+      if (seen.transacts === 1 && result.status === 'committed') await onIntent();
+      return result;
+    },
+  };
+  return { io, seen };
+}
+
+function fakeSdk(messageId: string) {
+  const sends: Array<{ payload: unknown; options: unknown }> = [];
+  let clients = 0;
+  const createClient = () => {
+    clients += 1;
+    return {
+      emails: {
+        send: async (payload: unknown, options: unknown) => {
+          sends.push({ payload, options });
+          return { data: { id: messageId }, error: null };
+        },
+      },
+    } as never;
+  };
+  return { createClient, sends, clients: () => clients };
+}
+
+const P09_FENCED_ROWS: Array<[string, number, boolean]> = [
+  ['original +91s, beyond the 90s intent deadline, is refused', 91_000, false],
+  ['exact +30s threshold (90s deadline - 60s budget) is refused', 30_000, false],
+  ['+29s, one second of budget slack, reaches the fake SDK and is accepted', 29_000, true],
+];
+
+for (const [label, deltaMs, positive] of P09_FENCED_ROWS) {
+  test(`EMAIL-P09 fenced dispatch: ${label}`, async (t) => {
+    await withEnv({ ...FENCE_ENV, HSB_RESEND_API_KEY: 're_SYNTHETIC_not_a_key' }, () => localStore(async () => {
+      const id = `ord_p09_fenced_${deltaMs}`;
+      await persistOrder(makePaidOrder(id));
+      let clock = NOW_MS;
+      // Fixture correction: the intent deadline is observed on the record AT the
+      // committed-intent barrier (an accepted receipt later clears it by design).
+      let atIntent: OrderRecord | null = null;
+      const raw = fencedBarrierIo(async () => {
+        atIntent = await getOrderAuthoritative(id);
+        clock = NOW_MS + deltaMs;
+      });
+      const sdk = fakeSdk('msg-p09-fenced');
+      let legacySends = 0;
+      const realNow = Date.now;
+      Date.now = () => clock;
+      let outcome: Awaited<ReturnType<typeof deliverOrderConfirmationEmail>>;
+      try {
+        outcome = await deliverOrderConfirmationEmail(id, {
+          send: async () => { legacySends += 1; return { skipped: false as const, id: 'legacy-must-not-send' }; },
+          now: () => clock,
+          log: () => {},
+          errorLog: () => {},
+          intentFence: { orderIo: raw.io as never, transportDeps: { createClient: sdk.createClient } },
+        });
+      } finally {
+        Date.now = realNow;
+      }
+      assert.equal(legacySends, 0);
+      assert.equal(raw.seen.reads, 1, 'one bound read');
+      const stored = await getOrderAuthoritative(id);
+      const intentRecord = atIntent as unknown as OrderRecord | null;
+      assert.ok(intentRecord, 'the intent commit landed and was observed at the barrier');
+      assert.equal(intentRecord?.confirmationEmailState, 'DISPATCH_INTENT_RECORDED');
+      assert.equal(intentRecord?.confirmationEmailDispatchDeadlineAt, new Date(NOW_MS + 90_000).toISOString(), '90s intent deadline');
+      const ledger = (stored?.confirmationEmailDispatchLedger ?? []) as Array<Record<string, unknown>>;
+      if (positive) {
+        assert.deepEqual(outcome, { status: 'sent' });
+        assert.equal(sdk.sends.length, 1, 'the fake SDK was reached once');
+        assert.deepEqual(sdk.sends[0].options, { idempotencyKey: `order-confirmation-${id}-primary-v1` });
+        assert.equal(stored?.confirmationEmailState, 'ACCEPTED');
+        assert.equal(stored?.confirmationEmailProviderMessageId, 'msg-p09-fenced');
+        assert.deepEqual(ledger.map((fact) => fact.kind), ['intent', 'settled', 'acceptance']);
+      } else {
+        assert.equal(sdk.clients(), 0, 'zero SDK clients past the budget');
+        assert.equal(sdk.sends.length, 0);
+        assert.deepEqual(outcome, { status: 'snapshot_deferred', reason: 'transport_budget_elapsed' });
+        assert.equal(raw.seen.transacts, 2, 'the intent commit, then one settlement');
+        assert.equal(stored?.confirmationEmailDispatchDeadlineAt, new Date(NOW_MS + 90_000).toISOString(), 'the intent deadline stays');
+        assert.equal(stored?.confirmationEmailState, 'DISPATCH_INTENT_RECORDED', 'no state change');
+        assert.equal(typeof stored?.emailResendClaimId, 'string', 'the claim is not released');
+        assert.equal(stored?.emailResendClaimKind, 'order_confirmation');
+        assert.equal(stored?.emailResendClaimAt, new Date(NOW_MS).toISOString());
+        assert.equal((stored?.confirmationEmailAttempts ?? []).length, 0);
+        assert.equal(stored?.confirmationEmailSentAt ?? null, null);
+        assert.deepEqual(ledger.map((fact) => fact.kind), ['intent', 'settled']);
+        assert.equal(ledger[1].attemptId, ledger[0].attemptId);
+        assert.equal(ledger[1].transport, 'refused_before_transport');
+      }
+      t.diagnostic(`EMAIL-FACTS ${JSON.stringify({
+        row: 'P09-fenced', deltaMs, outcome: outcome.status, state: stored?.confirmationEmailState ?? null,
+        ledger: ledger.map((fact) => (fact.kind === 'settled' ? `settled:${String(fact.transport)}` : String(fact.kind))),
+        sdkClients: sdk.clients(), sdkSends: sdk.sends.length, legacySends, transacts: raw.seen.transacts,
+        claimRetained: typeof stored?.emailResendClaimId === 'string',
+      })}`);
+    }));
+  });
+}
+
+// ── EMAIL-P45: an exhausted binding-only PPDF budget is a durable, audited hold ─
+
+test('EMAIL-P45 binding-only PPDF with 4 settled intents: held attempt_budget_exhausted with a confirmation_held audit, ledger unchanged, no transport', async (t) => {
+  await withEnv(FENCE_ENV, () => localStore(async () => {
+    const id = 'ord_p45_exhausted';
+    const key = `order-confirmation-${id}-primary-v1`;
+    const binding = {
+      schemaVersion: 1, canonicalDigest: 'c'.repeat(64), canonicalBytes: 1200, templateVersion: 'hsb-order-confirmation-v1',
+      accountLabel: 'hsb-resend-primary-v1', namespace: '', idempotencyKey: key, from: SENDER_PRIMARY, recipientDigest: 'd'.repeat(64),
+    };
+    const ledger: Array<Record<string, unknown>> = [];
+    for (let i = 1; i <= 4; i += 1) {
+      const at = `2026-09-21T17:0${i}:00.000Z`;
+      ledger.push({ kind: 'intent', attemptId: `p45-a${i}`, claimId: `p45-c${i}`, at, canonicalDigest: 'c'.repeat(64), path: 'fenced' });
+      ledger.push({ kind: 'settled', attemptId: `p45-a${i}`, at, transport: 'not_submitted' });
+    }
+    await seedSyntheticHistoricalOrder(makePaidOrder(id, {
+      confirmationEmailState: 'PROVABLY_PRE_DISPATCH_FAILED',
+      confirmationEmailRequestBinding: binding,
+      confirmationEmailDispatchLedger: ledger,
+      confirmationEmailFrom: SENDER_PRIMARY,
+      confirmationEmailIdempotencyKey: key,
+      confirmationEmailFirstDispatchIntentAt: '2026-09-21T17:01:00.000Z',
+    } as Partial<OrderRecord>));
+    const before = await getOrderAuthoritative(id);
+    const sdk = fakeSdk('must-not-send');
+    let legacySends = 0;
+    const outcome = await deliverOrderConfirmationEmail(id, {
+      send: async () => { legacySends += 1; return { skipped: false as const, id: 'legacy-must-not-send' }; },
+      now: () => NOW_MS,
+      log: () => {},
+      errorLog: () => {},
+      intentFence: { transportDeps: { createClient: sdk.createClient } },
+    });
+    assert.deepEqual(outcome, { status: 'held', reason: 'attempt_budget_exhausted' });
+    assert.equal(legacySends, 0);
+    assert.equal(sdk.clients(), 0, 'no transport');
+    const stored = await getOrderAuthoritative(id);
+    assert.equal(stored?.confirmationEmailState, 'RECONCILIATION_REQUIRED');
+    assert.equal(stored?.confirmationEmailHoldReason, 'attempt_budget_exhausted');
+    assert.deepEqual(stored?.confirmationEmailDispatchLedger, before?.confirmationEmailDispatchLedger, 'ledger unchanged');
+    assert.deepEqual(stored?.confirmationEmailRequestBinding, before?.confirmationEmailRequestBinding);
+    assert.equal(stored?.confirmationEmailFirstDispatchIntentAt, '2026-09-21T17:01:00.000Z');
+    assert.equal(stored?.emailResendClaimId ?? null, null);
+    const held = (stored?.auditEvents ?? []).filter((event) => event.type === 'confirmation_held');
+    assert.equal(held.length, 1, 'exactly one durable confirmation_held audit event');
+    assert.equal(held[0].reason, 'attempt_budget_exhausted');
+    assert.equal((held[0].meta as Record<string, unknown> | undefined)?.basis, 'attempt_budget_exhausted');
+    t.diagnostic(`EMAIL-FACTS ${JSON.stringify({
+      row: 'P45', outcome: outcome.status, state: stored?.confirmationEmailState ?? null, hold: stored?.confirmationEmailHoldReason ?? null,
+      auditBasis: (held[0].meta as Record<string, unknown> | undefined)?.basis ?? null, ledgerFacts: (stored?.confirmationEmailDispatchLedger ?? []).length,
+      ledgerUnchanged: JSON.stringify(stored?.confirmationEmailDispatchLedger) === JSON.stringify(before?.confirmationEmailDispatchLedger),
+      sdkClients: sdk.clients(), legacySends,
+    })}`);
+  }));
+});
+
+// ── EMAIL-P29 / EMAIL-C4: requested-true fence with an invalid configuration ─
+
+const C4_ROWS: Array<[string, Record<string, string | undefined>, string]> = [
+  ['EMAIL-P29 namespace invalid', { HSB_BLOB_NAMESPACE: 'two/segments' }, 'namespace_invalid'],
+  ['EMAIL-C4 epoch missing', { HSB_CONFIRMATION_ENVELOPE_WRITER_EPOCH: undefined }, 'epoch_missing'],
+  ['EMAIL-C4 epoch malformed', { HSB_CONFIRMATION_ENVELOPE_WRITER_EPOCH: '2026-10-01T00:00:00Z' }, 'epoch_invalid'],
+  ['EMAIL-C4 epoch before floor', { HSB_CONFIRMATION_ENVELOPE_WRITER_EPOCH: '2026-09-21T12:48:51.664Z' }, 'epoch_before_floor'],
+];
+
+function c4FenceEnv(flag: string | undefined, overrides: Record<string, string | undefined>): NodeJS.ProcessEnv {
+  const env: Record<string, string | undefined> = {
+    HSB_CONFIRMATION_INTENT_FENCE: flag,
+    HSB_CONFIRMATION_ENVELOPE_WRITER_EPOCH: CONFIRMATION_EMAIL_SWEEP_ACTIVATION_PAID_AT,
+    ...overrides,
+  };
+  for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
+  return env as NodeJS.ProcessEnv;
+}
+
+const C4_AMBIENT = { [WRITER_FLAG]: undefined, HSB_CONFIRMATION_INTENT_FENCE: undefined, HSB_BLOB_NAMESPACE: undefined, VERCEL: undefined, VERCEL_ENV: undefined, HSB_RESEND_API_KEY: undefined, RESEND_API_KEY: undefined };
+
+/** Every order read / CAS / store / SDK seam a delivery could touch, counted. */
+function c4Spies(order: OrderRecord) {
+  const counts = { getOrder: 0, transact: 0, send: 0, rawRead: 0, rawTransact: 0, sdk: 0 };
+  const cells = new Map<string, string>([[order.id, JSON.stringify(order)]]);
+  const transact = (async (orderId: string, mutate: (o: OrderRecord) => { abort?: unknown; commit?: OrderRecord; result?: unknown }, opts: { notFound: () => unknown }) => {
+    counts.transact += 1;
+    if (!cells.has(orderId)) return opts.notFound();
+    const decided = mutate(JSON.parse(cells.get(orderId)!) as OrderRecord);
+    if ('abort' in decided) return decided.abort;
+    cells.set(orderId, JSON.stringify(decided.commit));
+    return decided.result;
+  }) as unknown as OrderTransactImpl;
+  return {
+    counts,
+    body: () => cells.get(order.id),
+    deps: (env: NodeJS.ProcessEnv) => ({
+      getOrder: async (orderId: string) => { counts.getOrder += 1; return cells.has(orderId) ? JSON.parse(cells.get(orderId)!) as OrderRecord : null; },
+      transact,
+      send: async () => { counts.send += 1; return { skipped: false as const, id: 'msg_c4_legacy' }; },
+      now: () => NOW_MS,
+      newClaimId: () => 'claim-c4',
+      log: () => {},
+      errorLog: () => {},
+      intentFence: {
+        env,
+        orderIo: {
+          read: async () => { counts.rawRead += 1; throw new Error('the fence order I/O must not be read'); },
+          transact: async () => { counts.rawTransact += 1; throw new Error('the fence order I/O must not commit'); },
+        } as never,
+        transportDeps: { createClient: () => { counts.sdk += 1; throw new Error('the SDK must not be reached'); } },
+      },
+    }),
+  };
+}
+
+for (const [label, overrides, reason] of C4_ROWS) {
+  test(`${label}: fence requested exactly 'true' closes as snapshot_deferred ${reason} before any read, CAS, store or send — never the legacy fallback`, async (t) => {
+    await withEnv(C4_AMBIENT, async () => {
+      const order = makePaidOrder(`ord_c4_${reason}`);
+      const spies = c4Spies(order);
+      const before = spies.body();
+      const outcome = await deliverOrderConfirmationEmail(order.id, spies.deps(c4FenceEnv('true', overrides)));
+      assert.deepEqual(outcome, { status: 'snapshot_deferred', reason });
+      assert.deepEqual(spies.counts, { getOrder: 0, transact: 0, send: 0, rawRead: 0, rawTransact: 0, sdk: 0 });
+      assert.equal(spies.body(), before, 'the record is untouched');
+      t.diagnostic(`EMAIL-FACTS ${JSON.stringify({ row: label.split(' ')[0], outcome, counters: spies.counts, unmutated: spies.body() === before })}`);
+    });
+  });
+}
+
+test('EMAIL-C4 genuine OFF: a fence flag that is not exactly true keeps the legacy path, even beside an invalid epoch and namespace', async () => {
+  await withEnv(C4_AMBIENT, async () => {
+    for (const flag of [undefined, 'false', 'TRUE', '1', ' true']) {
+      const order = makePaidOrder(`ord_c4_off_${String(flag).replace(/\W+/g, '_')}`);
+      const spies = c4Spies(order);
+      const outcome = await deliverOrderConfirmationEmail(
+        order.id,
+        spies.deps(c4FenceEnv(flag, { HSB_CONFIRMATION_ENVELOPE_WRITER_EPOCH: 'garbage', HSB_BLOB_NAMESPACE: 'two/segments' })),
+      );
+      assert.deepEqual(outcome, { status: 'sent' }, String(flag));
+      assert.equal(spies.counts.send, 1, `${String(flag)}: one legacy send`);
+      assert.equal(spies.counts.rawRead + spies.counts.rawTransact + spies.counts.sdk, 0, `${String(flag)}: the fence is not reached`);
+      assert.ok(JSON.parse(spies.body()!).confirmationEmailSentAt, 'the legacy receipt landed');
+    }
+  });
+});
+
+test('EMAIL-C4 valid retained fence: flag true with a valid epoch and namespace still takes the fenced route', async () => {
+  await withEnv(C4_AMBIENT, async () => {
+    const order = makePaidOrder('ord_c4_valid');
+    const orderIo = rpOrderIo([order]);
+    let legacySends = 0;
+    let sdk = 0;
+    const outcome = await deliverOrderConfirmationEmail(order.id, {
+      send: async () => { legacySends += 1; return { skipped: false as const, id: 'legacy-must-not-send' }; },
+      now: () => NOW_MS,
+      log: () => {},
+      errorLog: () => {},
+      intentFence: {
+        env: c4FenceEnv('true', {}),
+        orderIo: orderIo.io as never,
+        transportDeps: { createClient: () => { sdk += 1; throw new Error('no key, so no client'); } },
+      },
+    });
+    assert.deepEqual(outcome, { status: 'failed', reason: 'send_error', errorClass: 'missing_resend_api_key' });
+    assert.equal(legacySends, 0);
+    assert.equal(sdk, 0);
+    assert.equal(JSON.parse(orderIo.body(order.id)!).confirmationEmailState, 'PROVABLY_PRE_DISPATCH_FAILED');
+  });
 });
 
 test('RP-4 (RL-3): the legacy receipt-failure release still fires with the dispatch flag on and a transport injected', async () => {

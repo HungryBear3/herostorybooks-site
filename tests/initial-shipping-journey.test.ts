@@ -4,6 +4,41 @@ import { createHash } from 'node:crypto';
 import { CHECKOUT_DIAGNOSTIC_EVENT_KEYS, CHECKOUT_DIAGNOSTIC_REFERENCE, CHECKOUT_ORDER_REFUSAL_CODES } from '../src/lib/checkout-submit-diagnostics.ts';
 import { chromium, expect } from '@playwright/test';
 import { fillCheckoutToReview, clickInSameTask } from './e2e/checkout-handoff-harness.ts';
+import { registerHooks } from 'node:module';
+import { existsSync, statSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+// Real module resolution for the actual production routes under plain Node ESM
+// (the Next bundler normally resolves these): bare `next/server` is the same
+// public `next/server.js` module this test mocks, `@/` is the tsconfig alias for
+// `src/`, and extensionless relative imports inside `src/` name `.ts`/`.tsx`
+// files. Resolution only; no module body or handler semantics change.
+const JOURNEY_APP_ROOT = new URL('../', import.meta.url);
+const journeyFile = (candidate: string) => existsSync(candidate) && statSync(candidate).isFile();
+const journeySourceFile = (base: string): string | null => {
+  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`, `${base}/index.tsx`]) {
+    if (journeyFile(candidate)) return candidate;
+  }
+  return null;
+};
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'next/server') return nextResolve('next/server.js', context);
+    if (specifier.startsWith('@/')) {
+      const found = journeySourceFile(fileURLToPath(new URL(`src/${specifier.slice(2)}`, JOURNEY_APP_ROOT)));
+      if (found) return nextResolve(pathToFileURL(found).href, context);
+    }
+    if (
+      (specifier.startsWith('./') || specifier.startsWith('../')) &&
+      context.parentURL?.startsWith(new URL('src/', JOURNEY_APP_ROOT).href) &&
+      !/\.(?:[cm]?[jt]sx?|json)$/.test(specifier)
+    ) {
+      const found = journeySourceFile(fileURLToPath(new URL(specifier, context.parentURL)));
+      if (found) return nextResolve(pathToFileURL(found).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 // Mounted optimized client -> literal in-memory request -> actual production
 // route adapters. Only SDK I/O, schedulers and browser API transport are fake.

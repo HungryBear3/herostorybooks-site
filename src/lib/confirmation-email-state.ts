@@ -56,7 +56,8 @@ export type ConfirmationEmailHoldReason =
   | 'payload_purged'
   | 'deadline_exceeded'
   | 'legacy_unresolved'
-  | 'snapshot_refused';
+  | 'snapshot_refused'
+  | 'attempt_budget_exhausted';
 
 export type ConfirmationEmailAttemptOutcome =
   | 'accepted'
@@ -276,6 +277,7 @@ export const CONFIRMATION_EMAIL_EVENTS = [
   'operator_bind_acceptance',
   'operator_prove_non_acceptance',
   'operator_authorized_resend',
+  'attempt_budget_exhausted',
 ] as const;
 
 export type ConfirmationEmailEvent = (typeof CONFIRMATION_EMAIL_EVENTS)[number];
@@ -334,6 +336,8 @@ interface TransitionRow {
   readonly legacyDependent?: boolean;
   /** Refuse when a stale claim is stolen on a record that recorded intent. */
   readonly refuseTakeoverAfterIntent?: boolean;
+  /** The only legacy class that may take this row (ET-01); any other is refused. */
+  readonly requiresLegacyClass?: ConfirmationEmailLegacyClass;
 }
 
 const STATE_SET: ReadonlySet<string> = new Set(CONFIRMATION_EMAIL_STATES);
@@ -363,6 +367,14 @@ const TRANSITIONS = new Map<string, TransitionRow>([
   // T13 — a snapshot that cannot be built is a hold, never a send.
   [key(null, 'snapshot_refused', 'worker'), { to: 'RECONCILIATION_REQUIRED', fixedHoldReason: 'snapshot_refused' }],
   [key('SNAPSHOTTED', 'snapshot_refused', 'worker'), { to: 'RECONCILIATION_REQUIRED', fixedHoldReason: 'snapshot_refused' }],
+  // ET-01 — the intent-fenced first touch: only a record proven never
+  // dispatched may record intent with no prior state.
+  [key(null, 'dispatch_intent', 'worker'), {
+    to: 'DISPATCH_INTENT_RECORDED',
+    permitsProviderCall: true,
+    writesFirstDispatchIntent: true,
+    requiresLegacyClass: 'LEGACY_NEVER_DISPATCHED',
+  }],
 
   // T2 — re-claim or safe takeover; the envelope is carried forward untouched.
   [key('SNAPSHOTTED', 'claim_acquired', 'worker'), { to: 'SNAPSHOTTED', refuseTakeoverAfterIntent: true }],
@@ -409,6 +421,16 @@ const TRANSITIONS = new Map<string, TransitionRow>([
     permitsProviderCall: true,
     writesFirstDispatchIntent: true,
   }],
+  // ET-12 — a binding that no longer matches is held before any provider call.
+  [key('PROVABLY_PRE_DISPATCH_FAILED', 'integrity_fence_failed', 'worker'), {
+    to: 'RECONCILIATION_REQUIRED',
+    allowedHoldReasons: ['digest_mismatch', 'account_binding_mismatch'],
+  }],
+  // ET-21 — the intent budget is spent; retrying stops in a hold.
+  [key('PROVABLY_PRE_DISPATCH_FAILED', 'attempt_budget_exhausted', 'worker'), {
+    to: 'RECONCILIATION_REQUIRED',
+    fixedHoldReason: 'attempt_budget_exhausted',
+  }],
 
   // T10/T11/T12 — the only doors out of a hold, all operator-driven. Each
   // releases the confirmation claim (AM-1): a resolved hold must not keep a
@@ -437,6 +459,316 @@ const LEGACY_TARGETS = new Map<
   ['LEGACY_NEVER_DISPATCHED', { to: 'SNAPSHOTTED', holdReason: null }],
   ['LEGACY_UNRESOLVED', { to: 'RECONCILIATION_REQUIRED', holdReason: 'legacy_unresolved' }],
 ]);
+
+// ── History enforcement support (STATE-MACHINE history_enforcement R3/R4) ──
+
+/** Terminal states: no outgoing state change is ever permitted (R4). */
+export const CONFIRMATION_EMAIL_TERMINAL_STATES = [
+  'ACCEPTED',
+  'RECONCILED_ACCEPTED',
+  'OWNER_AUTHORIZED_RESEND_SENT',
+] as const satisfies readonly ConfirmationEmailState[];
+
+/**
+ * Legacy classes whose model target is a CLASSIFICATION, never a persisted
+ * commit (parent disposition, S4). LEGACY_ACCEPTED resolves to ACCEPTED with
+ * no provider call, but the producer commits only SNAPSHOTTED (snapshotted
+ * commit) or RECONCILIATION_REQUIRED (hold commit), so null -> ACCEPTED is
+ * not write authority. The classification itself is unchanged.
+ */
+const NON_COMMITTING_LEGACY_CLASSES: ReadonlySet<ConfirmationEmailLegacyClass> = new Set(['LEGACY_ACCEPTED']);
+
+/**
+ * Derived mechanically from TRANSITIONS: SAME_STATE rows add no edge,
+ * legacyDependent rows add every LEGACY_TARGETS target, and every row that
+ * permits a provider call also adds the I-8 purged-payload hold. Never
+ * hand-copied. Terminal states are cleared defensively.
+ */
+function derivePermittedStateEdges(): Map<ConfirmationEmailState | null, Set<ConfirmationEmailState>> {
+  const edges = new Map<ConfirmationEmailState | null, Set<ConfirmationEmailState>>();
+  for (const from of [null, ...CONFIRMATION_EMAIL_STATES] as const) edges.set(from, new Set());
+  for (const [rowKey, row] of TRANSITIONS) {
+    const token = rowKey.slice(0, rowKey.indexOf('|'));
+    const from = token === NO_STATE_KEY ? null : (token as ConfirmationEmailState);
+    const targets: ConfirmationEmailState[] = [];
+    if (row.legacyDependent) {
+      for (const [legacyClass, target] of LEGACY_TARGETS) {
+        if (!NON_COMMITTING_LEGACY_CLASSES.has(legacyClass)) targets.push(target.to);
+      }
+    }
+    else if (row.to !== SAME_STATE) targets.push(row.to);
+    if (row.permitsProviderCall) targets.push('RECONCILIATION_REQUIRED');
+    for (const to of targets) if (to !== from) edges.get(from)!.add(to);
+  }
+  for (const terminal of CONFIRMATION_EMAIL_TERMINAL_STATES) edges.get(terminal)!.clear();
+  return edges;
+}
+
+/** Private lookup; never exported, so no caller can widen it. */
+const PERMITTED_EDGE_LOOKUP = derivePermittedStateEdges();
+
+/**
+ * The derived table as deeply frozen data: `[from, sorted targets]` rows in
+ * model order (null first). A copy for inspection only — the predicate below
+ * reads the private lookup, so mutating this cannot change any decision.
+ */
+export const PERMITTED_STATE_EDGES: ReadonlyArray<readonly [ConfirmationEmailState | null, readonly ConfirmationEmailState[]]> =
+  Object.freeze([...PERMITTED_EDGE_LOOKUP].map(([from, set]) =>
+    Object.freeze([from, Object.freeze([...set].sort())] as const)));
+
+/** True only for a (from, to) state CHANGE the model permits. Non-null -> null never is. */
+export function isPermittedConfirmationStateEdge(from: unknown, to: unknown): boolean {
+  if (from !== null && !STATE_SET.has(from as string)) return false;
+  if (typeof to !== 'string' || !STATE_SET.has(to)) return false;
+  return PERMITTED_EDGE_LOOKUP.get(from as ConfirmationEmailState | null)?.has(to as ConfirmationEmailState) === true;
+}
+
+export function isConfirmationEmailStateValue(value: unknown): value is ConfirmationEmailState {
+  return typeof value === 'string' && STATE_SET.has(value);
+}
+
+/** R3 cap on the dispatch ledger (CONFIRMATION_EMAIL_LEDGER_MAX). */
+export const CONFIRMATION_EMAIL_DISPATCH_LEDGER_LIMIT = 32;
+
+// ── Closed ledger facts (STATE-MACHINE ledger.fact_kinds / append_rule) ──
+//
+// Ids, closed codes, digests and canonical instants only: no request bytes,
+// recipient, subject or body. Every fact is an exact key set; optional
+// fields are exactly the `?` fields of the normative definition.
+
+export const CONFIRMATION_EMAIL_LEDGER_FACT_KINDS = ['intent', 'settled', 'acceptance', 'incident', 'incident_closed'] as const;
+export type ConfirmationLedgerFactKind = (typeof CONFIRMATION_EMAIL_LEDGER_FACT_KINDS)[number];
+
+const LEDGER_INTENT_PATHS: ReadonlySet<string> = new Set(['fenced', 'frozen']);
+const LEDGER_SETTLED_TRANSPORTS: ReadonlySet<string> = new Set([
+  'accepted', 'not_submitted', 'provider_error', 'no_message_id', 'submit_threw', 'refused_before_transport', 'fenced_before_dispatch',
+]);
+const LEDGER_ACCEPTANCE_SOURCES: ReadonlySet<string> = new Set(['worker', 'operator']);
+const LEDGER_INCIDENT_TYPES: ReadonlySet<string> = new Set([
+  'unsettled_submitter', 'conflicting_acceptance', 'acceptance_after_resolution', 'multiple_acceptance_ids', 'ledger_absent_legacy',
+]);
+const LEDGER_CLOSE_BASES: ReadonlySet<string> = new Set(['all_submitters_settled']);
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasExactKeys(value: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): boolean {
+  const keys = Object.keys(value);
+  if (!required.every((key) => keys.includes(key))) return false;
+  return keys.every((key) => required.includes(key) || optional.includes(key));
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** A canonical instant: exactly what `Date#toISOString` produces. */
+function isCanonicalInstant(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+/** True only for a fact of one of the five closed kinds, with its exact field set. */
+export function isConfirmationLedgerFact(fact: unknown): boolean {
+  if (!isPlainRecord(fact)) return false;
+  switch (fact.kind) {
+    case 'intent':
+      return hasExactKeys(fact, ['kind', 'attemptId', 'claimId', 'at', 'canonicalDigest', 'path'])
+        && isId(fact.attemptId) && isId(fact.claimId) && isCanonicalInstant(fact.at)
+        && typeof fact.canonicalDigest === 'string' && SHA256_HEX.test(fact.canonicalDigest)
+        && typeof fact.path === 'string' && LEDGER_INTENT_PATHS.has(fact.path);
+    case 'settled':
+      return hasExactKeys(fact, ['kind', 'attemptId', 'at', 'transport'], ['providerMessageId', 'statusCode'])
+        && isId(fact.attemptId) && isCanonicalInstant(fact.at)
+        && typeof fact.transport === 'string' && LEDGER_SETTLED_TRANSPORTS.has(fact.transport)
+        && (!('providerMessageId' in fact) || isId(fact.providerMessageId))
+        && (!('statusCode' in fact) || Number.isInteger(fact.statusCode));
+    case 'acceptance':
+      return hasExactKeys(fact, ['kind', 'attemptId', 'providerMessageId', 'source', 'at'])
+        && typeof fact.source === 'string' && LEDGER_ACCEPTANCE_SOURCES.has(fact.source)
+        // STATE-MACHINE: the worker writes acceptance{attemptId, id, source:'worker'}
+        // (keyed (acceptance, attemptId)); the operator bind writes
+        // acceptance{attemptId:null, ..., source:'operator'} (keyed (acceptance,'operator')).
+        && (fact.source === 'worker' ? isId(fact.attemptId) : fact.attemptId === null)
+        && isId(fact.providerMessageId) && isCanonicalInstant(fact.at);
+    case 'incident':
+      return hasExactKeys(fact, ['kind', 'incidentId', 'type', 'attemptIds', 'at'])
+        // incidentId = attemptId or ledger index.
+        && (isId(fact.incidentId) || (Number.isInteger(fact.incidentId) && (fact.incidentId as number) >= 0))
+        && typeof fact.type === 'string' && LEDGER_INCIDENT_TYPES.has(fact.type)
+        && Array.isArray(fact.attemptIds) && fact.attemptIds.every(isId)
+        && isCanonicalInstant(fact.at);
+    case 'incident_closed':
+      return hasExactKeys(fact, ['kind', 'incidentId', 'basis', 'at'])
+        && (isId(fact.incidentId) || (Number.isInteger(fact.incidentId) && (fact.incidentId as number) >= 0))
+        && typeof fact.basis === 'string' && LEDGER_CLOSE_BASES.has(fact.basis)
+        && isCanonicalInstant(fact.at);
+    default:
+      return false;
+  }
+}
+
+/**
+ * The COMPUTED identity of a valid fact (append_rule): (kind, attemptId) for
+ * intent/settled/worker acceptance; (acceptance, 'operator'); (incident,
+ * type, attemptId-or-'record'); (incident_closed, incidentId). Nothing is
+ * stored for it.
+ */
+export function confirmationLedgerFactIdentity(fact: unknown): string | null {
+  if (!isConfirmationLedgerFact(fact)) return null;
+  const f = fact as Record<string, unknown>;
+  switch (f.kind) {
+    case 'intent':
+    case 'settled':
+      return JSON.stringify([f.kind, f.attemptId]);
+    case 'acceptance':
+      return JSON.stringify(f.source === 'operator' ? ['acceptance', 'operator'] : ['acceptance', f.attemptId]);
+    case 'incident':
+      return JSON.stringify(['incident', f.type, typeof f.incidentId === 'string' ? f.incidentId : 'record']);
+    default:
+      return JSON.stringify(['incident_closed', f.incidentId]);
+  }
+}
+
+/** Key-order-independent canonical JSON for equality of JSON data. */
+function canonicalLedgerJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalLedgerJson).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map((k) => `${JSON.stringify(k)}:${canonicalLedgerJson(record[k])}`).join(',')}}`;
+}
+
+export type ConfirmationLedgerRefusal = 'fact_shape' | 'duplicate_fact' | 'ledger_key_conflict' | 'ledger_cap';
+
+/**
+ * Pure append API (append_rule): a canonical-equal fact under an existing
+ * identity is an idempotent no-op returning the SAME ledger; a different fact
+ * under it refuses with `ledger_key_conflict`. Never mutates its input.
+ */
+export function appendConfirmationLedgerFact(
+  ledger: readonly unknown[],
+  fact: unknown,
+): { ok: true; ledger: readonly unknown[]; appended: boolean } | { ok: false; reason: Exclude<ConfirmationLedgerRefusal, 'duplicate_fact'> } {
+  const identity = confirmationLedgerFactIdentity(fact);
+  if (identity === null) return { ok: false, reason: 'fact_shape' };
+  for (const existing of ledger) {
+    if (confirmationLedgerFactIdentity(existing) !== identity) continue;
+    return canonicalLedgerJson(existing) === canonicalLedgerJson(fact)
+      ? { ok: true, ledger, appended: false }
+      : { ok: false, reason: 'ledger_key_conflict' };
+  }
+  if (ledger.length + 1 > CONFIRMATION_EMAIL_DISPATCH_LEDGER_LIMIT) return { ok: false, reason: 'ledger_cap' };
+  return { ok: true, ledger: Object.freeze([...ledger, fact]), appended: true };
+}
+
+/**
+ * Exact-candidate validator for facts appended after the immutable preimage
+ * prefix (R3). It judges the bytes actually written: a physically repeated
+ * fact is refused as `duplicate_fact` even when canonical-equal (the pure
+ * helper would have produced no growth), a different fact under an existing
+ * identity is `ledger_key_conflict`, and the whole ledger is capped at 32.
+ */
+export function validateConfirmationLedgerAppend(
+  prefix: readonly unknown[],
+  appended: readonly unknown[],
+): { ok: true } | { ok: false; reason: ConfirmationLedgerRefusal } {
+  if (prefix.length + appended.length > CONFIRMATION_EMAIL_DISPATCH_LEDGER_LIMIT) return { ok: false, reason: 'ledger_cap' };
+  const seen = new Map<string, string>();
+  for (const fact of prefix) {
+    const identity = confirmationLedgerFactIdentity(fact);
+    if (identity !== null) seen.set(identity, canonicalLedgerJson(fact));
+  }
+  for (const fact of appended) {
+    const identity = confirmationLedgerFactIdentity(fact);
+    if (identity === null) return { ok: false, reason: 'fact_shape' };
+    const prior = seen.get(identity);
+    if (prior !== undefined) {
+      return { ok: false, reason: prior === canonicalLedgerJson(fact) ? 'duplicate_fact' : 'ledger_key_conflict' };
+    }
+    seen.set(identity, canonicalLedgerJson(fact));
+  }
+  return { ok: true };
+}
+
+/** A whole ledger is valid when it is a capped array of closed facts with unique identities. */
+export function isValidConfirmationLedger(ledger: unknown): boolean {
+  return Array.isArray(ledger) && validateConfirmationLedgerAppend([], ledger).ok;
+}
+
+// ── S4: the operational ledger (append and readers) ─────────────────────────
+
+/**
+ * The single append operation every writer uses: the pure append rule over a
+ * record's ledger, where an absent ledger is the empty one. Never mutates.
+ */
+export function appendLedgerFact(
+  ledger: readonly unknown[] | null | undefined,
+  fact: unknown,
+): ReturnType<typeof appendConfirmationLedgerFact> {
+  return appendConfirmationLedgerFact(ledger ?? [], fact);
+}
+
+type LedgerReadFields = Pick<
+  OrderRecord,
+  'confirmationEmailDispatchLedger' | 'confirmationEmailState' | 'confirmationEmailHoldReason' | 'confirmationEmailAttemptId'
+>;
+
+/** Marker for a ledger that cannot be read: it proves nothing settled. */
+const UNREADABLE_LEDGER = 'ledger:unreadable';
+
+/**
+ * Every submitter whose transport outcome is not settled on the record.
+ *
+ * An intent fact without its settled fact is an attempt that may still be in
+ * flight. A record that recorded intent before the ledger existed carries a
+ * submitter no fact can settle — it stays unsettled (`legacy:<attemptId>`).
+ * A ledger that is present but unreadable is itself unsettled: it can prove
+ * nothing.
+ */
+export function unsettledSubmitters(order: LedgerReadFields): readonly string[] {
+  const raw = (order as { confirmationEmailDispatchLedger?: unknown }).confirmationEmailDispatchLedger;
+  const out: string[] = [];
+  if (raw !== null && raw !== undefined && !isValidConfirmationLedger(raw)) return [UNREADABLE_LEDGER];
+  const ledger = Array.isArray(raw) ? (raw as readonly Record<string, unknown>[]) : [];
+  const settled = new Set<string>();
+  for (const fact of ledger) if (fact.kind === 'settled') settled.add(fact.attemptId as string);
+  for (const fact of ledger) {
+    if (fact.kind === 'intent' && !settled.has(fact.attemptId as string)) out.push(fact.attemptId as string);
+  }
+  const state = order.confirmationEmailState as unknown;
+  const attemptId = order.confirmationEmailAttemptId as unknown;
+  if (ledger.length === 0 && isId(attemptId)
+    && (state === 'DISPATCH_INTENT_RECORDED' || state === 'RECONCILIATION_REQUIRED')) {
+    out.push(`legacy:${attemptId}`);
+  }
+  // An unknown legacy submission (a legacy_unresolved hold) may already have
+  // reached the provider and no fact can ever settle it. Deliberately
+  // conservative: it blocks the non-acceptance and resend doors for good.
+  if (state === 'RECONCILIATION_REQUIRED' && (order.confirmationEmailHoldReason as unknown) === 'legacy_unresolved') {
+    out.push('legacy:claim');
+  }
+  return out;
+}
+
+/** Every distinct provider message id the ledger records as accepted, in order. */
+export function ledgerAcceptanceIds(order: Pick<OrderRecord, 'confirmationEmailDispatchLedger'>): readonly string[] {
+  const raw = (order as { confirmationEmailDispatchLedger?: unknown }).confirmationEmailDispatchLedger;
+  if (!Array.isArray(raw)) return [];
+  const ids: string[] = [];
+  for (const fact of raw as readonly unknown[]) {
+    if (!isConfirmationLedgerFact(fact)) continue;
+    const f = fact as Record<string, unknown>;
+    const id = f.kind === 'acceptance' ? f.providerMessageId
+      : f.kind === 'settled' && f.transport === 'accepted' ? f.providerMessageId : undefined;
+    if (isId(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
 
 /**
  * Decide one transition, or refuse.
@@ -505,6 +837,11 @@ export function evaluateConfirmationEmailTransition(
   let to: ConfirmationEmailState | null = row.to === SAME_STATE ? input.from : row.to;
   let permitsProviderCall = row.permitsProviderCall === true;
   let writesFirstDispatchIntent = row.writesFirstDispatchIntent === true;
+
+  if (row.requiresLegacyClass) {
+    if (isAbsent(input.legacyClass)) return { allowed: false, reason: 'legacy_class_required' };
+    if (input.legacyClass !== row.requiresLegacyClass) return { allowed: false, reason: 'transition_not_permitted' };
+  }
 
   if (row.legacyDependent) {
     if (isAbsent(input.legacyClass)) return { allowed: false, reason: 'legacy_class_required' };

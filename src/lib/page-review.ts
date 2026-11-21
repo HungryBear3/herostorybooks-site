@@ -35,9 +35,11 @@ import {
   isUsableProofBuild,
   isUsablePrintProofBuild,
   normalizePageArtifactTextLayouts,
+  pageImageUrlsFromArtifacts,
   proofSourceFingerprint,
   type ProofBuildSuccess,
 } from './fulfillment.ts';
+import { verifyBindingInvariants, type BindingContext } from './artifact-byte-binding.ts';
 import { sendRegenManualReviewAlert } from './order-email.ts';
 import { validateStoryPageSet } from './story-page-contract.ts';
 import { ensureRecommendedTextLayout, NEW_PROOF_LAYOUT_VERSION } from './fulfillment-types.ts';
@@ -133,7 +135,19 @@ export const CLEARED_PROOF_STATE = {
   proofVersion: null,
   proofReviewedAt: null,
   proofReviewedVersion: null,
+  // SC1: the byte binding and both approval digests move with the proof.
+  proofArtifactBinding: null,
+  proofReviewedBindingDigest: null,
+  wholeBookApprovedBindingDigest: null,
 } as const;
+
+/** SC1 binding context of a record: print applicability and its renderer page URLs. */
+function bindingContextOf(order: OrderRecord): BindingContext {
+  return {
+    print: isPrintFormat(order.bookFormat),
+    pageImageUrls: pageImageUrlsFromArtifacts(order.pageArtifacts ?? []),
+  };
+}
 
 /** True when the persisted proof identity is complete AND matches the pages. */
 export function proofIsFresh(order: OrderRecord): boolean {
@@ -327,6 +341,10 @@ export async function publishProofGuarded(
           // A newly published revision has not been acknowledged.
           proofReviewedAt: null,
           proofReviewedVersion: null,
+          // SC1: the binding moves with the revision; both digests clear.
+          proofArtifactBinding: usable.binding ?? null,
+          proofReviewedBindingDigest: null,
+          wholeBookApprovedBindingDigest: null,
           ...(isPrintFormat(order.bookFormat)
             ? {
                 printInteriorArtifactUrl: usable.printInteriorArtifactUrl,
@@ -336,11 +354,21 @@ export async function publishProofGuarded(
                 printTitle: usable.printTitle,
                 printCoverArtifactUrl: null,
                 printCoverMd5: null,
+                printCoverSha256: null,
                 printSubmissionAttemptedAt: null,
                 printSubmissionProofVersion: null,
+                printSubmissionEvidenceDigest: null,
               }
             : {}),
         });
+        // SC1: the copied binding must hold against the proposed record and its
+        // current normalized pages (pure; no artifact fetch).
+        if (verifyBindingInvariants(next, {
+          print: isPrintFormat(next.bookFormat),
+          pageImageUrls: pageImageUrlsFromArtifacts(currentPages),
+        })) {
+          return { abort: { refreshed: false, error: 'proof_build_incomplete' } };
+        }
         next = appendAuditEventTo(next, {
           type: 'proof_published',
           ...(opts.auditPageIndex != null ? { pageIndex: opts.auditPageIndex } : {}),
@@ -714,9 +742,18 @@ export async function acknowledgeProofReview(
         if (!input.proofVersion || input.proofVersion !== order.proofVersion) {
           return { abort: { ok: false, status: 409, error: 'proof_version_mismatch' } };
         }
-        // Idempotent: this exact revision is already acknowledged. Return the
-        // original timestamp rather than moving it or duplicating the audit row.
-        if (order.proofReviewedAt && order.proofReviewedVersion === order.proofVersion) {
+        // SC1: only a valid byte binding of this exact revision is acknowledgeable.
+        const bindingCode = verifyBindingInvariants(order, bindingContextOf(order));
+        if (bindingCode) return { abort: { ok: false, status: 409, error: bindingCode } };
+        const bindingDigest = order.proofArtifactBinding!.bindingDigest;
+        // Idempotent: this exact revision AND binding is already acknowledged.
+        // Return the original timestamp rather than moving it or duplicating the
+        // audit row.
+        if (
+          order.proofReviewedAt &&
+          order.proofReviewedVersion === order.proofVersion &&
+          order.proofReviewedBindingDigest === bindingDigest
+        ) {
           return {
             abort: {
               ok: true,
@@ -735,6 +772,7 @@ export async function acknowledgeProofReview(
         let next = applyFulfillmentPatchTo(order, {
           proofReviewedAt: ts,
           proofReviewedVersion: order.proofVersion,
+          proofReviewedBindingDigest: bindingDigest,
         });
         next = appendAuditEventTo(next, {
           at: ts,
@@ -869,8 +907,18 @@ export async function approveWholeBook(
         if (order.proofReviewedVersion !== order.proofVersion) {
           return reject('proof_ack_stale', 'proof_ack_stale');
         }
+        // SC1: the approval binds the exact acknowledged byte binding.
+        const bindingCode = verifyBindingInvariants(order, bindingContextOf(order));
+        if (bindingCode) return reject(bindingCode, bindingCode);
+        const bindingDigest = order.proofArtifactBinding!.bindingDigest;
+        if (order.proofReviewedBindingDigest !== bindingDigest) {
+          return reject('proof_ack_stale', 'proof_ack_stale');
+        }
 
-        let next = applyFulfillmentPatchTo(order, { reviewStatus: 'approved' });
+        let next = applyFulfillmentPatchTo(order, {
+          reviewStatus: 'approved',
+          wholeBookApprovedBindingDigest: bindingDigest,
+        });
         next = appendAuditEventTo(next, {
           type: 'whole_book_approved',
           meta: {
@@ -1104,6 +1152,8 @@ export async function resolveTextChangeRequest(
           printInteriorPageCount: null,
           printCoverArtifactUrl: null,
           printCoverMd5: null,
+          printCoverSha256: null,
+          printSubmissionEvidenceDigest: null,
         });
         next = appendAuditEventTo(next, {
           type: 'customer_text_change_resolved',

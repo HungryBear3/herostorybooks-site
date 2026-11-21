@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { proofSourceFingerprint } from '../src/lib/fulfillment.ts';
-import { padPageSet } from './support/full-page-set.ts';
+import { padPageSet, sc1BindSeed, sc1BoundBuild } from './support/full-page-set.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -90,13 +90,17 @@ async function seed(overrides: Partial<OrderRecord> = {}, id = 'ord_audit_test')
   // identity would (correctly) fail every one of them.
   if (order.storyArtifactUrl && !order.proofVersion) {
     order.proofSourceFingerprint = proofSourceFingerprint(order);
-    order.proofVersion = 'pv_test';
+    order.proofVersion = 'pv_test_0000000000000000';
   }
   if (order.proofReviewedAt && !order.proofReviewedVersion) {
-    order.proofReviewedVersion = order.proofVersion ?? 'pv_test';
+    order.proofReviewedVersion = order.proofVersion ?? 'pv_test_0000000000000000';
   }
-  await persistOrder(order);
-  return order;
+  // SC1 synthetic byte binding of the seeded proof (and the ack digest).
+  const bound = order.storyArtifactUrl && order.proofSourceFingerprint
+    ? sc1BindSeed(order, { acknowledged: Boolean(order.proofReviewedAt) })
+    : order;
+  await persistOrder(bound);
+  return bound;
 }
 
 const successProvider: ImageProvider = {
@@ -177,20 +181,14 @@ test('regeneratePage writes a proof_rebuilt event after auto-rebuild', async () 
       {
         providers: [successProvider],
         buildProof: async (oid: string) => {
-          const proofVersion = `pv_${Math.random().toString(36).slice(2)}`;
           const sourceOrder = (await getOrder(oid))!;
-          const printTitle = sourceOrder.printTitle ?? `${sourceOrder.childName}'s Hero Story Book`;
-          return {
-            ok: true as const,
+          // SC1: a mocked build must carry a genuine byte binding of its pages.
+          return sc1BoundBuild(sourceOrder, {
+            tag: `pv${Math.random().toString(36).slice(2)}`,
+            sourceFingerprint: proofSourceFingerprint(sourceOrder)!,
             proofUrl: 'https://x/refreshed.pdf',
-            sourceFingerprint: proofSourceFingerprint(sourceOrder),
-            proofVersion,
-            printInteriorArtifactUrl: 'https://x/refreshed-interior.pdf',
-            printInteriorMd5: 'refreshed-interior-md5',
-            printInteriorPageCount: 32,
-            printInteriorProofVersion: proofVersion,
-            printTitle,
-          };
+            interiorUrl: 'https://x/refreshed-interior.pdf',
+          });
         },
       },
     );
@@ -236,7 +234,7 @@ test('acknowledgeProofReview writes a proof_review_acknowledged event', async ()
   const dir = makeTmp();
   try {
     await seed({ proofReviewedAt: null });
-    const r = await acknowledgeProofReview('ord_audit_test', { proofVersion: 'pv_test', now: new Date('2026-04-27T11:00:00Z') });
+    const r = await acknowledgeProofReview('ord_audit_test', { proofVersion: 'pv_test_0000000000000000', now: new Date('2026-04-27T11:00:00Z') });
     assert.equal(r.ok, true);
     const after = await getOrder('ord_audit_test');
     const evt = after!.auditEvents!.find((e) => e.type === 'proof_review_acknowledged');
@@ -250,8 +248,8 @@ test('acknowledgeProofReview is idempotent — no duplicate audit events on re-a
   const dir = makeTmp();
   try {
     await seed({ proofReviewedAt: null });
-    await acknowledgeProofReview('ord_audit_test', { proofVersion: 'pv_test', now: new Date('2026-04-27T11:00:00Z') });
-    await acknowledgeProofReview('ord_audit_test', { proofVersion: 'pv_test', now: new Date('2026-04-27T12:00:00Z') });
+    await acknowledgeProofReview('ord_audit_test', { proofVersion: 'pv_test_0000000000000000', now: new Date('2026-04-27T11:00:00Z') });
+    await acknowledgeProofReview('ord_audit_test', { proofVersion: 'pv_test_0000000000000000', now: new Date('2026-04-27T12:00:00Z') });
     const after = await getOrder('ord_audit_test');
     const acks = after!.auditEvents!.filter((e) => e.type === 'proof_review_acknowledged');
     assert.equal(acks.length, 1);
@@ -361,18 +359,13 @@ test('end-to-end: full review→approve sequence is captured in chronological or
         providers: [successProvider],
         buildProof: async (oid: string) => {
           const sourceOrder = (await getOrder(oid))!;
-          const printTitle = sourceOrder.printTitle ?? `${sourceOrder.childName}'s Hero Story Book`;
-          return {
-            ok: true as const,
+          // SC1: a mocked build must carry a genuine byte binding of its pages.
+          return sc1BoundBuild(sourceOrder, {
+            tag: 'second',
+            sourceFingerprint: proofSourceFingerprint(sourceOrder)!,
             proofUrl: 'https://example.com/re-proof.pdf',
-            sourceFingerprint: proofSourceFingerprint(sourceOrder),
-            proofVersion: 'pv_second',
-            printInteriorArtifactUrl: 'https://example.com/re-interior.pdf',
-            printInteriorMd5: 're-interior-md5',
-            printInteriorPageCount: 32,
-            printInteriorProofVersion: 'pv_second',
-            printTitle,
-          };
+            interiorUrl: 'https://example.com/re-interior.pdf',
+          });
         },
       },
     );

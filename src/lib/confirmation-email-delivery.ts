@@ -32,27 +32,49 @@
  * dispatcher — or one this attempt has just snapshotted — is handed to it.
  * Every other path, including the legacy tail below, is unchanged.
  */
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { confirmationShippingReady } from './initial-shipping-summary.ts';
 
 import {
   buildOrderConfirmationIdempotencyKey,
   getOrderSenderEmail,
   sendOrderConfirmationEmail as defaultSendOrderConfirmationEmail,
+  buildOrderConfirmationEmail,
+  decorateOrderConfirmationEmail,
+  getSupportEmail,
 } from './order-email.ts';
-import { isConfirmationEmailHeldState } from './confirmation-email-state.ts';
+import {
+  isConfirmationEmailHeldState,
+  classifyLegacyConfirmationRecord,
+  unsettledSubmitters,
+  ledgerAcceptanceIds,
+} from './confirmation-email-state.ts';
 import {
   getOrderAuthoritative,
   withOrderTransaction,
+  isConfirmationRequestBinding,
   type OrderRecord,
   type OrderTransactionOutcome,
 } from './orders.ts';
-import { resolveConfirmationEnvelopeWriter, snapshotConfirmationEnvelope } from './confirmation-envelope-producer.ts';
-import { dispatchFrozenConfirmation, resolveFrozenDispatcher } from './confirmation-email-dispatch.ts';
+import {
+  resolveConfirmationEnvelopeWriter,
+  snapshotConfirmationEnvelope,
+  resolveConfirmationFenceOrderIo,
+  confirmationRenderInputsKey,
+} from './confirmation-envelope-producer.ts';
+import { dispatchFrozenConfirmation, resolveFrozenDispatcher, dispatchFencedAttempt } from './confirmation-email-dispatch.ts';
+import { digestConfirmationRequest, canonicalizeConfirmationRequest } from './confirmation-email-envelope.ts';
+import {
+  resolveConfirmationIntentFenceConfig,
+  CONFIRMATION_ENVELOPE_ACCOUNT_LABEL,
+  CONFIRMATION_ENVELOPE_TEMPLATE_VERSION,
+} from './confirmation-envelope-config.ts';
 import type {
   ConfirmationFrozenDispatchDeferral,
   ConfirmationFrozenDispatchDeps,
   ConfirmationFrozenDispatchHoldReason,
+  FencedAttemptFrame,
+  FencedPpdfAdmission,
   FrozenDispatcher,
 } from './confirmation-email-dispatch.ts';
 import type {
@@ -61,7 +83,12 @@ import type {
   ConfirmationEnvelopeSnapshotHoldReason,
   ConfirmationEnvelopeWriterDeps,
   ConfirmationEnvelopeWriterGate,
+  ConfirmationEnvelopeWriterRefusalReason,
+  ConfirmationRawOrderIo,
 } from './confirmation-envelope-producer.ts';
+
+/** The fence configuration, typed from its one resolver (no second config edge). */
+type ConfirmationFlagConfig = ReturnType<typeof resolveConfirmationIntentFenceConfig>;
 
 /** The only `emailResendClaimKind` this module will ever take or release. */
 export const CONFIRMATION_EMAIL_CLAIM_KIND = 'order_confirmation' as const;
@@ -119,7 +146,11 @@ export type ConfirmationEmailDeliveryOutcome =
   // A3-5: or the frozen dispatcher committed a hold, which is never retried.
   | { status: 'held'; reason: ConfirmationEnvelopeSnapshotHoldReason | ConfirmationFrozenDispatchHoldReason }
   // A3-4 R2: no state change and no send; a later attempt may retry.
-  | { status: 'snapshot_deferred'; reason: ConfirmationEnvelopeSnapshotDeferral | ConfirmationFrozenDispatchDeferral };
+  | { status: 'snapshot_deferred'; reason: ConfirmationEnvelopeSnapshotDeferral | ConfirmationFrozenDispatchDeferral | ConfirmationFenceUnarmedReason };
+
+/** P29/C4: the fence was requested (flag exactly `true`) but its configuration
+ *  did not arm — the resolver's own closed reason, never `flag_off`. */
+export type ConfirmationFenceUnarmedReason = Exclude<Extract<ConfirmationFlagConfig, { armed: false }>['reason'], 'flag_off'>;
 
 export type ConfirmationEmailSendResult =
   | { skipped: true; reason: string }
@@ -156,6 +187,13 @@ export interface DeliverOrderConfirmationEmailDeps extends ConfirmationEmailClai
   envelopeWriter?: ConfirmationEnvelopeWriterDeps;
   /** A3-5: the frozen dispatcher's injected transport. Absent: it never arms. */
   frozenDispatch?: ConfirmationFrozenDispatchDeps;
+  /** r4 S6: the intent fence's supplied environment (absent: the ambient
+   *  one) and, for tests only, the raw order I/O and the SDK client factory. */
+  intentFence?: {
+    env?: NodeJS.ProcessEnv;
+    orderIo?: ConfirmationRawOrderIo;
+    transportDeps?: Parameters<typeof dispatchFencedAttempt>[2]['transportDeps'];
+  };
 }
 
 /**
@@ -384,21 +422,38 @@ export async function deliverOrderConfirmationEmail(
 ): Promise<ConfirmationEmailDeliveryOutcome> {
   const errorLog = deps.errorLog ?? ((line: string) => console.error(line));
   const gate = resolveConfirmationEnvelopeWriter(deps.envelopeWriter);
+  if (gate.kind === 'refused') {
+    errorLog(`[confirmation-envelope] deferred orderId=${orderId} reason=${gate.reason}`);
+    return { status: 'snapshot_deferred', reason: gate.reason };
+  }
+
+  // r4 S6: the intent fence, from its own configuration, independent of the
+  // writer. The one whole-environment default of this module.
+  const fenceEnv = deps.intentFence?.env ?? process.env;
+  const fence = resolveConfirmationIntentFenceConfig(fenceEnv);
+  // P29/C4: requested exactly `true` but unarmed (namespace or epoch) is a
+  // closed no-send deferral before any order read — never the legacy path.
+  if (fence.armed === false && fence.reason !== 'flag_off') {
+    errorLog(`[confirmation-email] fenced delivery deferred orderId=${orderId} reason=${fence.reason}`);
+    return { status: 'snapshot_deferred', reason: fence.reason };
+  }
+  const fenced = fence.armed === true
+    ? () => runIntentFencedDelivery(orderId, deps, fence, fenceEnv)
+    : null;
 
   switch (gate.kind) {
     case 'off':
+      if (fenced) return fenced();
       return runConfirmationEmailDelivery(orderId, deps, {
         read: deps.getOrder ?? getOrderAuthoritative,
         claimTransact: deps.transact,
         postTransportTransact: deps.transact,
       }, null);
-    case 'refused':
-      errorLog(`[confirmation-envelope] deferred orderId=${orderId} reason=${gate.reason}`);
-      return { status: 'snapshot_deferred', reason: gate.reason };
     case 'disarmed':
       if (gate.reason !== 'flag_off') {
         errorLog(`[confirmation-envelope] writer disarmed orderId=${orderId} reason=${gate.reason}`);
       }
+      if (fenced) return fenced();
       return runBoundConfirmationEmailDelivery(orderId, deps, gate.orderIo, null);
     case 'armed':
       return runBoundConfirmationEmailDelivery(
@@ -407,7 +462,141 @@ export async function deliverOrderConfirmationEmail(
         gate.orderIo,
         gate,
         resolveFrozenDispatcher(deps.envelopeWriter?.env, deps.frozenDispatch, gate),
+        fenced,
       );
+  }
+}
+
+/** The fixed r4 / frozen-v1 request-binding wire schema version. */
+const FENCED_BINDING_SCHEMA_VERSION = 1;
+
+/** The r4 attempt budget: intents beyond this many are an ET-21 hold. */
+export const CONFIRMATION_EMAIL_MAX_INTENTS = 4;
+
+function countIntentFacts(order: OrderRecord): number {
+  const ledger: readonly unknown[] = Array.isArray(order.confirmationEmailDispatchLedger) ? order.confirmationEmailDispatchLedger : [];
+  return ledger.filter((fact) => fact !== null && typeof fact === 'object' && (fact as { kind?: unknown }).kind === 'intent').length;
+}
+
+/**
+ * r4 S6: may a PPDF record with a request binding and no envelope ref take
+ * another fenced attempt? Pure. `blocked` unless it is exactly that record —
+ * awaiting dispatch, no ref, an empty claim slot, a valid binding, every
+ * submitter settled and no acceptance on the ledger; then `exhaust` once the
+ * intent budget is spent, else `admit`.
+ */
+export function bindingOnlyPpdfAdmission(order: OrderRecord): FencedPpdfAdmission {
+  try {
+    if (evaluateConfirmationEmailClaimability(order, { nowMs: 0, claimStaleMs: CONFIRMATION_EMAIL_CLAIM_STALE_MS })
+      !== CONFIRMATION_EMAIL_AWAITING_FROZEN_DISPATCH) return 'blocked';
+    if (order.confirmationEmailState !== 'PROVABLY_PRE_DISPATCH_FAILED') return 'blocked';
+    if (order.confirmationEmailEnvelopeRef !== null && order.confirmationEmailEnvelopeRef !== undefined) return 'blocked';
+    if (order.emailResendClaimId || order.emailResendClaimKind || order.emailResendClaimAt) return 'blocked';
+    if (!isConfirmationRequestBinding(order.confirmationEmailRequestBinding)) return 'blocked';
+    if (unsettledSubmitters(order).length > 0 || ledgerAcceptanceIds(order).length > 0) return 'blocked';
+    return countIntentFacts(order) >= CONFIRMATION_EMAIL_MAX_INTENTS ? 'exhaust' : 'admit';
+  } catch {
+    return 'blocked';
+  }
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    for (const member of Object.values(value as Record<string, unknown>)) deepFreeze(member);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * r4 S6: the default intent-fenced delivery. Every read and commit runs over
+ * the fence's bound order I/O; the request is rendered once, canonicalized,
+ * digested and bound before the intent CAS, and only `dispatchFencedAttempt`
+ * reaches the transport. The legacy sender is never called.
+ */
+async function runIntentFencedDelivery(
+  orderId: string,
+  deps: DeliverOrderConfirmationEmailDeps,
+  fence: Extract<ConfirmationFlagConfig, { armed: true }>,
+  env: NodeJS.ProcessEnv,
+): Promise<ConfirmationEmailDeliveryOutcome> {
+  const log = deps.log ?? ((line: string) => console.log(line));
+  const errorLog = deps.errorLog ?? ((line: string) => console.error(line));
+  const bound = resolveConfirmationFenceOrderIo(env, deps.intentFence?.orderIo);
+  if (bound.ok === false) {
+    const reason: ConfirmationEnvelopeWriterRefusalReason = bound.reason;
+    errorLog(`[confirmation-email] fenced delivery deferred orderId=${orderId} reason=${reason}`);
+    return { status: 'snapshot_deferred', reason };
+  }
+  const orderIo = bound.orderIo;
+  const nowMs = (deps.now ?? Date.now)();
+  const claimStaleMs = deps.claimStaleMs ?? CONFIRMATION_EMAIL_CLAIM_STALE_MS;
+  const evaluateClaimability = (order: OrderRecord) => evaluateConfirmationEmailClaimability(order, { nowMs, claimStaleMs });
+
+  try {
+    const observed = await orderIo.read(orderId);
+    if (!observed) return { status: 'blocked', reason: 'order_not_found' };
+    const pre = evaluateClaimability(observed);
+    const state = observed.confirmationEmailState ?? null;
+    const admissible = state === null
+      ? pre === null
+      : state === 'PROVABLY_PRE_DISPATCH_FAILED' && pre === CONFIRMATION_EMAIL_AWAITING_FROZEN_DISPATCH
+        && bindingOnlyPpdfAdmission(observed) !== 'blocked';
+    if (!admissible) return pre ? { status: 'blocked', reason: pre } : { status: 'snapshot_deferred', reason: 'record_changed' };
+
+    // The one render of this attempt, frozen into the request, its canonical
+    // bytes, its digest and the binding. Nothing below re-renders or resolves.
+    const from = observed.confirmationEmailFrom || (deps.resolveSender ?? getOrderSenderEmail)();
+    const supportEmail = getSupportEmail();
+    const rendered = decorateOrderConfirmationEmail(buildOrderConfirmationEmail(observed, { supportEmail }), observed);
+    const request = deepFreeze({
+      from,
+      to: [observed.email] as [string],
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      replyTo: supportEmail,
+    });
+    const canonical = canonicalizeConfirmationRequest(request);
+    const idempotencyKey = observed.confirmationEmailIdempotencyKey || buildOrderConfirmationIdempotencyKey(observed);
+    const binding: FencedAttemptFrame['binding'] = Object.freeze({
+      schemaVersion: FENCED_BINDING_SCHEMA_VERSION,
+      canonicalDigest: digestConfirmationRequest(request),
+      canonicalBytes: Buffer.byteLength(canonical, 'utf8'),
+      templateVersion: CONFIRMATION_ENVELOPE_TEMPLATE_VERSION,
+      accountLabel: CONFIRMATION_ENVELOPE_ACCOUNT_LABEL,
+      namespace: bound.namespace,
+      idempotencyKey,
+      from,
+      recipientDigest: createHash('sha256').update(observed.email, 'utf8').digest('hex'),
+    });
+    const newClaimId = deps.newClaimId ?? randomUUID;
+    const frame: FencedAttemptFrame = Object.freeze({
+      nowMs,
+      claimId: newClaimId(),
+      attemptId: randomUUID(),
+      from,
+      idempotencyKey,
+      renderInputsKey: confirmationRenderInputsKey(observed),
+      binding,
+      payload: deepFreeze(JSON.parse(canonical)),
+    });
+
+    return await dispatchFencedAttempt(orderId, orderIo, {
+      evaluateClaimability,
+      admission: bindingOnlyPpdfAdmission,
+      classifyLegacy: (order) => classifyLegacyConfirmationRecord(order, { t193AtMs: fence.epochMs }),
+      renderInputsKey: confirmationRenderInputsKey,
+      log,
+      errorLog,
+      transportDeps: deps.intentFence?.transportDeps,
+      liveNow: deps.now ?? Date.now,
+    }, frame);
+  } catch (error) {
+    const fault = orderIo.classifyFault(error);
+    if (fault === null) throw error;
+    errorLog(`[confirmation-email] fenced delivery deferred orderId=${orderId} reason=${fault}`);
+    return { status: 'snapshot_deferred', reason: fault };
   }
 }
 
@@ -424,6 +613,7 @@ async function runBoundConfirmationEmailDelivery(
   orderIo: BoundOrderIo,
   armedGate: Extract<ConfirmationEnvelopeWriterGate, { kind: 'armed' }> | null,
   dispatcher: FrozenDispatcher | null = null,
+  fenced: (() => Promise<ConfirmationEmailDeliveryOutcome>) | null = null,
 ): Promise<ConfirmationEmailDeliveryOutcome> {
   try {
     return await runConfirmationEmailDelivery(orderId, deps, {
@@ -431,7 +621,7 @@ async function runBoundConfirmationEmailDelivery(
       claimTransact: orderIo.guardedTransact,
       postTransportTransact: orderIo.postTransportTransact,
       beforeTransport: orderIo.beforeTransport,
-    }, armedGate, dispatcher);
+    }, armedGate, dispatcher, fenced);
   } catch (error) {
     const fault = orderIo.classifyFault(error);
     if (fault === null) throw error;
@@ -449,6 +639,7 @@ async function runConfirmationEmailDelivery(
   io: DeliveryOrderIo,
   armedGate: Extract<ConfirmationEnvelopeWriterGate, { kind: 'armed' }> | null,
   dispatcher: FrozenDispatcher | null = null,
+  fenced: (() => Promise<ConfirmationEmailDeliveryOutcome>) | null = null,
 ): Promise<ConfirmationEmailDeliveryOutcome> {
   const send = deps.send ?? defaultSendOrderConfirmationEmail;
   const newClaimId = deps.newClaimId ?? randomUUID;
@@ -476,7 +667,11 @@ async function runConfirmationEmailDelivery(
     newAttemptId: randomUUID,
     log,
     errorLog,
+    liveNow: deps.now ?? Date.now,
   });
+  // r4 S6: a binding-only PPDF record has no envelope; only the fence sends it.
+  if (preBlocked === CONFIRMATION_EMAIL_AWAITING_FROZEN_DISPATCH && fenced
+    && (observed.confirmationEmailEnvelopeRef === null || observed.confirmationEmailEnvelopeRef === undefined)) return fenced();
   if (preBlocked === CONFIRMATION_EMAIL_AWAITING_FROZEN_DISPATCH && dispatcher?.kind === 'armed') return dispatchFrozen(dispatcher);
   if (preBlocked) return { status: 'blocked', reason: preBlocked };
 
@@ -495,6 +690,8 @@ async function runConfirmationEmailDelivery(
     }
     switch (produced.status) {
       case 'not_enrolled':
+        // r4 S6: armed but not enrolled is fenced when the fence is armed.
+        if (fenced) return fenced();
         break;
       case 'snapshotted':
         log(`[confirmation-envelope] snapshotted orderId=${orderId} via=${produced.via}`);

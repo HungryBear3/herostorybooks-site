@@ -22,7 +22,7 @@ import {
   handleProofFitRequest,
 } from '../src/lib/proof-layout-route-handler.ts';
 import {
-  createOrderRecord, persistOrder, getOrder, __resetOrderStoreAdapterFactoryForTests,
+  createOrderRecord, persistOrder, getOrder, withOrderTransaction, __resetOrderStoreAdapterFactoryForTests,
 } from '../src/lib/orders.ts';
 import type { OrderRecord, PageArtifact } from '../src/lib/orders.ts';
 import { proofSourceFingerprint } from '../src/lib/fulfillment.ts';
@@ -410,7 +410,10 @@ test('request-help idempotency is scoped to the current proof fingerprint', asyn
     };
     changed.proofSourceFingerprint = proofSourceFingerprint(changed);
     assert.notEqual(changed.proofSourceFingerprint, first.proofSourceFingerprint);
-    await persistOrder(changed);
+    // SC1: a blind persistOrder overwrite of the proof group is now refused
+    // (anti-resurrection). Model the new revision as a labelled conditional
+    // fixture commit against the exact current record instead.
+    await withOrderTransaction(ORDER, () => ({ commit: changed, result: undefined }));
     const second = await requestHelp({ pageIndex: 0 });
     assert.equal(second.status, 200);
     assert.notEqual(second.body.noop, true);

@@ -17,9 +17,11 @@ import {
   classifyConfirmationEmailError,
   deliverOrderConfirmationEmail,
   evaluateConfirmationEmailClaimability,
+  bindingOnlyPpdfAdmission,
   type ConfirmationEmailBlockReason,
   type ConfirmationEmailDeliveryOutcome,
 } from './confirmation-email-delivery.ts';
+import { resolveConfirmationIntentFenceConfig } from './confirmation-envelope-config.ts';
 import {
   runConfirmationEmailReaper,
   type ConfirmationEmailReaperResult,
@@ -69,6 +71,9 @@ export interface ConfirmationEmailSweepEligibilityConfig {
   /** A3-5: admit records waiting for the frozen dispatcher. Absent or not
    *  exactly `true`: they stay ineligible, as before. */
   admitAwaitingFrozenDispatch?: boolean;
+  /** r4 S7: admit a binding-only PPDF record the fence may retry. Absent or
+   *  not exactly `true`: it stays ineligible. */
+  admitBindingOnlyPpdf?: boolean;
 }
 
 export interface ConfirmationEmailSweepDeps {
@@ -85,6 +90,9 @@ export interface ConfirmationEmailSweepDeps {
   /** A3-5: see `ConfirmationEmailSweepEligibilityConfig`. The default deps
    *  leave it out. */
   admitAwaitingFrozenDispatch?: boolean;
+  /** r4 S7: see `ConfirmationEmailSweepEligibilityConfig`. The default deps
+   *  set it only while the intent fence is armed. */
+  admitBindingOnlyPpdf?: boolean;
   /** A3-6: the separate reaper pass over the same listing, run before the
    *  delivery loop with its own budget. It writes holds only and never sends. */
   reap?: (orders: readonly OrderRecord[], nowMs: number) => Promise<ConfirmationEmailReaperResult>;
@@ -125,7 +133,11 @@ export function evaluateConfirmationEmailSweepEligibility(
   });
   // A3-5: an opted-in sweep admits a frozen record past the shared fence, and
   // only that one reason; the paidAt rules below still apply to it.
-  const admitted = blocked === CONFIRMATION_EMAIL_AWAITING_FROZEN_DISPATCH && cfg.admitAwaitingFrozenDispatch === true;
+  // r4 S7: an opted-in sweep also admits a binding-only PPDF record the
+  // fence may retry (or hold on an exhausted budget), never a blocked one.
+  const admitted = blocked === CONFIRMATION_EMAIL_AWAITING_FROZEN_DISPATCH
+    && (cfg.admitAwaitingFrozenDispatch === true
+      || (cfg.admitBindingOnlyPpdf === true && bindingOnlyPpdfAdmission(order) !== 'blocked'));
   if (blocked && !admitted) return { eligible: false, reason: blocked };
 
   if (!order.paidAt) return { eligible: false, reason: 'missing_paidat' };
@@ -140,8 +152,11 @@ export function evaluateConfirmationEmailSweepEligibility(
   return { eligible: true, ageMs };
 }
 
-export function buildDefaultConfirmationEmailSweepDeps(): ConfirmationEmailSweepDeps {
+export function buildDefaultConfirmationEmailSweepDeps(env: NodeJS.ProcessEnv = process.env): ConfirmationEmailSweepDeps {
+  // r4 S7: binding-only PPDF records are admitted only while the fence is armed.
+  const fenceArmed = resolveConfirmationIntentFenceConfig(env).armed === true;
   return {
+    ...(fenceArmed ? { admitBindingOnlyPpdf: true } : {}),
     listOrders: () => listOrdersAuthoritative(),
     deliver: (orderId: string) => deliverOrderConfirmationEmail(orderId),
     now: () => Date.now(),
@@ -199,6 +214,7 @@ export async function runConfirmationEmailSweep(
       claimStaleMs: deps.claimStaleMs,
       activationPaidAtMs: deps.activationPaidAtMs,
       admitAwaitingFrozenDispatch: deps.admitAwaitingFrozenDispatch,
+      admitBindingOnlyPpdf: deps.admitBindingOnlyPpdf,
     });
     if (!verdict.eligible) continue;
 

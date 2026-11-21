@@ -55,6 +55,16 @@ import { NEW_PROOF_LAYOUT_VERSION, withRecommendedPageMetadata } from './fulfill
 import { assertStoryPageSet } from './story-page-contract.ts';
 import { newProofVersion, proofArtifactPath } from './fulfillment.ts';
 import { proofRenderSourceFingerprint } from './review-source-identity.ts';
+import { getBlobNamespace } from './blob-namespace.ts';
+import {
+  assertStrictRenderBuffersUnchanged,
+  buildProofArtifactBinding,
+  defaultReadArtifactBytes,
+  readRenderImageInputs,
+  strictRenderOptions,
+  verifyUploadedArtifact,
+  type ReadArtifactBytes,
+} from './artifact-byte-binding.ts';
 
 export type RebuildRefusalReason =
   | 'order_not_found'
@@ -116,6 +126,8 @@ export interface RebuildDeps {
   buildPdf?: typeof defaultBuildPdf;
   buildPrintInteriorPdf?: typeof defaultBuildPrintInteriorPdf;
   uploadArtifact?: (orderId: string, buffer: Buffer, filename: string) => Promise<string>;
+  /** SC1 owned raw-byte reader seam (render-input acquisition and readback). */
+  readArtifactBytes?: ReadArtifactBytes;
   now?: () => Date;
 }
 
@@ -314,15 +326,38 @@ export async function rebuildPrintOrder(
   // set now aborts the rebuild instead of shipping.
   assertStoryPageSet(newPageArtifacts, order.bookFormat, NEW_PROOF_LAYOUT_VERSION);
   const orderForBuild = { ...order, layoutVersion: NEW_PROOF_LAYOUT_VERSION };
-  const proofBuffer = await _buildPdf(story, orderForBuild, allUrls);
-  const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls);
+  // SC1: one bounded acquisition per distinct URL feeds both strict renderers.
+  const sc1Namespace = getBlobNamespace();
+  const sc1Reader = deps.readArtifactBytes ?? defaultReadArtifactBytes;
+  const frozenInputs = await readRenderImageInputs({ urls: allUrls, orderId: order.id, namespace: sc1Namespace, reader: sc1Reader });
+  const proofRenderOptions = strictRenderOptions(frozenInputs);
+  const proofBuffer = await _buildPdf(story, orderForBuild, allUrls, proofRenderOptions);
+  assertStrictRenderBuffersUnchanged(frozenInputs, proofRenderOptions);
+  const interiorRenderOptions = strictRenderOptions(frozenInputs);
+  const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls, interiorRenderOptions);
+  assertStrictRenderBuffersUnchanged(frozenInputs, interiorRenderOptions);
 
   const proofVersion = newProofVersion();
   const proofUrl = await _upload(order.id, proofBuffer, proofArtifactPath(proofVersion));
+  await verifyUploadedArtifact({
+    role: 'proof', url: proofUrl, bytes: proofBuffer, orderId: order.id, proofVersion, namespace: sc1Namespace, reader: sc1Reader,
+  });
   const interiorUrl = await _upload(order.id, interiorBuffer, `interiors/${proofVersion}.pdf`);
+  await verifyUploadedArtifact({
+    role: 'interior', url: interiorUrl, bytes: interiorBuffer, orderId: order.id, proofVersion, namespace: sc1Namespace, reader: sc1Reader,
+  });
   const proofSourceFingerprint = proofRenderSourceFingerprint({ story, order: orderForBuild, imageUrls: allUrls });
   const interiorMd5 = md5Hex(interiorBuffer);
   const interiorPageCount = getPrintInteriorPageCount(story, order);
+  const proofArtifactBinding = buildProofArtifactBinding({
+    producer: 'rebuildPrintOrder',
+    proofVersion,
+    sourceFingerprint: proofSourceFingerprint,
+    namespace: sc1Namespace,
+    renderInputs: frozenInputs.slots,
+    proof: { url: proofUrl, bytes: proofBuffer },
+    interior: { url: interiorUrl, bytes: interiorBuffer, pageCount: interiorPageCount },
+  });
 
   const proofApprovalToken = crypto.randomBytes(24).toString('hex');
 
@@ -347,6 +382,12 @@ export async function rebuildPrintOrder(
     // dimensions were calculated against the wrong interior page count.
     printCoverArtifactUrl: null,
     printCoverMd5: null,
+    printCoverSha256: null,
+    // SC1: bind the rebuilt revision; stale approval digests and evidence clear.
+    proofArtifactBinding,
+    proofReviewedBindingDigest: null,
+    wholeBookApprovedBindingDigest: null,
+    printSubmissionEvidenceDigest: null,
     // Clear any existing print-job state. Safety check above already
     // refused if a real Lulu job was in flight, so these should be null
     // anyway — being explicit guards against future safety regressions.

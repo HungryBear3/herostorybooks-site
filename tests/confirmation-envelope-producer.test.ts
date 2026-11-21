@@ -637,6 +637,9 @@ interface NsScript {
   conflictAt?: readonly number[];
   /** Runs before the scripted result of every call; may drift the ambient env. */
   hook?: (op: AdapterOp, index: number, pathname: string) => void;
+  /** r4 S2 fresh-store seam: createIfAbsent stores at an ABSENT known path.
+   *  Absent or false: createIfAbsent refuses, exactly as before. */
+  createAllowed?: boolean;
 }
 
 let OVERRIDE_INSTALLED = false;
@@ -673,9 +676,21 @@ function nsOrderAdapter(script: NsScript) {
       call.result = cell ? versionOf(pathname, cell.n) : 'absent';
       return cell ? { body: cell.body, version: versionOf(pathname, cell.n) } : null;
     },
-    async createIfAbsent(pathname) {
-      counts.createIfAbsent += 1;
-      return refuse(enter('createIfAbsent', pathname));
+    async createIfAbsent(pathname, body) {
+      const call = enter('createIfAbsent', pathname);
+      const index = counts.createIfAbsent++;
+      // Default: creation is refused, exactly as before (no row creates).
+      if (script.createAllowed !== true || !known.has(pathname)) return refuse(call);
+      script.hook?.('createIfAbsent', index, pathname);
+      if (cells.has(pathname)) {
+        // The provable no-write the real adapters report for an existing record.
+        call.result = 'exists';
+        return { ok: false, reason: 'exists' };
+      }
+      cells.set(pathname, { body, n: 1 });
+      successfulWrites += 1;
+      call.result = 'created';
+      return { ok: true, version: versionOf(pathname, 1) };
     },
     async replaceIfVersion(pathname, body, expectedVersion) {
       const call = enter('replaceIfVersion', pathname);
@@ -3332,6 +3347,42 @@ test('NL-16: a missing order under an armed writer is blocked/order_not_found �
   assert.deepEqual(run.errors, [], 'no deferral and no provenance errorLog');
 });
 
+// Scope (review round 1): this is the PUBLIC-entry boundary. The record carries a
+// canonical confirmationEmailSentAt, so the delivery claimability fence answers
+// already_sent BEFORE the producer's decideSnapshotCommit/snapshottedCommit is
+// ever reached. It proves: unchanged legacy classification, and no write / no
+// provider call / no persisted null -> ACCEPTED through the real public entry.
+// It does NOT exercise the private snapshottedCommit guard. That the producer can
+// commit only SNAPSHOTTED (snapshottedCommit) or RECONCILIATION_REQUIRED
+// (holdCommit) is a property of its source, not of an invoked path here; the
+// writer-level refusal of persisted null -> ACCEPTED is proven separately and
+// causally by the record-boundary "HISTORY GIB S4" test on all four writers.
+test('HISTORY S4 public entry: a LEGACY_ACCEPTED record keeps its classification and is blocked already_sent with no write, no provider call and no persisted null -> ACCEPTED', async () => {
+  const { classifyLegacyConfirmationRecord, evaluateConfirmationEmailTransition } = await import('../src/lib/confirmation-email-state.ts');
+  const sentAt = '2026-10-15T12:10:00.000Z';
+  const order = paidOrder({ confirmationEmailSentAt: sentAt } as Partial<OrderRecord>);
+  // The pure model classification and decision are unchanged.
+  assert.equal(classifyLegacyConfirmationRecord(order, { t193AtMs: Date.parse(EPOCH) }), 'LEGACY_ACCEPTED');
+  const decision = evaluateConfirmationEmailTransition({ from: null, event: 'claim_acquired', actor: 'worker', legacyClass: 'LEGACY_ACCEPTED' });
+  assert.equal(decision.allowed, true);
+  assert.equal((decision as { to: string }).to, 'ACCEPTED');
+  assert.equal((decision as { permitsProviderCall: boolean }).permitsProviderCall, false);
+  // The real armed public delivery entry over the real orders.ts writers; the
+  // claimability fence stops it before the producer's snapshot stage.
+  const seed = { [recordPathIn(A)]: bodyOf(order), [recordPathIn(Z)]: bodyOf({ ...order, childName: 'Zora' } as OrderRecord) };
+  const run = await nbtDeliver({ seed });
+  assert.notEqual(run.outcome.status, 'sent');
+  assert.notEqual(run.outcome.status, 'snapshotted');
+  assertZeroMutations(run, seed, 'LEGACY_ACCEPTED');
+  assert.equal(run.adapter.successfulWrites(), 0, 'no order write at all');
+  assert.equal(run.transport.calls(), 0, 'zero provider calls');
+  assert.equal(run.store.calls.length, 0, 'no envelope object written');
+  const persisted = atA(run)!;
+  assert.equal(persisted.confirmationEmailState ?? null, null, 'persisted state stays null — never ACCEPTED');
+  assert.equal(persisted.confirmationEmailSentAt, sentAt, 'the receipt is untouched');
+  assert.equal(persisted.confirmationEmailEnvelopeRef ?? null, null);
+});
+
 // ══ §C — Configuration at run time (through delivery) ══════════════════════
 
 test('CF-9: VERCEL=1 with a valid armed configuration disarms to the bound legacy continuation, equal to the golden', async () => {
@@ -3602,6 +3653,13 @@ test('shipping: canonical snapshot CAS refuses quote/refund drift and frozen con
   const { dispatchFrozenConfirmationRequest, decorateOrderConfirmationEmail } = await import('../src/lib/order-email.ts');
   for (const mode of ['same', 'terms', 'refund'] as const) {
     const orders = syntheticOrderBlob();
+    // Root cause of the 'order_not_found' regression: the support fixture is a
+    // symlink resolved at its physical path, so ITS `../../src/lib/orders.ts`
+    // is a different module instance from this candidate's orders module. Its
+    // override never reached the candidate's delivery/bound reads, which fell
+    // through to the empty local store. Install the SAME synthetic adapter
+    // (same `files` map, same exact bytes) on the candidate module as well.
+    __setOrderStoreAdapterFactoryForTests(() => orders.adapter);
     try { await withLuluEnv(async () => {
       const order = await presentationOrder(orders, ORDER_ID);
       const path_ = `orders/${ORDER_ID}.json`;
@@ -3613,6 +3671,7 @@ test('shipping: canonical snapshot CAS refuses quote/refund drift and frozen con
         orders.files.set(path_, { body: JSON.stringify(current), version: cell.version + 1 });
       } });
       const sent: unknown[] = [];
+      const diagnostics: string[] = [];
       const oldKey = process.env.HSB_RESEND_API_KEY;
       process.env.HSB_RESEND_API_KEY = 'synthetic';
       try { await withAmbient({}, async () => {
@@ -3620,11 +3679,23 @@ test('shipping: canonical snapshot CAS refuses quote/refund drift and frozen con
           envelopeWriter: { env: writerEnv(undefined, { HSB_CONFIRMATION_FROZEN_DISPATCH: 'true' }), storeIo: store.io as never },
           frozenDispatch: { transport: { ready: () => true, send: (request: any, key: string) => dispatchFrozenConfirmationRequest(request, key, {
             createClient: () => ({ emails: { send: async (payload: unknown, options: unknown) => { sent.push([payload, options]); return { data: { id: 'synthetic-message' }, error: null }; } } }) as never,
-          }) } }, log() {}, errorLog() {},
+          }) } }, log(line: string) { diagnostics.push(line); }, errorLog(line: string) { diagnostics.push(line); },
         };
         const result = await deliverOrderConfirmationEmail(ORDER_ID, deps);
         if (mode === 'same') {
-          assert.equal(result.status, 'sent', JSON.stringify(result));
+          // Diagnostics only: the record paths present and the delivery log
+          // lines (codes/ids, no request bytes) name a failure precisely.
+          let probe: unknown = null;
+          if (result.status !== 'sent') {
+            const ordersModule = await import('../src/lib/orders.ts');
+            const bound = ordersModule.bindOrderNamespace('');
+            probe = bound.ok
+              ? await ordersModule.readOrderVersionedInNamespace(bound.binding, ORDER_ID).then(
+                (r) => ({ found: r.found !== null, provenance: r.provenance, state: r.found?.order.confirmationEmailState ?? null }),
+                (error: unknown) => ({ error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }))
+              : bound;
+          }
+          assert.equal(result.status, 'sent', JSON.stringify({ result, paths: [...orders.files.keys()], diagnostics, probe }));
           const envelope = putEnvelope(store);
           assert.deepEqual(sent, [[envelope.request, { idempotencyKey: envelope.idempotencyKey }]]);
           const expected = decorateOrderConfirmationEmail(buildOrderConfirmationEmail(order), order);
@@ -3640,6 +3711,362 @@ test('shipping: canonical snapshot CAS refuses quote/refund drift and frozen con
       }); } finally { if (oldKey === undefined) delete process.env.HSB_RESEND_API_KEY; else process.env.HSB_RESEND_API_KEY = oldKey; }
     }); } finally { orders.close(); }
   }
+});
+
+// ── S2 (r4): resolveConfirmationFenceOrderIo over the private bound order I/O ─
+//
+// Looked up through a namespace import so a missing export is a runtime
+// assertion failure, not an invalid named import.
+
+type S2Result =
+  | { ok: true; namespace: string; orderIo: Record<string, (...args: any[]) => any> }
+  | { ok: false; reason: string };
+
+async function s2Module(): Promise<Record<string, unknown>> {
+  return (await import('../src/lib/confirmation-envelope-producer.ts')) as unknown as Record<string, unknown>;
+}
+
+async function s2Resolver(): Promise<(env: NodeJS.ProcessEnv, injected?: unknown) => S2Result> {
+  const fn = (await s2Module()).resolveConfirmationFenceOrderIo;
+  assert.equal(typeof fn, 'function', 'S2: resolveConfirmationFenceOrderIo must be exported by the producer');
+  return fn as (env: NodeJS.ProcessEnv, injected?: unknown) => S2Result;
+}
+
+/** A scripted raw NBT pair: honest provenance, every call recorded. */
+function s2RawIo(order: OrderRecord, calls: Array<{ op: string; opts?: Record<string, unknown> }>, provenanceNamespace?: string) {
+  const prov = (binding: OrderNamespaceBinding, id: string, outcome: string, committed: boolean) => {
+    const recordPath = orderRecordPathInNamespace(binding, id);
+    return {
+      namespace: provenanceNamespace ?? (binding as unknown as { namespace: string }).namespace,
+      recordPath, readPaths: [recordPath], commitPaths: committed ? [recordPath] : [], attempts: 1, outcome,
+    };
+  };
+  return {
+    read: async (binding: OrderNamespaceBinding, id: string) => {
+      calls.push({ op: 'read' });
+      return { found: { order, version: 'v1' }, provenance: prov(binding, id, 'read', false) };
+    },
+    transact: async (binding: OrderNamespaceBinding, id: string, mutate: (o: OrderRecord) => any, opts: Record<string, any>) => {
+      calls.push({ op: 'transact', opts });
+      const outcome = await mutate(order);
+      if ('abort' in outcome) return { status: 'aborted', result: outcome.abort, provenance: prov(binding, id, 'aborted', false) };
+      if (opts.beforeCommit && opts.beforeCommit() !== true) return { status: 'commit_refused', provenance: prov(binding, id, 'commit_refused', false) };
+      return { status: 'committed', result: outcome.result, provenance: prov(binding, id, 'committed', true) };
+    },
+  };
+}
+
+const S2_ORDER_IO_MEMBERS = ['beforeTransport', 'classifyFault', 'guardedTransact', 'postTransportTransact', 'read', 'snapshotTransact'];
+
+test('S2: resolveConfirmationFenceOrderIo is exported; the private bound-I/O constructor is not', async () => {
+  const mod = await s2Module();
+  await s2Resolver();
+  assert.equal('createBoundOrderIo' in mod, false, 'the private constructor stays private');
+  assert.equal(typeof mod.resolveConfirmationEnvelopeWriter, 'function', 'the writer resolver is still exported');
+});
+
+test('S2: armed result is frozen, carries only the namespace and the six bound members, and reads through them', async () => {
+  const resolve = await s2Resolver();
+  const order = paidOrder();
+  const calls: Array<{ op: string; opts?: Record<string, unknown> }> = [];
+  await withAmbient({}, async () => {
+    const r = resolve({} as NodeJS.ProcessEnv, s2RawIo(order, calls));
+    assert.equal(r.ok, true);
+    assert.ok(Object.isFrozen(r));
+    assert.deepEqual(Object.keys(r).sort(), ['namespace', 'ok', 'orderIo'], 'no binding or raw I/O escapes');
+    const ok = r as Extract<S2Result, { ok: true }>;
+    assert.equal(ok.namespace, '');
+    assert.ok(Object.isFrozen(ok.orderIo));
+    assert.deepEqual(Object.keys(ok.orderIo).sort(), S2_ORDER_IO_MEMBERS);
+    assert.deepEqual(await ok.orderIo.read(ORDER_ID), order);
+    assert.equal(ok.orderIo.beforeTransport(), null);
+  });
+  assert.deepEqual(calls.map((c) => c.op), ['read']);
+});
+
+test('S2: guarded claim passes the CK-G guard; the post-transport transaction stays unguarded', async () => {
+  const resolve = await s2Resolver();
+  const calls: Array<{ op: string; opts?: Record<string, unknown> }> = [];
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const r = resolve({ HSB_BLOB_NAMESPACE: A } as unknown as NodeJS.ProcessEnv, s2RawIo(paidOrder(), calls)) as Extract<S2Result, { ok: true }>;
+    assert.equal(r.namespace, A);
+    const commit = (o: OrderRecord) => ({ commit: o, result: 'done' });
+    assert.equal(await r.orderIo.guardedTransact(ORDER_ID, commit, { notFound: () => 'nf' }), 'done');
+    assert.equal(await r.orderIo.postTransportTransact(ORDER_ID, commit, { notFound: () => 'nf' }), 'done');
+  });
+  assert.equal(typeof calls[0].opts?.beforeCommit, 'function', 'the claim is guarded');
+  assert.equal('beforeCommit' in (calls[1].opts ?? {}), false, 'the post-transport commit is unguarded');
+});
+
+test('S2: context drift after binding refuses the guarded write and transport, never the post-transport commit', async () => {
+  const resolve = await s2Resolver();
+  const mod = await s2Module();
+  const calls: Array<{ op: string; opts?: Record<string, unknown> }> = [];
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const r = resolve({ HSB_BLOB_NAMESPACE: A } as unknown as NodeJS.ProcessEnv, s2RawIo(paidOrder(), calls)) as Extract<S2Result, { ok: true }>;
+    setAmbient({ HSB_BLOB_NAMESPACE: Z });
+    const commit = (o: OrderRecord) => ({ commit: o, result: 'done' });
+    await assert.rejects(
+      r.orderIo.guardedTransact(ORDER_ID, commit, { notFound: () => 'nf' }),
+      (error: unknown) => error instanceof (mod.ConfirmationOrderNamespaceError as new (...a: any[]) => Error)
+        && (error as unknown as { reason: string }).reason === 'namespace_drift',
+    );
+    assert.equal(r.orderIo.beforeTransport(), 'namespace_drift');
+    assert.equal(await r.orderIo.postTransportTransact(ORDER_ID, commit, { notFound: () => 'nf' }), 'done');
+    assert.equal(r.orderIo.classifyFault(new (mod.ConfirmationOrderNamespaceError as new (r: string) => Error)('namespace_drift')), 'namespace_drift');
+  });
+});
+
+test('S2: a raw result whose provenance names another namespace is refused', async () => {
+  const resolve = await s2Resolver();
+  const calls: Array<{ op: string; opts?: Record<string, unknown> }> = [];
+  await withAmbient({}, async () => {
+    const r = resolve({} as NodeJS.ProcessEnv, s2RawIo(paidOrder(), calls, Z)) as Extract<S2Result, { ok: true }>;
+    await assert.rejects(r.orderIo.read(ORDER_ID), (error: unknown) => (error as { reason?: string }).reason === 'transaction_provenance_mismatch');
+  });
+});
+
+test('S2: namespace refusals happen before any binding or order read, and never fall back', async () => {
+  const resolve = await s2Resolver();
+  const calls: Array<{ op: string; opts?: Record<string, unknown> }> = [];
+  await withAmbient({}, async () => {
+    assert.deepEqual(resolve({ HSB_BLOB_NAMESPACE: 'a/b' } as unknown as NodeJS.ProcessEnv, s2RawIo(paidOrder(), calls)), { ok: false, reason: 'namespace_invalid' });
+    assert.deepEqual(resolve({ HSB_BLOB_NAMESPACE: A } as unknown as NodeJS.ProcessEnv, s2RawIo(paidOrder(), calls)), { ok: false, reason: 'namespace_disagreement' });
+  });
+  await withAmbient({ HSB_BLOB_NAMESPACE: 'a/b' }, async () => {
+    // An unresolvable ambient namespace cannot be proven equal.
+    assert.deepEqual(resolve({} as NodeJS.ProcessEnv, s2RawIo(paidOrder(), calls)), { ok: false, reason: 'namespace_disagreement' });
+  });
+  assert.deepEqual(calls, [], 'no raw order I/O on a refusal');
+});
+
+test('S2: independent of the writer flag; the writer resolver is unchanged', async () => {
+  const resolve = await s2Resolver();
+  const mod = await s2Module();
+  await withAmbient({}, async () => {
+    for (const writer of [undefined, 'false', 'true']) {
+      const env = (writer === undefined ? {} : { HSB_CONFIRMATION_ENVELOPE_WRITER: writer }) as NodeJS.ProcessEnv;
+      assert.equal(resolve(env).ok, true, `writer=${String(writer)}`);
+    }
+    const writerGate = (mod.resolveConfirmationEnvelopeWriter as (d: unknown) => { kind: string })({ env: {} as NodeJS.ProcessEnv });
+    assert.equal(writerGate.kind, 'off', 'control: the writer gate stays off without its own flag');
+    // The default raw pair (real NBT) is used when none is injected.
+    const real = resolve({} as NodeJS.ProcessEnv);
+    assert.equal(real.ok, true);
+  });
+});
+
+// ── S2 (r4) physical: the DEFAULT fence order I/O over the real NBT ─────────
+//
+// No injected raw pair: resolveConfirmationFenceOrderIo(env) composes its
+// default, the real readOrderVersionedInNamespace / withOrderTransactionInNamespace
+// (and real CAS, history comparator and guard). Only storage is faked, through
+// the real __setOrderStoreAdapterFactoryForTests singleton via nsOrderAdapter.
+// The fresh, empty-history order is CREATED by the real exported
+// persistNewOrder on an empty A record path (Z holds a different record):
+// nsOrderAdapter's opt-in creation seam (`createAllowed`) stores the exact body
+// persistNewOrder hands to createIfAbsent. No record is raw-seeded at A and no
+// CAS rewrite fabricates its history. Without `createAllowed` the adapter still
+// refuses createIfAbsent, exactly as before.
+
+const s2Shape = (calls: readonly AdapterCall[]) => calls.map((c) => `${c.op}:${c.path}`);
+const S2_READ_A = () => `readVersioned:${recordPathIn(A)}`;
+const S2_REPLACE_A = () => `replaceIfVersion:${recordPathIn(A)}`;
+
+/** Must run inside withAmbient({ HSB_BLOB_NAMESPACE: A }), which resets the adapter seam. */
+async function s2PhysicalFixture(opts: { seedA?: boolean; script?: Omit<NsScript, 'seed'> } = {}) {
+  const seedA = opts.seedA ?? true;
+  const order = paidOrder();
+  // A is EMPTY in both variants; only Z is seeded.
+  const seed: Record<string, string> = { [recordPathIn(Z)]: bodyOf({ ...order, childName: 'Zora' } as OrderRecord) };
+  const zBody = seed[recordPathIn(Z)];
+  const adapter = nsOrderAdapter({ seed, createAllowed: seedA, ...opts.script });
+  assert.equal(adapter.recordAt(recordPathIn(A)), null, 'the physical A record path starts empty');
+  if (seedA) {
+    const { persistNewOrder } = await import('../src/lib/orders.ts');
+    const fresh = { ...order, internalDispositionNote: 's2-fresh' } as OrderRecord;
+    await persistNewOrder(fresh);
+    // Creation witnesses: exactly one successful createIfAbsent, at A, no
+    // CAS rewrite, nothing at Z, and the created record is the fresh order.
+    const creates = adapter.calls.filter((c) => c.op === 'createIfAbsent');
+    assert.deepEqual(creates.map((c) => `${c.path}:${c.result}`), [`${recordPathIn(A)}:created`], 'one real creation at A');
+    assert.equal(adapter.calls.filter((c) => c.op === 'replaceIfVersion').length, 0, 'no CAS rewrite on a fresh store');
+    assert.deepEqual(adapter.nonPathCalls(recordPathIn(A)), [], 'every creation-path call at A');
+    assert.equal(adapter.successfulWrites(), 1);
+    assert.equal(adapter.bodyAt(recordPathIn(Z)), zBody, 'Z untouched by creation');
+    const created = adapter.recordAt(recordPathIn(A))!;
+    assert.equal(created.id, ORDER_ID);
+    assert.equal(created.internalDispositionNote, 's2-fresh');
+    for (const key of ['confirmationEmailState', 'confirmationEmailDispatchLedger', 'confirmationEmailRequestBinding', 'confirmationEmailAttemptId']) {
+      assert.equal((created as unknown as Record<string, unknown>)[key] ?? null, null, `fresh order carries no ${key}`);
+    }
+  }
+  const resolve = await s2Resolver();
+  // DEFAULT composition: no injected raw order I/O.
+  const r = resolve({ HSB_BLOB_NAMESPACE: A } as unknown as NodeJS.ProcessEnv);
+  assert.equal(r.ok, true);
+  const ok = r as Extract<S2Result, { ok: true }>;
+  assert.equal(ok.namespace, A);
+  return { adapter, orderIo: ok.orderIo, zBody, mark: () => adapter.calls.length };
+}
+
+/** An ordinary non-history commit; optionally drifts the ambient namespace inside the callback. */
+const s2Commit = (note: string, ran: { n: number }, drift = false) => (o: OrderRecord) => {
+  ran.n += 1;
+  if (drift) setAmbient({ HSB_BLOB_NAMESPACE: Z });
+  return { commit: { ...o, internalDispositionNote: note } as OrderRecord, result: note };
+};
+
+test('S2 physical fixture: persistNewOrder creates only on an empty path; an existing record is a provable no-write; the default adapter still refuses creation', async () => {
+  const { persistNewOrder } = await import('../src/lib/orders.ts');
+  // (a) Existing record at A: creation reports `exists`, throws, and the stored bytes are unchanged.
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const existing = paidOrder({ internalDispositionNote: 'existing' } as Partial<OrderRecord>);
+    const seed = seedAZ(existing);
+    const adapter = nsOrderAdapter({ seed, createAllowed: true });
+    await assert.rejects(() => persistNewOrder({ ...existing, internalDispositionNote: 'overwrite-attempt' } as OrderRecord));
+    assert.deepEqual(adapter.calls.filter((c) => c.op === 'createIfAbsent').map((c) => c.result), ['exists']);
+    assert.equal(adapter.bodyAt(recordPathIn(A)), seed[recordPathIn(A)], 'the existing record is untouched');
+    assert.equal(adapter.successfulWrites(), 0);
+  });
+  // (b) Without the opt-in seam, creation stays refused (unscripted), with zero writes.
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const adapter = nsOrderAdapter({ seed: {} });
+    const before = UNSCRIPTED_TOTAL;
+    await assert.rejects(() => persistNewOrder(paidOrder()));
+    assert.equal(UNSCRIPTED_TOTAL, before + 1, 'the refusing default was exercised');
+    UNSCRIPTED_TOTAL = before; // an expected refusal, not an unscripted leak
+    assert.equal(adapter.successfulWrites(), 0);
+    assert.equal(adapter.recordAt(recordPathIn(A)), null);
+  });
+});
+
+async function s2NamespaceErrorClass(): Promise<new (...a: any[]) => Error> {
+  return (await s2Module()).ConfirmationOrderNamespaceError as new (...a: any[]) => Error;
+}
+
+test('S2 physical: DEFAULT resolver read uses the real bound read — one adapter readVersioned at A, Z untouched', async () => {
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const f = await s2PhysicalFixture();
+    const m = f.mark();
+    const read = await f.orderIo.read(ORDER_ID);
+    assert.deepEqual(read, f.adapter.recordAt(recordPathIn(A)));
+    assert.equal(read.internalDispositionNote, 's2-fresh');
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A()]);
+    assert.equal(f.adapter.bodyAt(recordPathIn(Z)), f.zBody);
+    assert.equal(f.adapter.zCalls(), 0);
+    assert.ok(f.adapter.factoryCalls() >= 2, 'the real NBT resolved the storage override');
+    assert.equal(f.orderIo.beforeTransport(), null);
+  });
+});
+
+test('S2 physical: DEFAULT resolver read of an order absent at A is null after one real read; nothing written', async () => {
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const f = await s2PhysicalFixture({ seedA: false });
+    assert.equal(await f.orderIo.read(ORDER_ID), null);
+    assert.deepEqual(s2Shape(f.adapter.calls), [S2_READ_A()]);
+    assert.equal(f.adapter.successfulWrites(), 0);
+    assert.equal(f.adapter.bodyAt(recordPathIn(Z)), f.zBody);
+  });
+});
+
+test('S2 physical: guardedTransact commits at A under agreement; callback-time drift is refused before replaceIfVersion', async () => {
+  const ErrorClass = await s2NamespaceErrorClass();
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const f = await s2PhysicalFixture();
+    const ran = { n: 0 };
+    let m = f.mark();
+    assert.equal(await f.orderIo.guardedTransact(ORDER_ID, s2Commit('s2-guarded', ran), { notFound: () => 'nf' }), 's2-guarded');
+    assert.equal(ran.n, 1);
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A(), S2_REPLACE_A()], 'control: one real read and one real replace at A');
+    assert.equal(f.adapter.recordAt(recordPathIn(A))!.internalDispositionNote, 's2-guarded');
+    assert.equal(f.adapter.successfulWrites(), 2, 'persistOrder + guarded control');
+    const before = f.adapter.bodyAt(recordPathIn(A));
+    m = f.mark();
+    let caught: unknown;
+    await assert.rejects(
+      f.orderIo.guardedTransact(ORDER_ID, s2Commit('s2-guarded-drift', ran, true), { notFound: () => 'nf' }),
+      (error: unknown) => {
+        caught = error;
+        return error instanceof ErrorClass && (error as unknown as { reason: string }).reason === 'namespace_drift';
+      },
+    );
+    assert.equal(ran.n, 2, 'the callback actually ran');
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A()], 'no replaceIfVersion after the guard refused');
+    assert.equal(f.adapter.successfulWrites(), 2, 'zero adapter writes on refusal');
+    assert.equal(f.adapter.bodyAt(recordPathIn(A)), before, 'durable A bytes unchanged');
+    assert.equal(f.adapter.bodyAt(recordPathIn(Z)), f.zBody);
+    assert.equal(f.adapter.zCalls(), 0);
+    assert.equal(f.orderIo.beforeTransport(), 'namespace_drift');
+    assert.equal(f.orderIo.classifyFault(caught), 'namespace_drift');
+    assert.equal(f.orderIo.classifyFault(new Error('other')), null);
+  });
+});
+
+test('S2 physical: snapshotTransact commits at A under agreement; callback-time drift is refused before replaceIfVersion', async () => {
+  const ErrorClass = await s2NamespaceErrorClass();
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const f = await s2PhysicalFixture();
+    const ran = { n: 0 };
+    let m = f.mark();
+    assert.equal(await f.orderIo.snapshotTransact(ORDER_ID, s2Commit('s2-snapshot', ran)), 's2-snapshot');
+    assert.equal(ran.n, 1);
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A(), S2_REPLACE_A()]);
+    assert.equal(f.adapter.recordAt(recordPathIn(A))!.internalDispositionNote, 's2-snapshot');
+    const writes = f.adapter.successfulWrites();
+    const before = f.adapter.bodyAt(recordPathIn(A));
+    m = f.mark();
+    await assert.rejects(
+      f.orderIo.snapshotTransact(ORDER_ID, s2Commit('s2-snapshot-drift', ran, true)),
+      (error: unknown) => error instanceof ErrorClass && (error as unknown as { reason: string }).reason === 'namespace_drift',
+    );
+    assert.equal(ran.n, 2, 'the callback actually ran');
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A()]);
+    assert.equal(f.adapter.successfulWrites(), writes);
+    assert.equal(f.adapter.bodyAt(recordPathIn(A)), before);
+    assert.equal(f.adapter.bodyAt(recordPathIn(Z)), f.zBody);
+    assert.equal(f.adapter.zCalls(), 0);
+  });
+});
+
+test('S2 physical: postTransportTransact stays unguarded — it commits at the bound A path after and during drift', async () => {
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    const f = await s2PhysicalFixture();
+    const ran = { n: 0 };
+    let m = f.mark();
+    assert.equal(await f.orderIo.postTransportTransact(ORDER_ID, s2Commit('s2-post', ran), { notFound: () => 'nf' }), 's2-post');
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A(), S2_REPLACE_A()], 'control under agreement');
+    setAmbient({ HSB_BLOB_NAMESPACE: Z });
+    assert.equal(f.orderIo.beforeTransport(), 'namespace_drift');
+    m = f.mark();
+    assert.equal(await f.orderIo.postTransportTransact(ORDER_ID, s2Commit('s2-post-after-drift', ran), { notFound: () => 'nf' }), 's2-post-after-drift');
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A(), S2_REPLACE_A()], 'still the bound A path');
+    m = f.mark();
+    assert.equal(await f.orderIo.postTransportTransact(ORDER_ID, s2Commit('s2-post-in-callback', ran, true), { notFound: () => 'nf' }), 's2-post-in-callback');
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A(), S2_REPLACE_A()]);
+    assert.equal(ran.n, 3);
+    assert.equal(f.adapter.recordAt(recordPathIn(A))!.internalDispositionNote, 's2-post-in-callback');
+    assert.equal(f.adapter.successfulWrites(), 4, 'persistOrder + three post-transport commits');
+    assert.equal(f.adapter.bodyAt(recordPathIn(Z)), f.zBody);
+    assert.equal(f.adapter.zCalls(), 0);
+  });
+});
+
+test('S2 physical: a lost real CAS is retried by the real NBT on a fresh read and lands once at A', async () => {
+  await withAmbient({ HSB_BLOB_NAMESPACE: A }, async () => {
+    // The fixture CREATES the order (createIfAbsent), so replaceIfVersion index 0
+    // is the first bound commit; it loses. Writes: the creation + the retried commit.
+    const f = await s2PhysicalFixture({ script: { conflictAt: [0] } });
+    const ran = { n: 0 };
+    const m = f.mark();
+    assert.equal(await f.orderIo.guardedTransact(ORDER_ID, s2Commit('s2-retried', ran), { notFound: () => 'nf' }), 's2-retried');
+    assert.equal(ran.n, 2, 'the decision was recomputed on the fresh read');
+    assert.deepEqual(s2Shape(f.adapter.calls.slice(m)), [S2_READ_A(), S2_REPLACE_A(), S2_READ_A(), S2_REPLACE_A()]);
+    assert.deepEqual(f.adapter.calls.slice(m).filter((c) => c.op === 'replaceIfVersion').map((c) => c.result), ['version_conflict', 'ok']);
+    assert.equal(f.adapter.successfulWrites(), 2);
+    assert.equal(f.adapter.recordAt(recordPathIn(A))!.internalDispositionNote, 's2-retried');
+    assert.equal(f.adapter.bodyAt(recordPathIn(Z)), f.zBody);
+  });
 });
 
 // ── File-end isolation evidence (ISO-1, ISO-4, ISO-8, ISO-9, SN-6, OR-17) ───

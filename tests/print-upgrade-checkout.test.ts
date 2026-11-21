@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { checkoutIntakeOrderContractDigest, createOrderRecord, getOrder, persistOrder, type OrderRecord } from '../src/lib/orders.ts';
+import { checkoutIntakeOrderContractDigest, createOrderRecord, getOrder, persistOrder, withOrderTransaction, type OrderRecord } from '../src/lib/orders.ts';
 import { finalizationFingerprint } from '../src/lib/checkout-intake.ts';
 import { prepareCustomerPrintUpgradeOffer } from '../src/lib/print-upgrade-offer.ts';
 import { quotePrintUpgradeAtCost, type PrintCostQuoteProvider } from '../src/lib/print-upgrade-quote.ts';
@@ -670,8 +670,12 @@ test('a changed native proof revision invalidates an open offer before quoting',
   await persistOrder(makePaidDigitalOrder({ proofVersion: 'v1', proofReviewedVersion: 'v1', proofApprovedAt: NOW }));
   const prepared = await prepareCustomerPrintUpgradeOffer(ORDER_ID, { approvedSourceSha256: APPROVED_SHA, approvedSourcePageCount: 25, now: NOW });
   assert.ok(prepared.ok);
-  const order = (await getOrder(ORDER_ID))!;
-  await persistOrder({ ...order, proofVersion: 'v2', proofReviewedVersion: null, proofApprovedAt: null });
+  // SC1: a whole-record persistOrder may not move the proof group, so the new
+  // native revision is published through the conditional transaction seam.
+  await withOrderTransaction<null>(ORDER_ID, (current) => ({
+    commit: { ...current, proofVersion: 'v2', proofReviewedVersion: null, proofApprovedAt: null },
+    result: null,
+  }), { notFound: () => null });
   const quoted = await quotePrintUpgradeAtCost(ORDER_ID, { token: prepared.token, shippingAddress: ADDRESS }, { provider, now: NOW });
   assert.deepEqual(quoted, { ok: false, reason: 'offer_revoked' });
 }));

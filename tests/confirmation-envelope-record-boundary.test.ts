@@ -590,13 +590,16 @@ test('B2: the boundary is callable on its own and is exported for the record', (
     OrderPersistenceError,
   );
   // Each of the three writers calls it by name, so removing one is visible here
-  // as well as in the behavioural tests above.
+  // as well as in the behavioural tests above. History foundation: W3 now
+  // calls it once BEFORE its own preimage read (so an inline envelope still
+  // costs zero store calls) and once more in the private preimage variant it
+  // delegates to, immediately before the scrub — four exact call sites.
   assert.equal(
     (ORDERS_SOURCE.match(/assertNoConfirmationRequestBytes\(order\)/g) ?? []).length,
-    3,
-    'all three write paths must call the boundary on the raw record',
+    4,
+    'all three write paths (and the W3 private variant) must call the boundary on the raw record',
   );
-  for (const fn of ['persistOrderUnsafe', 'persistNewOrder', 'commitOrderConditional']) {
+  for (const fn of ['persistOrderUnsafe', 'persistNewOrder', 'commitOrderConditional', 'commitOrderConditionalWithPreimage']) {
     const start = ORDERS_SOURCE.indexOf(`function ${fn}(`);
     assert.ok(start > 0, `${fn} must exist`);
     const body = ORDERS_SOURCE.slice(start, start + 2000);
@@ -771,9 +774,11 @@ test('B6: no canary ever reaches the serialized store body, on any write path', 
   // and a body that carries request bytes is the failure mode being excluded.
   const bodies: string[] = [];
   await localStore(async () => {
+    // History foundation: W3 reads its own preimage, so the store must really
+    // hold the created record at 'v1' for the direct commit to proceed.
     const adapter: OrderStoreAdapter = {
       kind: 'body-canary',
-      async readVersioned() { return null; },
+      async readVersioned() { return bodies.length > 0 ? { body: bodies[bodies.length - 1], version: 'v1' } : null; },
       async createIfAbsent(_pathname, body) { bodies.push(body); return { ok: true, version: 'v1' }; },
       async replaceIfVersion(_pathname, body) { bodies.push(body); return { ok: true, version: 'v2' }; },
     };
@@ -785,7 +790,20 @@ test('B6: no canary ever reaches the serialized store body, on any write path', 
       confirmationEmailIdempotencyKey: CANARY.idempotencyKey,
     } as Partial<OrderRecord>);
 
-    await persistNewOrder(clean);
+    // History foundation (R7): `confirmationEmailFrom` and the idempotency key
+    // are write-once history scalars, so a CREATE carrying them is refused as a
+    // proven no-write — with no body handed to the store and no leak.
+    let refused: unknown;
+    try { await persistNewOrder(clean); } catch (error) { refused = error; }
+    assert.ok(refused instanceof OrderPersistenceError, 'R7: a create carrying history scalars is refused');
+    assert.match((refused as Error).message, /confirmation_history:R7:confirmationEmailFrom/);
+    assertNoRequestCanaries((refused as Error).message, 'the R7 refusal message');
+    assert.equal(bodies.length, 0, 'the refused create handed the store nothing');
+
+    // Positive: the same record with empty history is created, then the
+    // history scalars arrive by a CAS update (R1 null -> value is permitted).
+    const emptyHistory = baseOrder(ORDER_ID, { confirmationEmailEnvelopeRef: validRef() } as Partial<OrderRecord>);
+    await persistNewOrder(emptyHistory);
     await commitOrderConditional(clean, 'v1');
     assert.equal(bodies.length, 2, 'both adapter paths must have been exercised');
 
@@ -797,10 +815,12 @@ test('B6: no canary ever reaches the serialized store body, on any write path', 
       // record having been emptied.
       assert.ok(body.includes(DIGEST), 'the ref must be in the body');
       assert.ok(body.includes('"storageKind": "private_blob"'));
-      // The idempotency key and sender are pre-existing accepted record fields;
-      // they are not A3-3 additions and are deliberately still stored.
-      assert.ok(body.includes(CANARY.idempotencyKey));
     }
+    // The idempotency key and sender are pre-existing accepted record fields;
+    // they are not A3-3 additions and are deliberately still stored — by the
+    // CAS update, since a create may not carry them.
+    assert.ok(bodies[1].includes(CANARY.idempotencyKey));
+    assert.ok(bodies[1].includes(CANARY.sender));
   });
   // persistOrder's body was asserted from disk in B5.
 });
@@ -1064,12 +1084,18 @@ function prototypeToJsonRef(): ConfirmationEmailEnvelopeRefV1 {
 }
 
 /** An adapter that captures every body handed to the store. */
-function capturingAdapter(): OrderStoreAdapter & { readonly bodies: string[] } {
+/**
+ * History foundation: `seed` is a REAL stored preimage `{ body, version }`.
+ * W3 (direct commitOrderConditional) reads it and proceeds only when the
+ * version matches; W1 with no seed takes the create branch. No null-preimage
+ * shortcut: a matching body/version is the only way to reach the CAS.
+ */
+function capturingAdapter(seed: { body: string; version: string } | null = null): OrderStoreAdapter & { readonly bodies: string[] } {
   const bodies: string[] = [];
   return {
     kind: 'r3-capturing',
     bodies,
-    async readVersioned() { return null; },
+    async readVersioned() { return seed; },
     async createIfAbsent(_pathname, body) { bodies.push(body); return { ok: true, version: 'v1' }; },
     async replaceIfVersion(_pathname, body) { bodies.push(body); return { ok: true, version: 'v2' }; },
   };
@@ -1114,8 +1140,14 @@ async function writeThrough(
   pathName: WritePath,
   order: OrderRecord,
 ): Promise<{ bodies: string[]; error: unknown; result: unknown }> {
-  return localStore(async (dir) => {
-    const adapter = capturingAdapter();
+  return localStore(async () => {
+    // W3 needs its own matching preimage read: a history-free stored record
+    // for the same id at exactly 'v-expected'. W1 now routes through the
+    // adapter (create branch), so all three paths are captured the same way.
+    const seed = pathName === 'commitOrderConditional'
+      ? { body: JSON.stringify(baseOrder(order.id), null, 2), version: 'v-expected' }
+      : null;
+    const adapter = capturingAdapter(seed);
     __setOrderStoreAdapterFactoryForTests(() => adapter);
     let error: unknown;
     let result: unknown;
@@ -1126,10 +1158,7 @@ async function writeThrough(
     } catch (caught) {
       error = caught;
     }
-    const bodies = pathName === 'persistOrder'
-      ? storedFiles(dir).map((name) => readFileSync(path.join(dir, name), 'utf8'))
-      : [...adapter.bodies];
-    return { bodies, error, result };
+    return { bodies: [...adapter.bodies], error, result };
   });
 }
 
@@ -1686,3 +1715,914 @@ test('B10/NBT: plain data that is not an Object literal is still accepted and ro
     assert.equal(JSON.stringify(stored), expectedBytes, `the bound writer must keep ${label} byte-identical`);
   }
 });
+
+// ── HISTORY-RED: confirmation history enforcement (R1-R8, W1-W3, P-50..P-58) ──
+// RED-only. Uses current real exports; no new named imports. Refusal is
+// asserted behaviourally (throw + zero writes + unchanged stored bytes) FIRST.
+
+const HISTORY_SENT = '2026-09-26T11:00:00.000Z';
+
+/** Seeded preimage carrying protected confirmation history (synthetic). */
+function historyOrder(overrides: Record<string, unknown> = {}): OrderRecord {
+  return baseOrder(ORDER_ID, {
+    confirmationEmailState: 'ACCEPTED',
+    confirmationEmailSentAt: HISTORY_SENT,
+    confirmationEmailAcceptedAt: HISTORY_SENT,
+    confirmationEmailProviderMessageId: 'msg-synthetic-1',
+    confirmationEmailFirstDispatchIntentAt: '2026-09-26T10:59:00.000Z',
+    confirmationEmailRequestBinding: { bindingVersion: 1, digest: DIGEST },
+    confirmationEmailDispatchLedger: [{ kind: 'intent', key: 'k1', at: '2026-09-26T10:59:00.000Z' }],
+    auditEvents: [{ type: 'confirmation_reconciled', at: HISTORY_SENT }],
+    ...overrides,
+  } as Partial<OrderRecord>);
+}
+
+interface SeededAdapter extends OrderStoreAdapter {
+  body: string | null;
+  version: string;
+  readonly reads: string[];
+  readonly mutations: string[];
+}
+
+/** One stored record; reads and mutating calls counted separately. */
+function seededAdapter(seed: OrderRecord | null, version = 'v1', rawBody?: string): SeededAdapter {
+  const adapter: SeededAdapter = {
+    kind: 'history-seeded',
+    body: rawBody ?? (seed ? JSON.stringify(seed, null, 2) : null),
+    version,
+    reads: [],
+    mutations: [],
+    async readVersioned(pathname) {
+      adapter.reads.push(pathname);
+      return adapter.body === null ? null : { body: adapter.body, version: adapter.version };
+    },
+    async createIfAbsent(pathname, body) {
+      adapter.mutations.push(`create:${pathname}`);
+      if (adapter.body !== null) return { ok: false } as never;
+      adapter.body = body; adapter.version = 'v-created';
+      return { ok: true, version: 'v-created' };
+    },
+    async replaceIfVersion(pathname, body, expected) {
+      adapter.mutations.push(`replace:${pathname}:${expected}`);
+      if (expected !== adapter.version) return { ok: false } as never;
+      adapter.body = body; adapter.version = `${expected}+`;
+      return { ok: true, version: adapter.version };
+    },
+  };
+  return adapter;
+}
+
+async function historyRefusal(fn: () => Promise<unknown>, label: string): Promise<void> {
+  let thrown: unknown;
+  let returned: unknown;
+  try { returned = await fn(); } catch (error) { thrown = error; }
+  assert.ok(thrown instanceof OrderPersistenceError, `${label}: expected a history refusal, got ${JSON.stringify(returned)}`);
+  assert.match((thrown as Error).message, /confirmation_history:R[1-8]/, `${label}: refusal code`);
+  assert.equal((thrown as { provenNoWrite?: unknown }).provenNoWrite, true, `${label}: provenNoWrite`);
+}
+
+type Edit = [label: string, (o: Record<string, unknown>) => void];
+const PROTECTED_EDITS: readonly Edit[] = [
+  ['R1 sentAt replaced', (o) => { o.confirmationEmailSentAt = '2026-09-27T00:00:00.000Z'; }],
+  ['R1 sentAt nulled', (o) => { o.confirmationEmailSentAt = null; }],
+  ['R1 providerMessageId removed', (o) => { delete o.confirmationEmailProviderMessageId; }],
+  ['R1 firstDispatchIntentAt replaced', (o) => { o.confirmationEmailFirstDispatchIntentAt = HISTORY_SENT; }],
+  ['R2 binding nested edit', (o) => { (o.confirmationEmailRequestBinding as Record<string, unknown>).digest = 'b'.repeat(64); }],
+  ['R2 binding removed', (o) => { o.confirmationEmailRequestBinding = null; }],
+  ['R3 ledger fact removed', (o) => { o.confirmationEmailDispatchLedger = []; }],
+  ['R3 ledger nested in-place edit', (o) => { ((o.confirmationEmailDispatchLedger as Record<string, unknown>[])[0]).key = 'k2'; }],
+  ['R4 terminal state rewritten', (o) => { o.confirmationEmailState = 'DISPATCH_INTENT_RECORDED'; }],
+  ['R4 state nulled', (o) => { o.confirmationEmailState = null; }],
+  ['R6 confirmation audit removed', (o) => { o.auditEvents = []; }],
+  ['R6 confirmation audit rewritten', (o) => { ((o.auditEvents as Record<string, unknown>[])[0]).at = '2026-09-28T00:00:00.000Z'; }],
+];
+
+async function adapterStore<T>(adapter: SeededAdapter, fn: () => Promise<T>): Promise<T> {
+  return localStore(async () => {
+    __setOrderStoreAdapterFactoryForTests(() => adapter);
+    return fn();
+  });
+}
+
+for (const [label, edit] of PROTECTED_EDITS) {
+  test(`HISTORY-RED P-55 legacy withOrderTransaction: in-place ${label} is refused with zero writes`, async () => {
+    const adapter = seededAdapter(historyOrder());
+    const before = adapter.body;
+    await adapterStore(adapter, () => historyRefusal(() => boundOrders.withOrderTransaction(ORDER_ID, (current) => {
+      edit(current as unknown as Record<string, unknown>);
+      return { commit: current, result: 'written' };
+    }, { maxAttempts: 1 }), label));
+    assert.deepEqual(adapter.mutations, [], `${label}: no adapter mutation`);
+    assert.equal(adapter.body, before, `${label}: stored bytes unchanged`);
+  });
+
+  test(`HISTORY-RED P-55 bound withOrderTransactionInNamespace: in-place ${label} is refused with zero writes`, async () => {
+    const adapter = seededAdapter(historyOrder());
+    const before = adapter.body;
+    await adapterStore(adapter, async () => {
+      const bound = boundOrders.bindOrderNamespace(boundOrders.getBlobNamespace());
+      assert.equal(bound.ok, true);
+      const binding = (bound as { ok: true; binding: boundOrders.OrderNamespaceBinding }).binding;
+      let beforeCommitCalls = 0;
+      await historyRefusal(() => boundOrders.withOrderTransactionInNamespace(binding, ORDER_ID, (current) => {
+        edit(current as unknown as Record<string, unknown>);
+        return { commit: current, result: 'written' };
+      }, { notFound: () => 'nf', maxAttempts: 1, beforeCommit: () => { beforeCommitCalls += 1; return true; } }), label);
+      assert.equal(beforeCommitCalls, 0, `${label}: refusal precedes beforeCommit`);
+    });
+    assert.deepEqual(adapter.mutations, [], `${label}: no adapter mutation`);
+    assert.equal(adapter.body, before, `${label}: stored bytes unchanged`);
+  });
+
+  test(`HISTORY-RED P-57 W3 direct commitOrderConditional: ${label} at the stored version is refused with zero writes`, async () => {
+    const adapter = seededAdapter(historyOrder());
+    const before = adapter.body;
+    const candidate = historyOrder() as unknown as Record<string, unknown>;
+    edit(candidate);
+    await adapterStore(adapter, () => historyRefusal(
+      () => commitOrderConditional(candidate as unknown as OrderRecord, 'v1'), label));
+    assert.deepEqual(adapter.mutations, [], `${label}: no replaceIfVersion`);
+    assert.ok(adapter.reads.length >= 1, `${label}: W3 read its own preimage`);
+    assert.equal(adapter.body, before);
+  });
+}
+
+test('HISTORY-RED P-57 W3: a stale expectedVersion returns lost-CAS with zero writes', async () => {
+  const adapter = seededAdapter(historyOrder(), 'v9');
+  await adapterStore(adapter, async () => {
+    const result = await commitOrderConditional(historyOrder({ shippingNote: 'x' }), 'v1');
+    assert.equal((result as { ok: boolean }).ok, false);
+  });
+  assert.deepEqual(adapter.mutations, [], 'W3 must read before writing and refuse a stale version without calling replaceIfVersion');
+  assert.ok(adapter.reads.length >= 1, 'W3 reads its own preimage');
+});
+
+test('HISTORY-RED P-50 W1 persistOrder: a stale whole record that drops history is refused with zero writes', async () => {
+  const adapter = seededAdapter(historyOrder());
+  const before = adapter.body;
+  const stale = baseOrder(ORDER_ID, { shippingNote: 'stale-caller-copy' } as Partial<OrderRecord>);
+  await adapterStore(adapter, () => historyRefusal(() => persistOrder(stale), 'W1 stale'));
+  assert.deepEqual(adapter.mutations, [], 'W1 must route through the adapter and refuse before writing');
+  assert.equal(adapter.body, before);
+});
+
+test('HISTORY-RED P-50 W1 persistOrder: an unrelated update is routed through the adapter and keeps history', async () => {
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, () => persistOrder(historyOrder({ shippingNote: 'unrelated' } as Record<string, unknown>)));
+  assert.equal(adapter.mutations.length, 1, 'W1 writes through the adapter (versioned upsert), not a blind put');
+  const stored = JSON.parse(adapter.body!) as Record<string, unknown>;
+  assert.equal(stored.confirmationEmailSentAt, HISTORY_SENT);
+});
+
+test('HISTORY-RED P-58 W2 persistNewOrder: creating a record with confirmation history is refused with zero writes', async () => {
+  for (const [label, extra] of [
+    ['state', { confirmationEmailState: 'ACCEPTED' }],
+    ['sentAt', { confirmationEmailSentAt: HISTORY_SENT }],
+    ['binding', { confirmationEmailRequestBinding: { bindingVersion: 1, digest: DIGEST } }],
+    ['ledger', { confirmationEmailDispatchLedger: [{ kind: 'intent', key: 'k1', at: HISTORY_SENT }] }],
+    ['audit', { auditEvents: [{ type: 'confirmation_held', at: HISTORY_SENT }] }],
+  ] as const) {
+    const adapter = seededAdapter(null);
+    await adapterStore(adapter, () => historyRefusal(
+      () => persistNewOrder(baseOrder(ORDER_ID, extra as unknown as Partial<OrderRecord>)), `R7 ${label}`));
+    assert.deepEqual(adapter.mutations, [], `R7 ${label}: no createIfAbsent`);
+    assert.equal(adapter.body, null);
+  }
+});
+
+test('HISTORY-RED P-56 positives: unrelated updates on both helpers keep passing (control)', async () => {
+  for (const helper of ['legacy', 'bound'] as const) {
+    const adapter = seededAdapter(historyOrder());
+    await adapterStore(adapter, async () => {
+      const mutate = (current: OrderRecord) => ({ commit: { ...current, shippingNote: 'ok' } as OrderRecord, result: 'w' });
+      if (helper === 'legacy') await boundOrders.withOrderTransaction(ORDER_ID, mutate, { maxAttempts: 1 });
+      else {
+        const bound = boundOrders.bindOrderNamespace(boundOrders.getBlobNamespace());
+        const binding = (bound as { ok: true; binding: boundOrders.OrderNamespaceBinding }).binding;
+        await boundOrders.withOrderTransactionInNamespace(binding, ORDER_ID, mutate, { notFound: () => 'nf', maxAttempts: 1 });
+      }
+    });
+    assert.equal(adapter.mutations.length, 1, `${helper}: unrelated write commits`);
+    assert.equal((JSON.parse(adapter.body!) as Record<string, unknown>).confirmationEmailSentAt, HISTORY_SENT);
+  }
+});
+
+test('HISTORY-RED P-56(e) malformed preimage: unchanged malformed ledger passes, edited one refuses', async () => {
+  const malformed = historyOrder({ confirmationEmailDispatchLedger: 'not-a-ledger' });
+  const okAdapter = seededAdapter(malformed);
+  await adapterStore(okAdapter, () => boundOrders.withOrderTransaction(ORDER_ID, (current) => (
+    { commit: { ...current, shippingNote: 'carry' } as OrderRecord, result: 'w' }), { maxAttempts: 1 }));
+  assert.equal(okAdapter.mutations.length, 1, 'carry-forward of malformed field must not block unrelated writes');
+  assert.equal((JSON.parse(okAdapter.body!) as Record<string, unknown>).confirmationEmailDispatchLedger, 'not-a-ledger');
+
+  const badAdapter = seededAdapter(malformed);
+  await adapterStore(badAdapter, () => historyRefusal(() => boundOrders.withOrderTransaction(ORDER_ID, (current) => (
+    { commit: { ...current, confirmationEmailDispatchLedger: 'other' } as unknown as OrderRecord, result: 'w' }),
+  { maxAttempts: 1 }), 'malformed edit'));
+  assert.deepEqual(badAdapter.mutations, []);
+});
+
+test('HISTORY-RED P-62 cache: a refused legacy write leaves the cached committed body readable unchanged', async () => {
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, async () => {
+    // Prime the recent-commit cache with an accepted unrelated write.
+    await boundOrders.withOrderTransaction(ORDER_ID, (c) => ({ commit: { ...c, shippingNote: 'p' } as OrderRecord, result: 1 }), { maxAttempts: 1 });
+    const primed = adapter.body;
+    await historyRefusal(() => boundOrders.withOrderTransaction(ORDER_ID, (c) => {
+      (c as unknown as Record<string, unknown>).confirmationEmailSentAt = null;
+      return { commit: c, result: 2 };
+    }, { maxAttempts: 1 }), 'cache refusal');
+    assert.equal(adapter.body, primed);
+    const reread = await readOrderVersioned(ORDER_ID, { preferRecentCommit: true });
+    assert.equal((reread!.order as unknown as Record<string, unknown>).confirmationEmailSentAt, HISTORY_SENT,
+      'cache entry must not be mutated through the caller-held object');
+    // Private retract/forget/generation counters need the admitted snapshot accessor (second call).
+    const snap = (boundOrders as Record<string, unknown>).__orderStoreTestSnapshotForTests;
+    if (typeof snap === 'function') {
+      const s = (snap as () => Record<string, number>)();
+      assert.equal(s.forgetCount, 0, 'R8: never forgetRecentConditionalCommit on proven refusal');
+    }
+  });
+});
+
+// ── HISTORY P-62 (instrumentation follow-ups, admitted observational seam) ──
+// The snapshot is asserted unconditionally here: it must exist, refuse
+// outside the test override, and expose only frozen metadata.
+
+const snapshot = (orderId?: string) => boundOrders.__orderStoreTestSnapshotForTests(orderId);
+
+function boundBinding(): boundOrders.OrderNamespaceBinding {
+  const bound = boundOrders.bindOrderNamespace(boundOrders.getBlobNamespace());
+  assert.equal(bound.ok, true);
+  return (bound as { ok: true; binding: boundOrders.OrderNamespaceBinding }).binding;
+}
+
+const primeUnrelated = () => boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+  { commit: { ...c, shippingNote: 'primed' } as OrderRecord, result: 1 }), { maxAttempts: 1 });
+
+test('HISTORY P-62 seam: refuses without the test override and exposes frozen metadata only', async () => {
+  __resetOrderStoreAdapterFactoryForTests();
+  assert.throws(() => snapshot(ORDER_ID), /order_store_test_snapshot:override_inactive/);
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, async () => {
+    const empty = snapshot(ORDER_ID);
+    assert.equal(Object.isFrozen(empty), true);
+    assert.deepEqual(Object.keys(empty).sort(), ['beginCount', 'cachedBodyDigest', 'cachedGeneration', 'cachedVersion', 'claimedGeneration', 'forgetCount', 'retractCount']);
+    assert.deepEqual(empty, { claimedGeneration: 0, cachedVersion: null, cachedGeneration: null, cachedBodyDigest: null, beginCount: 0, retractCount: 0, forgetCount: 0 });
+    await primeUnrelated();
+    const primed = snapshot(ORDER_ID);
+    assert.equal(primed.cachedVersion, adapter.version);
+    assert.equal(primed.cachedGeneration, 1);
+    assert.match(primed.cachedBodyDigest!, /^[a-f0-9]{64}$/);
+    // A digest, never the customer body.
+    assert.equal(JSON.stringify(primed).includes('buyer@example.invalid'), false);
+    assert.deepEqual([primed.beginCount, primed.retractCount, primed.forgetCount], [1, 0, 0]);
+  });
+  // The existing reset clears the counters.
+  __setOrderStoreAdapterFactoryForTests(() => seededAdapter(null));
+  assert.deepEqual([snapshot().beginCount, snapshot().retractCount, snapshot().forgetCount], [0, 0, 0]);
+  __resetOrderStoreAdapterFactoryForTests();
+});
+
+test('HISTORY P-62 R8: a refused legacy write retracts exactly once, never forgets, and preserves the cache entry', async () => {
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, async () => {
+    await primeUnrelated();
+    const before = snapshot(ORDER_ID);
+    await historyRefusal(() => boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+      { commit: { ...c, confirmationEmailSentAt: null } as OrderRecord, result: 2 }), { maxAttempts: 1 }), 'legacy');
+    const after = snapshot(ORDER_ID);
+    assert.deepEqual(
+      { v: after.cachedVersion, g: after.cachedGeneration, d: after.cachedBodyDigest, claimed: after.claimedGeneration },
+      { v: before.cachedVersion, g: before.cachedGeneration, d: before.cachedBodyDigest, claimed: before.claimedGeneration },
+      'cache entry and claimed generation are exactly preserved',
+    );
+    assert.deepEqual([after.beginCount - before.beginCount, after.retractCount - before.retractCount, after.forgetCount - before.forgetCount], [1, 1, 0]);
+  });
+});
+
+test('HISTORY P-62 R8: a refused bound write and a refused W1 write retract once and never forget', async () => {
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, async () => {
+    await primeUnrelated();
+    const before = snapshot(ORDER_ID);
+    await historyRefusal(() => boundOrders.withOrderTransactionInNamespace(boundBinding(), ORDER_ID, (c) => (
+      { commit: { ...c, confirmationEmailState: null } as OrderRecord, result: 'w' }), { notFound: () => 'nf', maxAttempts: 1 }), 'bound');
+    await historyRefusal(() => persistOrder(baseOrder(ORDER_ID)), 'W1 stale');
+    const after = snapshot(ORDER_ID);
+    assert.equal(after.cachedBodyDigest, before.cachedBodyDigest);
+    assert.equal(after.cachedGeneration, before.cachedGeneration);
+    assert.equal(after.claimedGeneration, before.claimedGeneration);
+    assert.deepEqual([after.beginCount - before.beginCount, after.retractCount - before.retractCount, after.forgetCount - before.forgetCount], [2, 2, 0]);
+    assert.deepEqual(adapter.mutations.length, 1, 'only the priming write ever reached the store');
+  });
+});
+
+test('HISTORY P-62 W3: stale version and read error have no generation, counter or cache effect', async () => {
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, async () => {
+    await primeUnrelated();
+    const before = snapshot(ORDER_ID);
+    const stale = await commitOrderConditional(historyOrder({ shippingNote: 'stale' }), 'v-not-current');
+    assert.deepEqual(stale, { ok: false, reason: 'version_conflict' });
+    adapter.readVersioned = async () => { throw new Error('synthetic read failure'); };
+    await assert.rejects(() => commitOrderConditional(historyOrder({ shippingNote: 'x' }), adapter.version), /synthetic read failure/);
+    assert.deepEqual(snapshot(ORDER_ID), before, 'no begin/retract/forget and the cache entry is untouched');
+    assert.equal(adapter.mutations.length, 1);
+  });
+});
+
+test('HISTORY P-62 uncertain write: an adapter throw evicts the older cache entry exactly once', async () => {
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, async () => {
+    await primeUnrelated();
+    adapter.replaceIfVersion = async () => { throw new Error('synthetic response reset'); };
+    const before = snapshot(ORDER_ID);
+    await assert.rejects(() => boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+      { commit: { ...c, shippingNote: 'uncertain' } as OrderRecord, result: 3 }), { maxAttempts: 1 }), /synthetic response reset/);
+    const after = snapshot(ORDER_ID);
+    assert.equal(after.cachedVersion, null, 'the possibly-superseded entry is evicted');
+    assert.deepEqual([after.beginCount - before.beginCount, after.retractCount - before.retractCount, after.forgetCount - before.forgetCount], [1, 0, 1]);
+  });
+});
+
+test('HISTORY P-62 newer winner: an older uncertain write cannot evict a newer published entry', async () => {
+  const adapter = seededAdapter(historyOrder());
+  await adapterStore(adapter, async () => {
+    let failOlder!: (error: Error) => void;
+    const realReplace = adapter.replaceIfVersion.bind(adapter);
+    let calls = 0;
+    adapter.replaceIfVersion = (pathname, body, expected) => {
+      calls += 1;
+      if (calls === 1) return new Promise((_, reject) => { failOlder = reject; });
+      return realReplace(pathname, body, expected);
+    };
+    // Older writer claims generation 1 and parks inside the adapter call.
+    const older = boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+      { commit: { ...c, shippingNote: 'older' } as OrderRecord, result: 'older' }), { maxAttempts: 1 });
+    while (calls < 1) await new Promise((resolve) => setImmediate(resolve));
+    // Newer writer (direct W3 at the stored version) claims 2, lands and publishes.
+    const newer = await commitOrderConditional(historyOrder({ shippingNote: 'newer' }), 'v1');
+    assert.equal(newer.ok, true);
+    const published = snapshot(ORDER_ID);
+    assert.equal(published.cachedGeneration, 2);
+    failOlder(new Error('synthetic older reset'));
+    await assert.rejects(older, /synthetic older reset/);
+    const after = snapshot(ORDER_ID);
+    assert.deepEqual(
+      { v: after.cachedVersion, g: after.cachedGeneration, d: after.cachedBodyDigest },
+      { v: published.cachedVersion, g: published.cachedGeneration, d: published.cachedBodyDigest },
+      'the newer winner stays cached',
+    );
+    assert.equal(after.forgetCount - published.forgetCount, 1, 'the older writer still attempted its (refused) eviction');
+  });
+});
+
+// ── HISTORY GIB: P-52 / P-54 / P-58 callers / closed ledger+binding / whole-invalid preimage ──
+
+const G_AT = '2026-09-26T10:59:00.000Z';
+const G_INTENT = { kind: 'intent', attemptId: 'a1', claimId: 'c1', at: G_AT, canonicalDigest: DIGEST, path: 'frozen' };
+const G_SETTLED = { kind: 'settled', attemptId: 'a1', at: G_AT, transport: 'accepted', providerMessageId: 'msg-synthetic-1' };
+const G_ACCEPTANCE = { kind: 'acceptance', attemptId: 'a1', providerMessageId: 'msg-synthetic-1', source: 'worker', at: G_AT };
+const G_BINDING = {
+  schemaVersion: 1, canonicalDigest: DIGEST, canonicalBytes: 1234, templateVersion: 'order-confirmation@a33test',
+  accountLabel: 'hsb-test-prod-v1', namespace: '', idempotencyKey: 'synthetic-idem-1',
+  from: 'Synthetic <no-reply@example.invalid>', recipientDigest: 'b'.repeat(64),
+};
+
+/** P-52 seed: a VALID closed ledger and binding on a terminal record. */
+function closedHistoryOrder(overrides: Record<string, unknown> = {}): OrderRecord {
+  return historyOrder({
+    confirmationEmailRequestBinding: G_BINDING,
+    confirmationEmailDispatchLedger: [G_INTENT, G_SETTLED, G_ACCEPTANCE],
+    confirmationEmailFrom: 'Synthetic <no-reply@example.invalid>',
+    auditEvents: [{ type: 'confirmation_held', at: HISTORY_SENT }],
+    ...overrides,
+  });
+}
+
+interface GibAdapter extends OrderStoreAdapter {
+  body: string | null; version: string; readonly reads: string[]; readonly mutations: string[];
+}
+
+/** Exact stored bytes; reads and mutations counted separately; a create on an existing record is a provable 'exists'. */
+function gibAdapter(body: string | null, version = 'v1'): GibAdapter {
+  const a: GibAdapter = {
+    kind: 'history-gib', body, version, reads: [], mutations: [],
+    async readVersioned(pathname) { a.reads.push(pathname); return a.body === null ? null : { body: a.body, version: a.version }; },
+    async createIfAbsent(pathname, next) {
+      a.mutations.push(`create:${pathname}`);
+      if (a.body !== null) return { ok: false, reason: 'exists' };
+      a.body = next; a.version = 'v-created'; return { ok: true, version: a.version };
+    },
+    async replaceIfVersion(pathname, next, expected) {
+      a.mutations.push(`replace:${pathname}:${expected}`);
+      if (expected !== a.version) return { ok: false, reason: 'version_conflict' };
+      a.body = next; a.version = `${expected}+`; return { ok: true, version: a.version };
+    },
+  };
+  return a;
+}
+
+const gibStored = (order: OrderRecord) => JSON.stringify(order, null, 2);
+type Mutate = (current: OrderRecord) => { commit: OrderRecord; result: string };
+const GIB_HELPERS: ReadonlyArray<[string, (mutate: Mutate) => Promise<unknown>]> = [
+  ['withOrderTransaction', (mutate) => boundOrders.withOrderTransaction(ORDER_ID, mutate, { maxAttempts: 1 })],
+  ['withOrderTransactionInNamespace', (mutate) => boundOrders.withOrderTransactionInNamespace(boundBinding(), ORDER_ID, mutate, { notFound: () => 'nf', maxAttempts: 1 })],
+];
+
+/** Prime the cache, run one refused write, and assert R8 path 1 exactly. */
+async function assertRefusedPreservingCache(seed: OrderRecord, rule: RegExp, label: string, run: () => Promise<unknown>, adapter = gibAdapter(gibStored(seed))): Promise<void> {
+  await adapterStore(adapter as unknown as SeededAdapter, async () => {
+    await primeUnrelated();
+    const stored = adapter.body;
+    const mutationsBefore = adapter.mutations.length;
+    const before = snapshot(ORDER_ID);
+    let thrown: unknown;
+    try { await run(); } catch (error) { thrown = error; }
+    assert.ok(thrown instanceof OrderPersistenceError, `${label}: refused`);
+    assert.match((thrown as Error).message, rule, `${label}: exact rule`);
+    assert.equal((thrown as { provenNoWrite?: unknown }).provenNoWrite, true, `${label}: proven no-write`);
+    assert.equal(adapter.mutations.length, mutationsBefore, `${label}: zero adapter writes`);
+    assert.equal(adapter.body, stored, `${label}: stored bytes byte-identical`);
+    const after = snapshot(ORDER_ID);
+    assert.deepEqual(
+      [after.cachedVersion, after.cachedGeneration, after.cachedBodyDigest, after.claimedGeneration],
+      [before.cachedVersion, before.cachedGeneration, before.cachedBodyDigest, before.claimedGeneration],
+      `${label}: cache entry and generation preserved`,
+    );
+    assert.deepEqual([after.retractCount - before.retractCount, after.forgetCount - before.forgetCount], [1, 0], `${label}: retract once, never forget`);
+  });
+}
+
+const P52_SUBCASES: ReadonlyArray<[string, RegExp, Mutate]> = [
+  ['(a) replacement with a stale shorter ledger', /R3:confirmationEmailDispatchLedger/,
+    (c) => ({ commit: { ...c, confirmationEmailDispatchLedger: [G_INTENT] } as OrderRecord, result: 'x' })],
+  ['(b) removal of the binding', /R2:confirmationEmailRequestBinding/,
+    (c) => { delete (c as unknown as Record<string, unknown>).confirmationEmailRequestBinding; return { commit: c, result: 'x' }; }],
+  ['(c) nested in-place ledger edit', /R3:confirmationEmailDispatchLedger/,
+    (c) => { ((c.confirmationEmailDispatchLedger as unknown as Record<string, unknown>[])[0]).canonicalDigest = 'f'.repeat(64); return { commit: c, result: 'x' }; }],
+  ['(d) in-place splice', /R3:confirmationEmailDispatchLedger/,
+    (c) => { (c.confirmationEmailDispatchLedger as unknown as unknown[]).splice(1, 1); return { commit: c, result: 'x' }; }],
+  ['(e) shallow-spread alias pop', /R3:confirmationEmailDispatchLedger/,
+    (c) => { (c.confirmationEmailDispatchLedger as unknown as unknown[]).pop(); return { commit: { ...c }, result: 'x' }; }],
+  ['(f) field clear', /R1:confirmationEmailProviderMessageId/,
+    (c) => ({ commit: { ...c, confirmationEmailProviderMessageId: null }, result: 'x' })],
+  ['(g) binding rewrite', /R2:confirmationEmailRequestBinding/,
+    (c) => ({ commit: { ...c, confirmationEmailRequestBinding: { ...G_BINDING, canonicalDigest: 'c'.repeat(64) } } as OrderRecord, result: 'x' })],
+];
+
+for (const [helper, run] of GIB_HELPERS) {
+  for (const [label, rule, mutate] of P52_SUBCASES) {
+    test(`HISTORY GIB P-52 ${helper}: ${label} is refused against the immutable preimage`, async () => {
+      await assertRefusedPreservingCache(closedHistoryOrder(), rule, label, () => run(mutate));
+    });
+  }
+}
+
+const P54_SUBCASES: ReadonlyArray<[string, () => OrderRecord, RegExp, Mutate]> = [
+  ['(a) ACCEPTED -> RECONCILIATION_REQUIRED', () => closedHistoryOrder(), /R4:confirmationEmailState/,
+    (c) => ({ commit: { ...c, confirmationEmailState: 'RECONCILIATION_REQUIRED' }, result: 'x' })],
+  ['(b) RECONCILED_ACCEPTED -> null', () => closedHistoryOrder({ confirmationEmailState: 'RECONCILED_ACCEPTED' }), /R4:confirmationEmailState/,
+    (c) => ({ commit: { ...c, confirmationEmailState: null }, result: 'x' })],
+  ['(c) OWNER_AUTHORIZED_RESEND_SENT -> SNAPSHOTTED', () => closedHistoryOrder({ confirmationEmailState: 'OWNER_AUTHORIZED_RESEND_SENT' }), /R4:confirmationEmailState/,
+    (c) => ({ commit: { ...c, confirmationEmailState: 'SNAPSHOTTED' }, result: 'x' })],
+  ['(d) legacy receipt sentAt cleared', () => baseOrder(ORDER_ID, { confirmationEmailSentAt: HISTORY_SENT } as Partial<OrderRecord>), /R1:confirmationEmailSentAt/,
+    (c) => ({ commit: { ...c, confirmationEmailSentAt: null }, result: 'x' })],
+  ['(e) holdReason changed without a state change', () => closedHistoryOrder({ confirmationEmailState: 'RECONCILIATION_REQUIRED', confirmationEmailHoldReason: 'deadline_exceeded' }), /R5:confirmationEmailHoldReason/,
+    (c) => ({ commit: { ...c, confirmationEmailHoldReason: 'ambiguous_dispatch' }, result: 'x' })],
+  ['(f) confirmation_reconciled audit filtered out', () => closedHistoryOrder({ auditEvents: [{ type: 'confirmation_reconciled', at: HISTORY_SENT, meta: { providerMessageId: 'msg-synthetic-1' } }] }), /R6:auditEvents/,
+    (c) => ({ commit: { ...c, auditEvents: (c.auditEvents ?? []).filter((e) => e.type !== 'confirmation_reconciled') }, result: 'x' })],
+  ['(g) in-place audit meta rewrite', () => closedHistoryOrder({ auditEvents: [{ type: 'confirmation_reconciled', at: HISTORY_SENT, meta: { providerMessageId: 'msg-synthetic-1' } }] }), /R6:auditEvents/,
+    (c) => { ((c.auditEvents![0] as unknown as { meta: Record<string, unknown> }).meta).providerMessageId = 'other'; return { commit: c, result: 'x' }; }],
+  ['(h) sender rewritten', () => closedHistoryOrder(), /R1:confirmationEmailFrom/,
+    (c) => ({ commit: { ...c, confirmationEmailFrom: 'Other <other@example.invalid>' }, result: 'x' })],
+];
+
+for (const [helper, run] of GIB_HELPERS) {
+  for (const [label, seed, rule, mutate] of P54_SUBCASES) {
+    test(`HISTORY GIB P-54 ${helper}: ${label} is refused`, async () => {
+      await assertRefusedPreservingCache(seed(), rule, label, () => run(mutate));
+    });
+  }
+}
+
+test('HISTORY GIB P-52/P-54 positive control: both helpers commit an unrelated edit on the same seeds', async () => {
+  for (const [helper, run] of GIB_HELPERS) {
+    const adapter = gibAdapter(gibStored(closedHistoryOrder()));
+    await adapterStore(adapter as unknown as SeededAdapter, async () => {
+      await run((c) => ({ commit: { ...c, shippingNote: `ok-${helper}` } as OrderRecord, result: 'x' }));
+    });
+    assert.equal(adapter.mutations.length, 1, `${helper}: one write`);
+    const stored = JSON.parse(adapter.body!) as Record<string, unknown>;
+    assert.deepEqual(stored.confirmationEmailDispatchLedger, [G_INTENT, G_SETTLED, G_ACCEPTANCE]);
+    assert.deepEqual(stored.confirmationEmailRequestBinding, G_BINDING);
+  }
+});
+
+test('HISTORY GIB S4: persisted null -> ACCEPTED is refused on every writer; null -> SNAPSHOTTED still commits', async () => {
+  const fresh = () => baseOrder(ORDER_ID);
+  for (const [helper, run] of GIB_HELPERS) {
+    await assertRefusedPreservingCache(fresh(), /R4:confirmationEmailState/, `${helper} null->ACCEPTED`,
+      () => run((c) => ({ commit: { ...c, confirmationEmailState: 'ACCEPTED' }, result: 'x' })));
+  }
+  await assertRefusedPreservingCache(fresh(), /R4:confirmationEmailState/, 'W3 null->ACCEPTED', async () => {
+    const current = await readOrderVersioned(ORDER_ID);
+    return commitOrderConditional({ ...current!.order, confirmationEmailState: 'ACCEPTED' }, current!.version);
+  });
+  await assertRefusedPreservingCache(fresh(), /R4:confirmationEmailState/, 'W1 null->ACCEPTED',
+    () => persistOrder({ ...baseOrder(ORDER_ID), confirmationEmailState: 'ACCEPTED' }));
+  const adapter = gibAdapter(gibStored(fresh()));
+  await adapterStore(adapter as unknown as SeededAdapter, () => boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+    { commit: { ...c, confirmationEmailState: 'SNAPSHOTTED' }, result: 'x' }), { maxAttempts: 1 }));
+  assert.equal((JSON.parse(adapter.body!) as Record<string, unknown>).confirmationEmailState, 'SNAPSHOTTED');
+});
+
+test('HISTORY GIB R3: a closed ledger appends a valid fact, and refuses raw duplicates, conflicts and unknown kinds with zero writes', async () => {
+  const seed = () => closedHistoryOrder({ confirmationEmailState: 'DISPATCH_INTENT_RECORDED', confirmationEmailDispatchLedger: [G_INTENT] });
+  // Positive: append the settled fact for a1 through the real legacy helper.
+  const ok = gibAdapter(gibStored(seed()));
+  await adapterStore(ok as unknown as SeededAdapter, () => boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+    { commit: { ...c, confirmationEmailDispatchLedger: [...(c.confirmationEmailDispatchLedger ?? []), G_SETTLED] } as OrderRecord, result: 'x' }), { maxAttempts: 1 }));
+  assert.deepEqual((JSON.parse(ok.body!) as Record<string, unknown>).confirmationEmailDispatchLedger, [G_INTENT, G_SETTLED]);
+  const refusedAppends: Array<[string, unknown]> = [
+    ['raw duplicate of an equal fact', G_INTENT],
+    ['conflicting identity', { ...G_INTENT, claimId: 'c2' }],
+    ['unknown kind', { ...G_INTENT, kind: 'claim', attemptId: 'a9' }],
+    ['extra private field', { ...G_SETTLED, to: 'buyer@example.invalid' }],
+    ['legacy key-only shape', { kind: 'settled', key: 'k2', at: G_AT }],
+  ];
+  for (const [label, fact] of refusedAppends) {
+    for (const [helper, run] of GIB_HELPERS) {
+      await assertRefusedPreservingCache(seed(), /R3:confirmationEmailDispatchLedger/, `${helper} ${label}`,
+        () => run((c) => ({ commit: { ...c, confirmationEmailDispatchLedger: [...(c.confirmationEmailDispatchLedger ?? []), fact] } as OrderRecord, result: 'x' })));
+    }
+  }
+});
+
+test('HISTORY GIB R3: a malformed existing ledger is frozen as a whole field; unrelated writes still pass', async () => {
+  const malformed = [{ kind: 'intent', key: 'k1', at: G_AT }];
+  const ok = gibAdapter(gibStored(closedHistoryOrder({ confirmationEmailDispatchLedger: malformed })));
+  await adapterStore(ok as unknown as SeededAdapter, () => boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+    { commit: { ...c, shippingNote: 'unrelated' } as OrderRecord, result: 'x' }), { maxAttempts: 1 }));
+  assert.equal(ok.mutations.length, 1);
+  assert.deepEqual((JSON.parse(ok.body!) as Record<string, unknown>).confirmationEmailDispatchLedger, malformed);
+  // Even a closed-valid append onto the malformed prefix is refused: the field is frozen.
+  await assertRefusedPreservingCache(closedHistoryOrder({ confirmationEmailDispatchLedger: malformed }), /R3:confirmationEmailDispatchLedger/, 'append onto malformed',
+    () => boundOrders.withOrderTransaction(ORDER_ID, (c) => ({ commit: { ...c, confirmationEmailDispatchLedger: [...malformed, G_SETTLED] } as OrderRecord, result: 'x' }), { maxAttempts: 1 }));
+});
+
+test('HISTORY GIB R2: an absent binding accepts only the closed metadata schema', async () => {
+  const seed = () => baseOrder(ORDER_ID);
+  const ok = gibAdapter(gibStored(seed()));
+  await adapterStore(ok as unknown as SeededAdapter, () => boundOrders.withOrderTransaction(ORDER_ID, (c) => (
+    { commit: { ...c, confirmationEmailRequestBinding: G_BINDING } as OrderRecord, result: 'x' }), { maxAttempts: 1 }));
+  assert.deepEqual((JSON.parse(ok.body!) as Record<string, unknown>).confirmationEmailRequestBinding, G_BINDING);
+  for (const [label, binding] of [
+    ['raw recipient', { ...G_BINDING, recipient: 'buyer@example.invalid' }],
+    ['request bytes', { ...G_BINDING, request: { html: '<p>x</p>' } }],
+    ['canonical bytes instead of length', { ...G_BINDING, canonicalBytes: '{"x":1}' }],
+    ['legacy guessed shape', { bindingVersion: 1, digest: DIGEST }],
+  ] as const) {
+    await assertRefusedPreservingCache(seed(), /R2:confirmationEmailRequestBinding/, label,
+      () => boundOrders.withOrderTransaction(ORDER_ID, (c) => ({ commit: { ...c, confirmationEmailRequestBinding: binding } as OrderRecord, result: 'x' }), { maxAttempts: 1 }));
+  }
+});
+
+test('HISTORY GIB S3: an unprojectable whole preimage refuses with the actual orderId, ordinary eviction and zero writes', async () => {
+  for (const raw of ['{not json CANARY-A33-HTML-7b6a', 'null', '[]', '7', '"string"']) {
+    for (const writer of ['W1 persistOrder', 'W3 commitOrderConditional'] as const) {
+      const adapter = gibAdapter(gibStored(baseOrder(ORDER_ID)));
+      await adapterStore(adapter as unknown as SeededAdapter, async () => {
+        await primeUnrelated();
+        adapter.body = raw;
+        const before = snapshot(ORDER_ID);
+        let thrown: unknown;
+        try {
+          if (writer === 'W1 persistOrder') await persistOrder(baseOrder(ORDER_ID));
+          else await commitOrderConditional(baseOrder(ORDER_ID), adapter.version);
+        } catch (error) { thrown = error; }
+        assert.ok(thrown instanceof OrderPersistenceError, `${writer} ${raw}: refused`);
+        assert.equal((thrown as { name: string }).name, 'OrderPersistenceError', 'not a history refusal');
+        assert.equal((thrown as { provenNoWrite?: unknown }).provenNoWrite, undefined, 'no invented proven-no-write flag');
+        assert.equal((thrown as { orderId: string }).orderId, ORDER_ID, 'the actual order id');
+        assert.equal(String((thrown as Error).message).includes('CANARY'), false, 'no raw body in the error');
+        assert.equal(adapter.mutations.length, 1, 'only the priming write');
+        assert.equal(adapter.body, raw, 'stored bytes untouched');
+        const after = snapshot(ORDER_ID);
+        assert.equal(after.cachedVersion, null, 'ordinary-error eviction (R8 path 2) unchanged');
+        assert.deepEqual([after.retractCount - before.retractCount, after.forgetCount - before.forgetCount], [0, 1]);
+      });
+    }
+  }
+});
+
+// P-58: persistOrResumeCheckoutOrder, six FIRST-SLICE caller variants.
+const G_FP = 'd'.repeat(64);
+const G_ATTEMPT = 'e'.repeat(32);
+function checkoutOrder(overrides: Record<string, unknown> = {}): OrderRecord {
+  return baseOrder(ORDER_ID, {
+    paymentStatus: 'pending', paidAt: null, stripeSessionId: null,
+    checkoutFingerprint: G_FP, checkoutAttemptId: G_ATTEMPT,
+    checkoutLeaseId: 'lease-new', checkoutLeaseExpiresAt: '2026-09-26T10:10:00.000Z',
+    ...overrides,
+  } as unknown as Partial<OrderRecord>);
+}
+const RESUME_NOW = new Date('2026-09-26T10:05:00.000Z');
+const P58_VARIANTS: ReadonlyArray<[string, OrderRecord | null]> = [
+  ['absent', null],
+  ['matching_pending_with_session', checkoutOrder({ stripeSessionId: 'cs_synthetic', checkoutLeaseId: null, checkoutLeaseExpiresAt: null })],
+  ['matching_pending_no_lease', checkoutOrder({ checkoutLeaseId: null, checkoutLeaseExpiresAt: null })],
+  ['matching_pending_expired_lease', checkoutOrder({ checkoutLeaseId: 'lease-old', checkoutLeaseExpiresAt: '2026-09-26T10:00:00.000Z' })],
+  ['matching_pending_live_lease', checkoutOrder({ checkoutLeaseId: 'lease-old', checkoutLeaseExpiresAt: '2026-09-26T11:00:00.000Z' })],
+  ['ordinary_create_exists_resume_positive', checkoutOrder({ checkoutLeaseId: 'lease-old', checkoutLeaseExpiresAt: '2026-09-26T10:00:00.000Z' })],
+];
+const P58_HISTORY: ReadonlyArray<[string, Record<string, unknown>]> = [
+  ['(a) ledger', { confirmationEmailDispatchLedger: [G_INTENT] }],
+  ['(b) binding', { confirmationEmailRequestBinding: G_BINDING }],
+  ['(c) state ACCEPTED', { confirmationEmailState: 'ACCEPTED' }],
+  ['(d) sentAt', { confirmationEmailSentAt: HISTORY_SENT }],
+  ['(e) confirmation_held audit', { auditEvents: [{ type: 'confirmation_held', at: HISTORY_SENT }] }],
+];
+
+/**
+ * With no blob token, `getOrderAuthoritative` (the resume's index read) reads
+ * the local store directory, not the adapter. Seed the SAME exact bytes there
+ * so the resume branch is genuinely reachable for every caller variant.
+ */
+function seedLocalRecord(body: string): void {
+  const dir = process.env.HSB_ORDER_STORE_DIR;
+  assert.ok(dir, 'the local store directory is set by localStore');
+  writeFileSync(path.join(dir, `${ORDER_ID}.json`), body, 'utf8');
+}
+
+for (const [variant, existing] of P58_VARIANTS) {
+  test(`HISTORY GIB P-58 caller ${variant}: history-carrying creates refuse before any read, resume or lease write`, async () => {
+    for (const [label, history] of P58_HISTORY) {
+      const adapter = gibAdapter(existing ? gibStored(existing) : null);
+      await adapterStore(adapter as unknown as SeededAdapter, async () => {
+        if (existing) seedLocalRecord(gibStored(existing));
+        const before = snapshot(ORDER_ID);
+        let thrown: unknown;
+        try { await boundOrders.persistOrResumeCheckoutOrder(checkoutOrder(history), { now: RESUME_NOW }); } catch (error) { thrown = error; }
+        assert.ok(thrown instanceof boundOrders.ConfirmationHistoryRefusal, `${variant} ${label}: the history refusal itself is rethrown`);
+        assert.match((thrown as Error).message, /confirmation_history:R7:/);
+        assert.deepEqual(adapter.reads, [], `${variant} ${label}: no authoritative/index read`);
+        assert.deepEqual(adapter.mutations, [], `${variant} ${label}: no create, resume or lease write`);
+        assert.deepEqual(snapshot(ORDER_ID), before, `${variant} ${label}: no claim, retract or eviction`);
+      });
+    }
+  });
+}
+
+test('HISTORY GIB R8: a read error on W1 and on both helpers has no claim, counter or cache side effect and writes nothing', async () => {
+  const writers: ReadonlyArray<[string, () => Promise<unknown>]> = [
+    ['W1 persistOrder', () => persistOrder(closedHistoryOrder({ shippingNote: 'w1' }))],
+    ['withOrderTransaction (fresh read)', () => boundOrders.withOrderTransaction(ORDER_ID, (c) => ({ commit: c, result: 'x' }), { maxAttempts: 1 })],
+    ['withOrderTransactionInNamespace', () => boundOrders.withOrderTransactionInNamespace(boundBinding(), ORDER_ID, (c) => ({ commit: c, result: 'x' }), { notFound: () => 'nf', maxAttempts: 1 })],
+  ];
+  for (const [label, run] of writers) {
+    const adapter = gibAdapter(gibStored(closedHistoryOrder()));
+    await adapterStore(adapter as unknown as SeededAdapter, async () => {
+      // No cache entry, so the legacy helper must read the adapter too.
+      adapter.readVersioned = async () => { throw new Error('synthetic read failure'); };
+      const before = snapshot(ORDER_ID);
+      await assert.rejects(run, /synthetic read failure/, label);
+      assert.deepEqual(snapshot(ORDER_ID), before, `${label}: no begin/retract/forget, no cache change`);
+      assert.deepEqual(adapter.mutations, [], `${label}: zero adapter writes`);
+    });
+  }
+});
+
+test('HISTORY GIB P-58 (f) positive controls: an ordinary create, and an ordinary resume of an expired lease', async () => {
+  const created = gibAdapter(null);
+  await adapterStore(created as unknown as SeededAdapter, () => boundOrders.persistOrResumeCheckoutOrder(checkoutOrder(), { now: RESUME_NOW }));
+  assert.deepEqual(created.mutations.map((m) => m.split(':')[0]), ['create'], 'createIfAbsent called once');
+  const pending = gibStored(checkoutOrder({ checkoutLeaseId: 'lease-old', checkoutLeaseExpiresAt: '2026-09-26T10:00:00.000Z' }));
+  const resumed = gibAdapter(pending);
+  const result = await adapterStore(resumed as unknown as SeededAdapter, () => {
+    seedLocalRecord(pending);
+    return boundOrders.persistOrResumeCheckoutOrder(checkoutOrder(), { now: RESUME_NOW });
+  });
+  assert.equal((result as OrderRecord).checkoutLeaseId, 'lease-new', 'the resume claimed the lease');
+  assert.deepEqual(resumed.mutations.map((m) => m.split(':')[0]), ['create', 'replace'], 'one refused create, one lease CAS');
+});
+
+// ── REVIEWFIX (round-1 correction): serialized-candidate materialization + P-56 positives ──
+//
+// The comparator judges JSON.parse(body) of the EXACT string handed to the
+// adapter. Each case is a PAIR on the same seed:
+//   positive  — an object whose serialization equals an admissible value
+//               COMMITS. For the Date and the ledger toJSON view, an
+//               object-level comparison of the sanitized copy would see a Date
+//               or a garbage array and refuse. CORRECTION (round-1 recheck):
+//               the stable providerMessageId getter (P-55(b)) is NOT such a
+//               discriminator — the scrub's shallow spread materializes it to
+//               the same primitive, so a sanitized-object comparison would see
+//               the same value. It is kept as a materialization control only;
+//               the discriminating getter cases are the root.toJSON view cases
+//               (P-55(b2)) below, where the getter runs only inside stringify;
+//   negative  — the same mechanism serializing to a CHANGED value is refused
+//               by the exact protected rule, with zero writes and R8 path 1.
+
+type ReviewfixWriter = readonly [string, (mutate: Mutate) => Promise<unknown>];
+const REVIEWFIX_WRITERS: readonly ReviewfixWriter[] = [
+  ...GIB_HELPERS,
+  // Direct W3: its own preimage read happens before any claim (actual code);
+  // the candidate is built from a fresh read of the current version.
+  ['commitOrderConditional (W3)', async (mutate) => {
+    const current = await readOrderVersioned(ORDER_ID);
+    const result = await commitOrderConditional(mutate(current!.order).commit, current!.version);
+    assert.equal((result as { ok: boolean }).ok, true, 'W3 committed');
+    return result;
+  }],
+];
+
+async function sha256Hex(text: string): Promise<string> {
+  const { createHash } = await import('node:crypto');
+  return createHash('sha256').update(text).digest('hex');
+}
+
+/** Run one admissible write and return the exact persisted record; assert one replace and a valid cache. */
+async function assertCommitsOnce(seed: OrderRecord, label: string, helper: string, run: () => Promise<unknown>): Promise<Record<string, unknown>> {
+  const adapter = gibAdapter(gibStored(seed));
+  await adapterStore(adapter as unknown as SeededAdapter, async () => {
+    await run();
+    assert.deepEqual(adapter.mutations.map((m) => m.split(':')[0]), ['replace'], `${label}: exactly one replaceIfVersion`);
+    const snap = snapshot(ORDER_ID);
+    if (helper === 'withOrderTransactionInNamespace') {
+      // The bound writer never publishes; it evicts what it has authority over.
+      assert.equal(snap.cachedVersion, null, `${label}: bound writer publishes nothing`);
+    } else {
+      assert.equal(snap.cachedVersion, adapter.version, `${label}: cache holds the landed version`);
+      assert.equal(snap.cachedBodyDigest, await sha256Hex(adapter.body!), `${label}: cache holds the exact written body`);
+    }
+  });
+  return JSON.parse(adapter.body!) as Record<string, unknown>;
+}
+
+const DIR_SEED = () => closedHistoryOrder({
+  confirmationEmailState: 'DISPATCH_INTENT_RECORDED',
+  confirmationEmailSentAt: null,
+  confirmationEmailAcceptedAt: null,
+  confirmationEmailProviderMessageId: null,
+  confirmationEmailHoldReason: null,
+  confirmationEmailDispatchLedger: [G_INTENT],
+  auditEvents: [{ type: 'confirmation_held', at: HISTORY_SENT }],
+});
+
+/** A valid prefix-extension ARRAY object whose serialization is controlled by toJSON. */
+function ledgerWithToJson(own: unknown[], serialized: unknown[]): unknown[] {
+  const ledger = [...own];
+  Object.defineProperty(ledger, 'toJSON', { value: () => serialized, enumerable: false });
+  return ledger;
+}
+
+for (const [helper, run] of REVIEWFIX_WRITERS) {
+  test(`REVIEWFIX P-55(a) ${helper}: a ledger whose toJSON materializes the valid extension commits; toJSON => [] is refused R3`, async () => {
+    // Positive: the OWN elements are garbage, the serialization is the valid
+    // [intent, settled] extension. Object-level comparison would refuse.
+    const persisted = await assertCommitsOnce(DIR_SEED(), 'toJSON valid extension', helper, () => run((c) => (
+      { commit: { ...c, confirmationEmailDispatchLedger: ledgerWithToJson(['not-a-fact'], [G_INTENT, G_SETTLED]) } as unknown as OrderRecord, result: 'x' })));
+    assert.deepEqual(persisted.confirmationEmailDispatchLedger, [G_INTENT, G_SETTLED], 'the materialized ledger is what was written');
+    // Negative: own elements are a VALID prefix extension, but the bytes written are [].
+    await assertRefusedPreservingCache(DIR_SEED(), /R3:confirmationEmailDispatchLedger/, 'toJSON => []', () => run((c) => (
+      { commit: { ...c, confirmationEmailDispatchLedger: ledgerWithToJson([G_INTENT, G_SETTLED], []) } as unknown as OrderRecord, result: 'x' })));
+  });
+
+  test(`REVIEWFIX P-55(b) ${helper}: a providerMessageId getter is judged by the value it materializes`, async () => {
+    const withGetter = (c: OrderRecord, value: string) => {
+      const copy = { ...c, shippingNote: 'getter' } as unknown as Record<string, unknown>;
+      delete copy.confirmationEmailProviderMessageId;
+      Object.defineProperty(copy, 'confirmationEmailProviderMessageId', { enumerable: true, configurable: true, get: () => value });
+      return { commit: copy as unknown as OrderRecord, result: 'x' };
+    };
+    const persisted = await assertCommitsOnce(closedHistoryOrder(), 'getter same id', helper, () => run((c) => withGetter(c, 'msg-synthetic-1')));
+    assert.equal(persisted.confirmationEmailProviderMessageId, 'msg-synthetic-1');
+    assert.equal(persisted.shippingNote, 'getter', 'the unrelated edit landed');
+    await assertRefusedPreservingCache(closedHistoryOrder(), /R1:confirmationEmailProviderMessageId/, 'getter changed id',
+      () => run((c) => withGetter(c, 'msg-other')));
+  });
+
+  test(`REVIEWFIX P-55(c)/P-57(e) ${helper}: a Date sentAt that serializes to the SAME ISO commits; a changed ISO is refused R1`, async () => {
+    // HISTORY_SENT is canonical (toISOString round-trips), so a Date of it
+    // serializes to the identical string. A strict object comparison (Date !== string) would refuse.
+    assert.equal(new Date(HISTORY_SENT).toISOString(), HISTORY_SENT);
+    const persisted = await assertCommitsOnce(closedHistoryOrder(), 'Date same ISO', helper, () => run((c) => (
+      { commit: { ...c, confirmationEmailSentAt: new Date(HISTORY_SENT), shippingNote: 'date' } as unknown as OrderRecord, result: 'x' })));
+    assert.equal(persisted.confirmationEmailSentAt, HISTORY_SENT);
+    assert.equal(persisted.shippingNote, 'date');
+    await assertRefusedPreservingCache(closedHistoryOrder(), /R1:confirmationEmailSentAt/, 'Date changed ISO', () => run((c) => (
+      { commit: { ...c, confirmationEmailSentAt: new Date('2026-09-27T11:00:00.000Z') } as unknown as OrderRecord, result: 'x' })));
+  });
+}
+
+for (const [helper, run] of GIB_HELPERS) {
+  test(`REVIEWFIX P-56(d) ${helper}: DISPATCH_INTENT_RECORDED -> ACCEPTED with its receipt commits once`, async () => {
+    const persisted = await assertCommitsOnce(DIR_SEED(), 'DIR->ACCEPTED', helper, () => run((c) => ({
+      commit: {
+        ...c,
+        confirmationEmailState: 'ACCEPTED',
+        confirmationEmailSentAt: HISTORY_SENT,
+        confirmationEmailAcceptedAt: HISTORY_SENT,
+        confirmationEmailProviderMessageId: 'msg-synthetic-1',
+        confirmationEmailDispatchLedger: [G_INTENT, G_SETTLED, G_ACCEPTANCE],
+      } as unknown as OrderRecord,
+      result: 'x',
+    })));
+    assert.deepEqual(
+      [persisted.confirmationEmailState, persisted.confirmationEmailSentAt, persisted.confirmationEmailAcceptedAt, persisted.confirmationEmailProviderMessageId, persisted.confirmationEmailHoldReason],
+      ['ACCEPTED', HISTORY_SENT, HISTORY_SENT, 'msg-synthetic-1', null],
+    );
+    assert.deepEqual(persisted.confirmationEmailDispatchLedger, [G_INTENT, G_SETTLED, G_ACCEPTANCE]);
+    assert.deepEqual(persisted.confirmationEmailRequestBinding, G_BINDING, 'binding untouched');
+  });
+
+  test(`REVIEWFIX P-56(d) ${helper}: DISPATCH_INTENT_RECORDED -> RECONCILIATION_REQUIRED with a NEW holdReason commits once`, async () => {
+    const persisted = await assertCommitsOnce(DIR_SEED(), 'DIR->RR hold', helper, () => run((c) => (
+      { commit: { ...c, confirmationEmailState: 'RECONCILIATION_REQUIRED', confirmationEmailHoldReason: 'ambiguous_dispatch' }, result: 'x' })));
+    assert.deepEqual([persisted.confirmationEmailState, persisted.confirmationEmailHoldReason], ['RECONCILIATION_REQUIRED', 'ambiguous_dispatch']);
+    assert.deepEqual(persisted.confirmationEmailDispatchLedger, [G_INTENT]);
+    // Control: the same holdReason change WITHOUT a state change is still refused (R5).
+    await assertRefusedPreservingCache(DIR_SEED(), /R5:confirmationEmailHoldReason/, 'hold without state change',
+      () => run((c) => ({ commit: { ...c, confirmationEmailHoldReason: 'ambiguous_dispatch' }, result: 'x' })));
+  });
+
+  test(`REVIEWFIX P-56(c) ${helper}: a confirmation_* audit APPEND commits once; rewriting the prefix is still refused`, async () => {
+    const appended = { type: 'confirmation_reconciled', at: HISTORY_SENT, meta: { providerMessageId: 'msg-synthetic-1' } };
+    const persisted = await assertCommitsOnce(closedHistoryOrder(), 'audit append', helper, () => run((c) => (
+      { commit: { ...c, auditEvents: [...(c.auditEvents ?? []), appended] } as unknown as OrderRecord, result: 'x' })));
+    assert.deepEqual(persisted.auditEvents, [{ type: 'confirmation_held', at: HISTORY_SENT }, appended]);
+    assert.equal(persisted.confirmationEmailState, 'ACCEPTED');
+    await assertRefusedPreservingCache(closedHistoryOrder(), /R6:auditEvents/, 'audit prefix rewritten', () => run((c) => (
+      { commit: { ...c, auditEvents: [appended] } as unknown as OrderRecord, result: 'x' })));
+  });
+}
+
+// ── REVIEWFIX P-55(b2): root.toJSON view whose providerMessageId GETTER runs only inside stringify ──
+//
+// Production order (actual source): assertNoConfirmationRequestBytes(order) ->
+// sanitized = { ...order } (scrubRetiredPrivateFields; an ENUMERABLE own
+// `toJSON` is copied as data) -> ref seal / intake contract (neither inspects
+// a root toJSON) -> body = JSON.stringify(sanitized) (calls sanitized.toJSON)
+// -> comparator on JSON.parse(body) -> adapter. The view's getter is therefore
+// invoked only during stringify, never by the shallow spread, so the sanitized
+// object and the written bytes can disagree:
+//   (i)   own id STORED, view serializes OTHER   -> exact R1 refusal (a sanitized-object comparison would ALLOW);
+//   (ii)  own id STORED, view serializes STORED  -> commits (control);
+//   (iii) own id OTHER,  view serializes STORED  -> commits (a sanitized-object comparison would REFUSE).
+// Seeds are closed-valid (G_BINDING, three-fact ledger, no ref), so no earlier guard intervenes.
+
+const STORED_MSG = 'msg-synthetic-1';
+
+interface RootViewProbe { toJsonCalls: number; getterCalls: number }
+
+function withRootJsonView(c: OrderRecord, ownId: string, serializedId: string, probe: RootViewProbe) {
+  const root = { ...c, confirmationEmailProviderMessageId: ownId, shippingNote: 'root-view' } as unknown as Record<string, unknown>;
+  Object.defineProperty(root, 'toJSON', {
+    enumerable: true, // survives the scrub's shallow spread as own data
+    configurable: true,
+    writable: true,
+    value(this: Record<string, unknown>) {
+      probe.toJsonCalls += 1;
+      const { toJSON: _drop, ...rest } = this;
+      const view = { ...rest } as Record<string, unknown>;
+      delete view.confirmationEmailProviderMessageId;
+      Object.defineProperty(view, 'confirmationEmailProviderMessageId', {
+        enumerable: true,
+        configurable: true,
+        get() { probe.getterCalls += 1; return serializedId; },
+      });
+      return view;
+    },
+  });
+  return { commit: root as unknown as OrderRecord, result: 'x' };
+}
+
+for (const [helper, run] of REVIEWFIX_WRITERS) {
+  test(`REVIEWFIX P-55(b2) ${helper}: a root.toJSON view whose getter serializes a DIFFERENT id is refused R1 although the sanitized object holds the stored id`, async () => {
+    const probe: RootViewProbe = { toJsonCalls: 0, getterCalls: 0 };
+    await assertRefusedPreservingCache(closedHistoryOrder(), /R1:confirmationEmailProviderMessageId/, 'root view other id',
+      () => run((c) => withRootJsonView(c, STORED_MSG, 'msg-other', probe)));
+    assert.ok(probe.toJsonCalls >= 1, 'the root toJSON ran (inside stringify)');
+    assert.ok(probe.getterCalls >= 1, 'the view getter ran (inside stringify), so the refused value was materialized there');
+  });
+
+  test(`REVIEWFIX P-55(b2) ${helper}: a root.toJSON view serializing the STORED id commits once (control)`, async () => {
+    const probe: RootViewProbe = { toJsonCalls: 0, getterCalls: 0 };
+    const persisted = await assertCommitsOnce(closedHistoryOrder(), 'root view stored id', helper,
+      () => run((c) => withRootJsonView(c, STORED_MSG, STORED_MSG, probe)));
+    assert.equal(persisted.confirmationEmailProviderMessageId, STORED_MSG);
+    assert.equal(persisted.shippingNote, 'root-view', 'the unrelated edit landed through the view');
+    assert.equal('toJSON' in persisted, false, 'the written bytes are the view, not the method');
+    assert.ok(probe.toJsonCalls >= 1 && probe.getterCalls >= 1, 'value accessed during stringify');
+  });
+
+  test(`REVIEWFIX P-55(b2) ${helper}: own id DIFFERENT but the root view serializes the STORED id commits — the bytes, not the object, are judged`, async () => {
+    const probe: RootViewProbe = { toJsonCalls: 0, getterCalls: 0 };
+    const persisted = await assertCommitsOnce(closedHistoryOrder(), 'root view own differs', helper,
+      () => run((c) => withRootJsonView(c, 'msg-other', STORED_MSG, probe)));
+    assert.equal(persisted.confirmationEmailProviderMessageId, STORED_MSG, 'the written (and judged) id is the stored one');
+    assert.ok(probe.toJsonCalls >= 1 && probe.getterCalls >= 1, 'value accessed during stringify');
+  });
+}

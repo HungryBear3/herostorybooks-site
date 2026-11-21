@@ -20,6 +20,7 @@
  * rather than stopping at the first.
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,7 +40,7 @@ import {
 import { toAdminOrderDetail, toAdminOrderListItem } from '../src/lib/admin-order-dto.ts';
 import { manuallyApproveProof, retryOrderFulfillment } from '../src/lib/admin-actions.ts';
 import { ensureRecommendedTextLayout, NEW_PROOF_LAYOUT_VERSION } from '../src/lib/fulfillment-types.ts';
-import { fillerPage, padPageSet } from './support/full-page-set.ts';
+import { createSc1Fixture, fillerPage, padPageSet, sc1BindSeed, sc1Pdf, withSc1Bytes } from './support/full-page-set.ts';
 
 const NAME = 'Zqxname Recipient';
 const PHONE = '+13125550177';
@@ -205,6 +206,28 @@ function printOrder(id: string, overrides: Partial<OrderRecord> = {}): OrderReco
   return order;
 }
 
+/** SC1: owned byte fixture shared by the bound seeds and the approval deps. */
+const SC1_FIXTURE = createSc1Fixture();
+/** Real fetch stays faked; only artifact byte reads are served by the owned fixture. */
+const SC1_DEPS: FulfillmentDeps = withSc1Bytes<FulfillmentDeps>({}, SC1_FIXTURE);
+
+/**
+ * The same effect-admissible order, carrying a genuine SC1 binding (ack and
+ * whole-book digests) and, when a cover URL is present, the complete
+ * URL + MD5 + SHA-256 cover tuple over served bytes.
+ */
+function boundPrintOrder(id: string, overrides: Partial<OrderRecord> = {}): OrderRecord {
+  const bound = sc1BindSeed(printOrder(id, overrides), { fixture: SC1_FIXTURE, acknowledged: true, approved: true });
+  if (!bound.printCoverArtifactUrl) return bound;
+  const cover = sc1Pdf(`cover ${id}`);
+  SC1_FIXTURE.uploads.set(bound.printCoverArtifactUrl, cover);
+  return {
+    ...bound,
+    printCoverMd5: crypto.createHash('md5').update(cover).digest('hex'),
+    printCoverSha256: crypto.createHash('sha256').update(cover).digest('hex'),
+  };
+}
+
 /** Financial, proof, artifact and contact fields no failure path may move. */
 const RETAINED = [
   'paymentStatus', 'priceCents', 'settledAmountCents', 'paidAt', 'stripeSessionId', 'stripePaymentIntentId',
@@ -274,9 +297,9 @@ DIRECT_FAILURES.forEach(([mode, expected, posts], index) => {
 
 test('approval 200 success control on the identical fixture binds the job and clears the error', () => withWorld('ok', async ({ provider }) => {
   const id = orderId(0x20);
-  await persistOrder(printOrder(id));
+  await persistOrder(boundPrintOrder(id));
   const before = (await getOrder(id))!;
-  const result = await approvePrintProof(id, PROOF_TOKEN);
+  const result = await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS);
   assert.deepEqual(result, { ok: true });
   assert.equal(provider.printPosts.length, 1);
   assertSentRealContact(provider.printPosts[0]);
@@ -288,7 +311,7 @@ test('approval 200 success control on the identical fixture binds the job and cl
   assert.equal(after.printSubmissionProofVersion, before.proofVersion);
   assert.equal(after.fulfillmentLastError ?? null, null);
   assert.deepEqual(retained(after), retained(before));
-  assert.deepEqual(await approvePrintProof(id, PROOF_TOKEN), { ok: true });
+  assert.deepEqual(await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS), { ok: true });
   assert.equal(provider.printPosts.length, 1, 'a completed job is never posted again');
 }));
 
@@ -297,17 +320,15 @@ const POST_FENCE_FAILURES: ReadonlyArray<[Mode, string, number]> = [
   ['http503', 'Lulu API error 503', 1],
   ['transport', 'Lulu print-job transport failed', 1],
   ['malformed', 'Lulu print-job response unreadable', 1],
-  ['auth401', 'Lulu auth failed 401', 0],
-  ['authTransport', 'Lulu auth unavailable', 0],
 ];
 
 POST_FENCE_FAILURES.forEach(([mode, expectedDetail, posts], index) => {
   test(`approval ${mode} after the attempt fence stays ambiguous, never re-posts, and persists no contact`, () => withWorld(mode, async ({ provider, logs }) => {
     const id = orderId(0x30 + index);
-    await persistOrder(printOrder(id));
+    await persistOrder(boundPrintOrder(id));
     const before = (await getOrder(id))!;
 
-    const first = await approvePrintProof(id, PROOF_TOKEN);
+    const first = await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS);
     const afterFirst = (await getOrder(id))!;
     // Fence and state semantics: unchanged by this correction.
     assert.deepEqual(first, { ok: false, error: 'print_submission_ambiguous' });
@@ -320,12 +341,12 @@ POST_FENCE_FAILURES.forEach(([mode, expectedDetail, posts], index) => {
     if (posts) assertSentRealContact(provider.printPosts[0]);
 
     // Every later approval or retry path refuses without another POST.
-    const second = await approvePrintProof(id, PROOF_TOKEN);
+    const second = await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS);
     assert.deepEqual(second, { ok: true }, 'existing idempotent claim abort');
     const manual = await manuallyApproveProof(id);
     assert.equal(manual.ok, false);
     assert.equal(manual.ok === false ? manual.status : 0, 409);
-    const retry = await retryOrderFulfillment(id);
+    const retry = await retryOrderFulfillment(id, SC1_DEPS);
     assert.equal(retry.ok, false);
     assert.equal(retry.ok === false ? retry.status : 0, 409);
     assert.equal(provider.printPosts.length, posts, 'no additional print-job POST');
@@ -361,12 +382,63 @@ POST_FENCE_FAILURES.forEach(([mode, expectedDetail, posts], index) => {
 
 // ── Before the attempt fence ──────────────────────────────────────────────────
 
+/**
+ * Standard-lane auth is prepared before the attempt fence
+ * (lulu.prepareStandardPrintTransport): a token failure leaves no marker and
+ * no POST, and its fixed value-free class is the only persisted detail.
+ */
+const PREPARED_AUTH_FAILURES: ReadonlyArray<[Mode, string]> = [
+  ['auth401', 'Lulu auth failed 401'],
+  ['authTransport', 'Lulu auth unavailable'],
+];
+
+PREPARED_AUTH_FAILURES.forEach(([mode, expectedDetail], index) => {
+  test(`approval ${mode} during prepared auth fails before the attempt with no marker, no POST and no contact`, () => withWorld(mode, async ({ provider, logs }) => {
+    const id = orderId(0x38 + index);
+    await persistOrder(boundPrintOrder(id));
+    const before = (await getOrder(id))!;
+
+    const first = await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS);
+    assert.deepEqual(first, { ok: false, error: 'print_submission_failed' });
+    assert.ok(provider.urls.includes(TOKEN_URL), 'the default token request ran');
+    const after = (await getOrder(id))!;
+    assert.equal(after.fulfillmentStatus, 'failed_manual_review');
+    assert.equal(after.printSubmissionAttemptedAt ?? null, null);
+    assert.equal(after.printJobId ?? null, null);
+    assert.equal(provider.printPosts.length, 0);
+    assert.deepEqual(retained(after), retained(before));
+
+    const second = await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS);
+    assert.equal(second.ok, false);
+    const manual = await manuallyApproveProof(id);
+    assert.equal(manual.ok === false ? manual.status : 0, 409);
+    assert.equal(provider.printPosts.length, 0);
+    assert.deepEqual(provider.unmatched, []);
+
+    const final = (await getOrder(id))!;
+    const leaks = leakSurfaces({
+      fulfillmentLastError: final.fulfillmentLastError,
+      adminListDto: toAdminOrderListItem(final),
+      adminDetailDto: toAdminOrderDetail(final),
+      approveReturn: first,
+      secondApproveReturn: second,
+      manualApproveReturn: manual,
+      auditEvents: final.auditEvents ?? [],
+      logs: logs.join('\n'),
+    });
+    assert.deepEqual(
+      { leaks, fulfillmentLastError: final.fulfillmentLastError },
+      { leaks: [], fulfillmentLastError: `print_submission_failed_before_attempt: ${expectedDetail}` },
+    );
+  }));
+});
+
 test('approval default cover-dimension 500 echo fails before the attempt with no marker, no POST and no contact', () => withWorld('cover500', async ({ provider, logs }) => {
   const id = orderId(0x40);
-  await persistOrder(printOrder(id, { printCoverArtifactUrl: null, printCoverMd5: null }));
+  await persistOrder(boundPrintOrder(id, { printCoverArtifactUrl: null, printCoverMd5: null }));
   const before = (await getOrder(id))!;
 
-  const first = await approvePrintProof(id, PROOF_TOKEN);
+  const first = await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS);
   assert.deepEqual(first, { ok: false, error: 'print_submission_failed' });
   assert.ok(provider.urls.includes(COVER_URL), 'the default cover-dimension path ran');
   const after = (await getOrder(id))!;
@@ -377,7 +449,7 @@ test('approval default cover-dimension 500 echo fails before the attempt with no
   assert.deepEqual(retained(after), retained(before));
 
   // Not retried through retryOrderFulfillment: that would regenerate the book.
-  const second = await approvePrintProof(id, PROOF_TOKEN);
+  const second = await approvePrintProof(id, PROOF_TOKEN, SC1_DEPS);
   assert.equal(second.ok, false);
   const manual = await manuallyApproveProof(id);
   assert.equal(manual.ok === false ? manual.status : 0, 409);
@@ -403,7 +475,7 @@ test('approval default cover-dimension 500 echo fails before the attempt with no
 
 test('approval valid release-guard control keeps its finite refusal code before the attempt', () => withWorld('coverGuard', async ({ provider, logs }) => {
   const id = orderId(0x41);
-  await persistOrder(printOrder(id, { printCoverArtifactUrl: null, printCoverMd5: null }));
+  await persistOrder(boundPrintOrder(id, { printCoverArtifactUrl: null, printCoverMd5: null }));
   // While the default cover-dimension request is open, the acknowledged proof
   // version moves: the boundary re-check must refuse before the attempt fence.
   provider.onCover = async () => {
@@ -412,10 +484,10 @@ test('approval valid release-guard control keeps its finite refusal code before 
       result: null,
     }), { notFound: () => null });
   };
-  const deps: FulfillmentDeps = {
+  const deps: FulfillmentDeps = withSc1Bytes<FulfillmentDeps>({
     buildPrintCoverPdf: () => Buffer.from('%PDF-1.4 synthetic cover'),
     uploadArtifact: async (oid, _buffer, filename) => `https://cdn.example.invalid/${oid}/${filename}`,
-  };
+  }, SC1_FIXTURE);
   const first = await approvePrintProof(id, PROOF_TOKEN, deps);
   assert.deepEqual(first, { ok: false, error: 'print_submission_failed' });
   assert.ok(provider.urls.includes(COVER_URL), 'the default cover-dimension path ran');

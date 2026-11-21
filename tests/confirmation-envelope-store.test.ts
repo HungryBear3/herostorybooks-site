@@ -1328,37 +1328,118 @@ function importsModuleMatching(text: string, pattern: string): boolean {
   ).test(text);
 }
 
-/** A3-4 R2 AM-S4: the snapshot producer is the one application importer. */
+/** A3-4 R2 AM-S4: the snapshot producer is the one application importer of
+ *  the STORE (and of the config at large). r4 never widens this set. */
 const A3_4_STORE_IMPORTERS = new Set(['src/lib/confirmation-envelope-producer.ts']);
 
-test('no application runtime file other than the A3-4 snapshot producer imports the envelope store or its config', () => {
-  const offenders: string[] = [];
+/**
+ * r4 (GUARD-DECLARATION-CORRECTION2-SEALED config_imports): config reach is
+ * split from store reach. These three consumers may reach the CONFIG module
+ * only, through exactly one named import statement of exactly these bindings —
+ * flag resolvers and two public, non-secret binding constants. None of them
+ * may reach the store, and no other file gains anything.
+ */
+const R4_CONFIG_CONSUMERS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['src/lib/confirmation-email-delivery.ts', [
+    'resolveConfirmationIntentFenceConfig', 'CONFIRMATION_ENVELOPE_ACCOUNT_LABEL', 'CONFIRMATION_ENVELOPE_TEMPLATE_VERSION',
+  ]],
+  ['src/lib/confirmation-email-reconciliation.ts', ['resolveConfirmationIntentFenceConfig', 'resolveConfirmationReconciliationCapability']],
+  ['src/lib/confirmation-email-sweep.ts', ['resolveConfirmationIntentFenceConfig']],
+]);
+
+/** Every module edge (from / dynamic import / require / side-effect import) to `pattern`. */
+function moduleEdgeCount(text: string, pattern: string): number {
+  const specifier = String.raw`['"\`][^'"\`]*${pattern}[^'"\`]*['"\`]`;
+  const edge = new RegExp(
+    [
+      String.raw`\bfrom\s+${specifier}`,
+      String.raw`\bimport\s*\(\s*${specifier}`,
+      String.raw`\brequire\s*\(\s*${specifier}`,
+      String.raw`\bimport\s+${specifier}`,
+    ].join('|'),
+    'g',
+  );
+  return [...text.matchAll(edge)].length;
+}
+
+/** Why `text` (as file `rel`) may not reach the config, or [] when it may. */
+function configReachOffenders(rel: string, text: string): string[] {
+  const edges = moduleEdgeCount(text, 'confirmation-envelope-config');
+  if (edges === 0) return [];
+  const allowed = R4_CONFIG_CONSUMERS.get(rel);
+  if (!allowed) return [`${rel} reaches the envelope config`];
+  const named = [...text.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*['"]\.\/confirmation-envelope-config\.ts['"]/g)];
+  if (edges !== 1 || named.length !== 1) return [`${rel} must reach the config through exactly one named import statement (${edges} edges)`];
+  const bindings = named[0]![1]!.split(',').map((binding) => binding.trim()).filter((binding) => binding.length > 0);
+  const exact = bindings.length === allowed.length
+    && bindings.every((binding) => allowed.includes(binding))
+    && allowed.every((binding) => bindings.includes(binding));
+  return exact ? [] : [`${rel} config bindings ${JSON.stringify(bindings)} are not ${JSON.stringify(allowed)}`];
+}
+
+test('no application runtime file other than the A3-4 snapshot producer imports the envelope store; r4 config consumers are exact', () => {
+  const storeOffenders: string[] = [];
+  const configOffenders: string[] = [];
   for (const file of [...sourceFiles('src'), ...sourceFiles('scripts')]) {
     const rel = path.relative(REPO, file);
     if (NEW_PATHS.has(rel)) continue;
     if (A3_4_STORE_IMPORTERS.has(rel)) continue;
-    if (importsModuleMatching(readFileSync(file, 'utf8'), 'confirmation-envelope-(store|config)')) {
-      offenders.push(rel);
-    }
+    const text = readFileSync(file, 'utf8');
+    if (importsModuleMatching(text, 'confirmation-envelope-store')) storeOffenders.push(rel);
+    configOffenders.push(...configReachOffenders(rel, text));
   }
   assert.deepEqual(
-    offenders,
+    storeOffenders,
     [],
-    'A3-4 R2 adds exactly one application caller, the snapshot producer; the dispatcher is A3-5',
+    'A3-4 R2 adds exactly one application caller of the store, the snapshot producer; r4 adds none',
   );
+  assert.deepEqual(configOffenders, [], 'only the three r4 consumers reach the config, each with its exact set');
   // The producer is reached only through its own entry points: delivery,
-  // kickoff and sweep import neither the store nor its config.
+  // kickoff and sweep never import the store; kickoff never the config either.
   for (const rel of [
     'src/lib/confirmation-email-delivery.ts',
     'src/lib/order-confirmation-kickoff.ts',
     'src/lib/confirmation-email-sweep.ts',
+    'src/lib/confirmation-email-reconciliation.ts',
   ]) {
     assert.equal(
-      importsModuleMatching(readFileSync(path.join(REPO, rel), 'utf8'), 'confirmation-envelope-(store|config)'),
+      importsModuleMatching(readFileSync(path.join(REPO, rel), 'utf8'), 'confirmation-envelope-store'),
       false,
-      `${rel} must not import the envelope store or its config`,
+      `${rel} must not import the envelope store`,
     );
   }
+  assert.equal(
+    importsModuleMatching(readFileSync(path.join(REPO, 'src/lib/order-confirmation-kickoff.ts'), 'utf8'), 'confirmation-envelope-(store|config)'),
+    false,
+    'the kickoff reaches neither the store nor its config',
+  );
+});
+
+test('r4 config-reach guard: every widening is an offender, and prose is not an edge', () => {
+  const delivery = 'src/lib/confirmation-email-delivery.ts';
+  const sweep = 'src/lib/confirmation-email-sweep.ts';
+  const exact = "import {\n  resolveConfirmationIntentFenceConfig,\n  CONFIRMATION_ENVELOPE_ACCOUNT_LABEL,\n  CONFIRMATION_ENVELOPE_TEMPLATE_VERSION,\n} from './confirmation-envelope-config.ts';";
+  assert.deepEqual(configReachOffenders(delivery, exact), [], 'control: the exact sealed statement');
+  const cases: Array<[string, string, string]> = [
+    ['extra binding', delivery, exact.replace('TEMPLATE_VERSION,\n}', 'TEMPLATE_VERSION,\n  resolveConfirmationEnvelopeStoreCredential,\n}')],
+    ['missing binding', delivery, exact.replace('  CONFIRMATION_ENVELOPE_ACCOUNT_LABEL,\n', '')],
+    ['alias', delivery, exact.replace('CONFIRMATION_ENVELOPE_ACCOUNT_LABEL,', 'CONFIRMATION_ENVELOPE_ACCOUNT_LABEL as label,')],
+    ['duplicate statement', delivery, `${exact}\n${exact}`],
+    ['namespace import', delivery, "import * as config from './confirmation-envelope-config.ts';"],
+    ['dynamic import', delivery, "const config = await import('./confirmation-envelope-config.ts');"],
+    ['require', delivery, "const config = require('./confirmation-envelope-config.ts');"],
+    ['side-effect import', delivery, "import './confirmation-envelope-config.ts';"],
+    ['type edge beside the named one', delivery, `${exact}\nimport type { ConfirmationFlagConfig } from './confirmation-envelope-config.ts';`],
+    ['sweep borrowing delivery’s constants', sweep, "import { resolveConfirmationIntentFenceConfig, CONFIRMATION_ENVELOPE_ACCOUNT_LABEL } from './confirmation-envelope-config.ts';"],
+    ['unlisted module', 'src/lib/order-confirmation-kickoff.ts', "import { resolveConfirmationIntentFenceConfig } from './confirmation-envelope-config.ts';"],
+  ];
+  for (const [label, rel, text] of cases) {
+    assert.notDeepEqual(configReachOffenders(rel, text), [], label);
+  }
+  // A config consumer reaching the store is a STORE offender regardless of its config grant.
+  assert.equal(importsModuleMatching(`${exact}\nimport { createConfirmationEnvelopeStore } from './confirmation-envelope-store.ts';`, 'confirmation-envelope-store'), true);
+  // Prose is not an edge.
+  assert.deepEqual(configReachOffenders('src/lib/order-confirmation-kickoff.ts', '// see ./confirmation-envelope-config.ts for the flags'), []);
 });
 
 test('the import guard would actually catch a caller', () => {

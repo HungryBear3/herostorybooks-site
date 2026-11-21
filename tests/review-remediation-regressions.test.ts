@@ -24,7 +24,7 @@ import type { FulfillmentDeps } from '../src/lib/fulfillment.ts';
 import { acceptPage, customerReviewActor, regeneratePage } from '../src/lib/page-review.ts';
 import { canonicalSourceHash, proofStoryFromPageArtifacts } from '../src/lib/review-source-identity.ts';
 import { defaultUploadArtifact as rebuildDefaultUploadArtifact } from '../src/lib/rebuild-print-order.ts';
-import { padPageSet } from './support/full-page-set.ts';
+import { padPageSet, withSc1Bytes } from './support/full-page-set.ts';
 
 const NOW = '2026-08-03T20:10:00.000Z';
 const TOKEN = 'ca55'.repeat(12);
@@ -269,7 +269,7 @@ test('initial digital proof URL is immutable and keyed by its persisted proof ve
         ],
       }),
       generateImages: async (prompts) => prompts.map((_, i) => `https://example.invalid/generated-page-${i}.png`),
-      buildPdf: async () => Buffer.from('%PDF synthetic immutable'),
+      buildPdf: async () => Buffer.from('%PDF-1.4synthetic immutable'),
       uploadArtifact: async (id, _buffer, filename) => {
         uploaded.push(filename);
         return `https://example.invalid/${id}/${filename}`;
@@ -277,7 +277,7 @@ test('initial digital proof URL is immutable and keyed by its persisted proof ve
       sleep: async () => {},
     };
 
-    const result = await triggerFulfillment(orderId, deps);
+    const result = await triggerFulfillment(orderId, withSc1Bytes(deps));
     assert.equal(result.status, 'started');
     const persisted = await getOrder(orderId);
     assert.ok(persisted?.proofVersion);
@@ -330,13 +330,13 @@ test('initial digital and print fulfillment never publish a proof from a stale r
               result: undefined,
             }));
           }
-          return Buffer.from('%PDF stale-source probe');
+          return Buffer.from('%PDF-1.4stale-source probe');
         },
-        buildPrintInteriorPdf: async () => Buffer.from('%PDF stale-source interior'),
+        buildPrintInteriorPdf: async () => Buffer.from('%PDF-1.4stale-source interior'),
         uploadArtifact: async (id, _buffer, filename) => `https://example.invalid/${id}/${filename}`,
         sleep: async () => {},
       };
-      await triggerFulfillment(orderId, deps);
+      await triggerFulfillment(orderId, withSc1Bytes(deps));
       const after = await getOrder(orderId);
       assert.equal(after?.childName, 'Synthetic Concurrent Change');
       assert.equal(after?.storyArtifactUrl ?? null, null, `${format} must discard a stale proof`);
@@ -363,7 +363,7 @@ test('initial digital and print fulfillment never publish a proof from a stale r
     };
     let refunded = false;
     let refundPdfCalls = 0;
-    await triggerFulfillment(refundOrderId, {
+    await triggerFulfillment(refundOrderId, withSc1Bytes<FulfillmentDeps>({
       generateStory: async () => {
         if (!refunded) {
           refunded = true;
@@ -382,11 +382,11 @@ test('initial digital and print fulfillment never publish a proof from a stale r
       generateImages: async (prompts) => prompts.map((_, i) => `https://example.invalid/refund-${i}.png`),
       buildPdf: async () => {
         refundPdfCalls += 1;
-        return Buffer.from('%PDF concurrent refund probe');
+        return Buffer.from('%PDF-1.4concurrent refund probe');
       },
       uploadArtifact: async (id, _buffer, filename) => `https://example.invalid/${id}/${filename}`,
       sleep: async () => {},
-    });
+    }));
     const afterRefund = await getOrder(refundOrderId);
     assert.equal(refundPdfCalls, 0, 'refund during story generation must stop before PDF build');
     assert.equal(afterRefund?.paymentStatus, 'refunded');
@@ -423,7 +423,7 @@ test('digital fulfillment stops before upload when refunded during proof renderi
       })),
     };
     let uploadCalls = 0;
-    await triggerFulfillment(orderId, {
+    await triggerFulfillment(orderId, withSc1Bytes<FulfillmentDeps>({
       generateStory: async () => story,
       generateImages: async (prompts) => prompts.map((_, i) => `https://example.invalid/digital-refund-${i}.png`),
       buildPdf: async () => {
@@ -436,14 +436,14 @@ test('digital fulfillment stops before upload when refunded during proof renderi
           },
           result: undefined,
         }));
-        return Buffer.from('%PDF digital refund preview');
+        return Buffer.from('%PDF-1.4digital refund preview');
       },
       uploadArtifact: async (id, _buffer, filename) => {
         uploadCalls += 1;
         return `https://example.invalid/${id}/${filename}`;
       },
       sleep: async () => {},
-    });
+    }));
     const after = await getOrder(orderId);
     assert.equal(uploadCalls, 0, 'refund during digital PDF build must stop before upload');
     assert.equal(after?.paymentStatus, 'refunded');
@@ -502,18 +502,18 @@ test('print fulfillment stops after a concurrent refund at every expensive artif
         }));
       };
 
-      await triggerFulfillment(orderId, {
+      await triggerFulfillment(orderId, withSc1Bytes<FulfillmentDeps>({
         generateStory: async () => story,
         generateImages: async (prompts) => prompts.map((_, i) => `https://example.invalid/print-refund-${i}.png`),
         buildPdf: async () => {
           previewCalls += 1;
           if (scenario.phase === 'preview') await refund();
-          return Buffer.from('%PDF print refund preview');
+          return Buffer.from('%PDF-1.4print refund preview');
         },
         buildPrintInteriorPdf: async () => {
           interiorCalls += 1;
           if (scenario.phase === 'interior') await refund();
-          return Buffer.from('%PDF print refund interior');
+          return Buffer.from('%PDF-1.4print refund interior');
         },
         uploadArtifact: async (id, _buffer, filename) => {
           uploadCalls += 1;
@@ -521,7 +521,7 @@ test('print fulfillment stops after a concurrent refund at every expensive artif
           return `https://example.invalid/${id}/${filename}`;
         },
         sleep: async () => {},
-      });
+      }));
 
       const after = await getOrder(orderId);
       assert.equal(previewCalls, scenario.expectedPreview, `${scenario.phase}: preview calls`);
@@ -550,10 +550,13 @@ test('default proof uploader creates nested immutable local paths', async () => 
   try {
     process.chdir(cwd);
     await persistOrder(order(orderId, { pageArtifacts: padPageSet([page()]) }));
-    const built = await buildProofArtifactFromPageArtifacts(orderId, {
-      buildPdf: async () => Buffer.from('%PDF nested path'),
-    });
-    assert.equal(built.ok, true);
+    // The REAL default local uploader still performs the nested exclusive write;
+    // its exact bytes are recorded only so SC1 readback can verify them.
+    const built = await buildProofArtifactFromPageArtifacts(orderId, withSc1Bytes<FulfillmentDeps>({
+      buildPdf: async () => Buffer.from('%PDF-1.4 nested path'),
+      uploadArtifact: fulfillmentDefaultUploadArtifact,
+    }));
+    assert.equal(built.ok, true, built.ok ? undefined : built.error);
     if (!built.ok) return;
     assert.equal(
       existsSync(path.join(cwd, '.data', 'artifacts', orderId, 'proofs', `${built.proofVersion}.pdf`)),

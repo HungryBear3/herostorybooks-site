@@ -232,7 +232,7 @@ async function runScenario() {
 }
 
 function runChild(): { results: { name: string; ok: boolean; error?: string }[] | null; stderr: string; status: number } {
-  const env = { ...process.env, [SCENARIO_FLAG]: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env, [SCENARIO_FLAG]: '1' }; // type annotation only
   delete env.NODE_TEST_CONTEXT;
   let stdout = '';
   let stderr = '';
