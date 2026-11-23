@@ -25,7 +25,21 @@ name: Hosted build qualification
 #     trusted fd that is closed before any package code runs.
 #   - BUILD_ID is read by a trusted no-follow bounded reader in its own
 #     offline sandbox; only its stdout is captured. Absence is not success.
-#   - Artifact: safe logs, proofs and summaries only, retention 1 day.
+#   - Artifact-only oracle (candidate only, before worktree cleanup): the
+#     pinned original bundle test module is never executed or imported. Its
+#     literal spans (lines 15-18, 29-48, 129-148, one LF between spans) form a
+#     standalone oracle that must match its own SHA-256 pin. A trusted selector
+#     in the same offline containment copies every regular text member below
+#     .next/static and .next/server (symlinks, non-regular members and unsafe
+#     names fail closed) into a fresh retained tree, a deterministic ZIP and a
+#     sorted per-member path/size/SHA-256/CRC-32 manifest. The literal oracle
+#     then runs (node --test, raw TAP) with only that retained tree as its cwd,
+#     and a trusted verifier re-hashes the tree and every ZIP entry in memory
+#     against the manifest.
+#   - Artifact: one complete bundle (inner ZIP <= 7 MiB, selected inventory
+#     <= 128 MiB, staged total <= 8 MiB - 64 KiB). It is uploaded only after
+#     the staging step succeeds and sets its output. Otherwise bounded
+#     diagnostic logs go up under a separate name. Retention 7 days.
 #
 # Existing CI (.github/workflows/ci.yml) runs only for main/PRs to main and is
 # not affected by this workflow.
@@ -55,6 +69,12 @@ jobs:
       BASELINE_SHA: e23c944d970c2afd53791b5fed1cd8877ddf16fe
       CANDIDATE_SHA: ${{ github.sha }}
       HSBQ: /srv/hsbq
+      PREDECESSOR_SHA: 30eadd2be99eb86d11effeddb22b9cb6ee3e38c4
+      PREDECESSOR_TREE: 19de0b40409140efb66f9b9b45dbc24d3eac0959
+      PREDECESSOR_WORKFLOW_SHA256: dbbf07d2755fb609ede2c1a53a64a71a5c668058cf4e7fdc9ddd7f6c97e92d73
+      WORKFLOW_PATH: .github/workflows/hosted-build-qualification.yml
+      ORIGINAL_TEST_SHA256: b03da02992e4866f32cc966c734c155f5d1a3c34494c95a715d8ae8067bd74f3
+      ORACLE_SHA256: 1a2af88052193e211ea6c40b838da89e5825a44acc131f873d5580bb53a5c09d
     steps:
       - name: Checkout candidate (shallow, credentials not persisted)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -71,9 +91,17 @@ jobs:
             fail "checkout left an auth extraheader configured"
           fi
           GIT_TERMINAL_PROMPT=0 git -c credential.helper= fetch --no-tags --no-recurse-submodules --depth=1 \
-            https://github.com/HungryBear3/herostorybooks-site.git "$BASELINE_SHA"
+            https://github.com/HungryBear3/herostorybooks-site.git "$BASELINE_SHA" "$PREDECESSOR_SHA"
           [ "$(git cat-file -t "$BASELINE_SHA")" = commit ] || fail "baseline commit not present"
           [ "$(git cat-file -t "$CANDIDATE_SHA")" = commit ] || fail "candidate commit not present"
+          [ "$(git cat-file -t "$PREDECESSOR_SHA")" = commit ] || fail "predecessor commit not present"
+          [ "$(git rev-parse "$PREDECESSOR_SHA^{tree}")" = "$PREDECESSOR_TREE" ] || fail "predecessor tree mismatch"
+          changed="$(git diff --no-renames --name-only "$PREDECESSOR_SHA" "$CANDIDATE_SHA")"
+          [ "$changed" = "$WORKFLOW_PATH" ] || fail "candidate differs from predecessor outside $WORKFLOW_PATH"
+          [ "$(git cat-file blob "$PREDECESSOR_SHA:$WORKFLOW_PATH" | sha256sum | cut -d' ' -f1)" = "$PREDECESSOR_WORKFLOW_SHA256" ] \
+            || fail "predecessor workflow pin mismatch"
+          echo "predecessor: $PREDECESSOR_SHA tree $PREDECESSOR_TREE"
+          echo "workflow $WORKFLOW_PATH sha256 $(git cat-file blob "$CANDIDATE_SHA:$WORKFLOW_PATH" | sha256sum | cut -d' ' -f1)"
           echo "baseline tree:  $(git rev-parse "$BASELINE_SHA^{tree}")"
           echo "candidate tree: $(git rev-parse "$CANDIDATE_SHA^{tree}")"
 
@@ -160,6 +188,9 @@ jobs:
             prep) exec npm ci --ignore-scripts --no-audit --no-fund ;;
             rebuild) exec npm rebuild --foreground-scripts ;;
             build) exec npm run build ;;
+            select) exec /opt/node/bin/node /ctl/select.mjs ;;
+            oracle) exec /opt/node/bin/node --test --test-reporter=tap /ctl/oracle/artifact-only-oracle.ts ;;
+            verify) exec /opt/node/bin/node /ctl/verify.mjs ;;
           esac
           exit 96
           EOF
@@ -177,7 +208,7 @@ jobs:
           const argv = process.argv.slice(2);
           const [role, phase, hNet, hPid, hMnt, hIpc, hUts, hostIp, gateway, decoyPortRaw] = argv;
           const decoyPort = Number(decoyPortRaw);
-          const offline = phase === 'rebuild' || phase === 'build';
+          const offline = phase === 'rebuild' || phase === 'build' || phase === 'select' || phase === 'oracle' || phase === 'verify';
           const NS = ['net', 'pid', 'mnt', 'ipc', 'uts'];
           const HOST = { net: hNet, pid: hPid, mnt: hMnt, ipc: hIpc, uts: hUts };
           const REQUIRED_ENV = {
@@ -375,6 +406,407 @@ jobs:
           }
           EOF
 
+          # ── Trusted artifact selector (offline sandbox; ro tree, rw /export) ─
+          sudo -n tee "$HSBQ/ctl/select.mjs" >/dev/null <<'EOF'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          import zlib from 'node:zlib';
+
+          // Copies every regular file whose path matches the oracle TEXT filter,
+          // recursively below .next/static and .next/server, into a fresh
+          // /export/tree, a deterministic ZIP and a per-member manifest.
+          const SRC = '/work/src';
+          const OUT = '/export';
+          const ROOTS = ['.next/static', '.next/server'];
+          const TEXT = /\.(?:[cm]?[jt]sx?|json|html|css|txt|map)$/;
+          const MAX_INVENTORY = 134217728;
+          const MAX_ZIP = 7340032;
+          const MAX_MEMBERS = 65535;
+          const MAX_ENTRIES = 500000;
+          const MAX_DEPTH = 64;
+          const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+          const decoder = new TextDecoder('utf-8', { fatal: true });
+          class Fail extends Error {}
+          const die = (reason) => { throw new Fail(reason); };
+          const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+          const bytewise = (a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+
+          function safeName(raw) {
+            let s;
+            try { s = decoder.decode(raw); } catch { die('name_not_utf8'); }
+            if (s === '' || s === '.' || s === '..') die('name_traversal');
+            for (const ch of s) {
+              const c = ch.codePointAt(0);
+              if (c < 0x20 || c === 0x7f || c === 0x2f || c === 0x5c) die('name_unsafe_char');
+            }
+            if (!Buffer.from(s, 'utf8').equals(raw)) die('name_not_roundtrip');
+            return s;
+          }
+
+          function requireDir(rel) {
+            const st = fs.lstatSync(SRC + '/' + rel);
+            if (st.isSymbolicLink() || !st.isDirectory()) die('root_not_directory');
+          }
+
+          let entries = 0;
+          function walk(rel, depth, members) {
+            if (depth > MAX_DEPTH) die('too_deep');
+            for (const raw of fs.readdirSync(SRC + '/' + rel, { encoding: 'buffer' })) {
+              entries += 1;
+              if (entries > MAX_ENTRIES) die('too_many_entries');
+              const r = rel + '/' + safeName(raw);
+              const st = fs.lstatSync(SRC + '/' + r);
+              if (st.isSymbolicLink()) die('symlink_member');
+              if (st.isDirectory()) walk(r, depth + 1, members);
+              else if (st.isFile()) { if (TEXT.test(r)) members.push(r); }
+              else die('nonregular_member');
+            }
+          }
+
+          function readMember(r, budget) {
+            const fd = fs.openSync(SRC + '/' + r, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            try {
+              const st = fs.fstatSync(fd);
+              if (!st.isFile()) die('nonregular_member');
+              if (st.size > budget) die('inventory_too_large');
+              const buf = Buffer.alloc(st.size);
+              let off = 0;
+              while (off < st.size) {
+                const n = fs.readSync(fd, buf, off, st.size - off, off);
+                if (n === 0) die('short_read');
+                off += n;
+              }
+              if (fs.readSync(fd, Buffer.alloc(1), 0, 1, st.size) !== 0) die('member_grew');
+              return buf;
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          function writeNew(path, data) {
+            const fd = fs.openSync(path, 'wx', 0o644);
+            try {
+              let off = 0;
+              while (off < data.length) off += fs.writeSync(fd, data, off, data.length - off);
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          function main() {
+            requireDir('.next');
+            for (const root of ROOTS) requireDir(root);
+            const members = [];
+            for (const root of ROOTS) walk(root, 1, members);
+            if (members.length < 1) die('no_text_members');
+            if (members.length > MAX_MEMBERS) die('too_many_members');
+            members.sort(bytewise);
+
+            const made = new Set();
+            const mkdirs = (relDir) => {
+              let cur = OUT + '/tree';
+              for (const part of relDir.split('/')) {
+                cur += '/' + part;
+                if (!made.has(cur)) { fs.mkdirSync(cur, { mode: 0o755 }); made.add(cur); }
+              }
+            };
+            fs.mkdirSync(OUT + '/tree', { mode: 0o755 });
+            for (const root of ROOTS) mkdirs(root);
+
+            const chunks = [];
+            const central = [];
+            const listed = [];
+            let zipLength = 0;
+            let total = 0;
+            const push = (b) => {
+              zipLength += b.length;
+              if (zipLength > MAX_ZIP) die('zip_too_large');
+              chunks.push(b);
+            };
+            for (const r of members) {
+              const data = readMember(r, MAX_INVENTORY - total);
+              total += data.length;
+              const crc = zlib.crc32(data) >>> 0;
+              let method = 8;
+              let comp = zlib.deflateRawSync(data, { level: 9 });
+              if (comp.length >= data.length) { method = 0; comp = data; }
+              const name = Buffer.from(r, 'utf8');
+              if (name.length > 0xffff) die('name_too_long');
+              const offset = zipLength;
+              const lh = Buffer.alloc(30);
+              lh.writeUInt32LE(0x04034b50, 0);
+              lh.writeUInt16LE(20, 4);
+              lh.writeUInt16LE(0x0800, 6);
+              lh.writeUInt16LE(method, 8);
+              lh.writeUInt16LE(0, 10);
+              lh.writeUInt16LE(0x0021, 12);
+              lh.writeUInt32LE(crc, 14);
+              lh.writeUInt32LE(comp.length, 18);
+              lh.writeUInt32LE(data.length, 22);
+              lh.writeUInt16LE(name.length, 26);
+              lh.writeUInt16LE(0, 28);
+              push(lh);
+              push(name);
+              push(comp);
+              central.push({ name, method, crc, csize: comp.length, usize: data.length, offset });
+              listed.push({ path: r, size: data.length, sha256: sha256(data), crc32: crc.toString(16).padStart(8, '0'),
+                method, compressed_size: comp.length, local_header_offset: offset });
+              mkdirs(r.slice(0, r.lastIndexOf('/')));
+              writeNew(OUT + '/tree/' + r, data);
+            }
+
+            const cdStart = zipLength;
+            for (const c of central) {
+              const h = Buffer.alloc(46);
+              h.writeUInt32LE(0x02014b50, 0);
+              h.writeUInt16LE(20, 4);
+              h.writeUInt16LE(20, 6);
+              h.writeUInt16LE(0x0800, 8);
+              h.writeUInt16LE(c.method, 10);
+              h.writeUInt16LE(0, 12);
+              h.writeUInt16LE(0x0021, 14);
+              h.writeUInt32LE(c.crc, 16);
+              h.writeUInt32LE(c.csize, 20);
+              h.writeUInt32LE(c.usize, 24);
+              h.writeUInt16LE(c.name.length, 28);
+              h.writeUInt16LE(0, 30);
+              h.writeUInt16LE(0, 32);
+              h.writeUInt16LE(0, 34);
+              h.writeUInt16LE(0, 36);
+              h.writeUInt32LE(0, 38);
+              h.writeUInt32LE(c.offset, 42);
+              push(h);
+              push(c.name);
+            }
+            const cdSize = zipLength - cdStart;
+            const eocd = Buffer.alloc(22);
+            eocd.writeUInt32LE(0x06054b50, 0);
+            eocd.writeUInt16LE(0, 4);
+            eocd.writeUInt16LE(0, 6);
+            eocd.writeUInt16LE(central.length, 8);
+            eocd.writeUInt16LE(central.length, 10);
+            eocd.writeUInt32LE(cdSize, 12);
+            eocd.writeUInt32LE(cdStart, 16);
+            eocd.writeUInt16LE(0, 20);
+            push(eocd);
+            const zip = Buffer.concat(chunks);
+            const zipSha = sha256(zip);
+            const manifest = {
+              format: 'hsbq-artifact-only-oracle-manifest-v1',
+              roots: ROOTS,
+              text_filter: TEXT.source,
+              selection: 'every regular file below each root whose path matches text_filter; symlinks, non-regular members and unsafe names fail closed',
+              path_order: 'utf-8 bytewise ascending',
+              member_count: listed.length,
+              inventory_bytes: total,
+              zip: {
+                file: 'bundle.zip', bytes: zip.length, sha256: zipSha, entries: central.length,
+                central_directory_offset: cdStart, central_directory_bytes: cdSize,
+                layout: 'local headers in member order, no data descriptors, no extra fields, utf-8 names (flag 0x0800), method 8 deflate or 0 stored, dos date 1980-01-01',
+              },
+              members: listed,
+            };
+            const mbuf = Buffer.from(JSON.stringify(manifest) + '\n', 'utf8');
+            writeNew(OUT + '/bundle.zip', zip);
+            writeNew(OUT + '/manifest.json', mbuf);
+            process.stdout.write('SELECT_OK members=' + listed.length + ' inventory_bytes=' + total + ' zip_bytes=' + zip.length
+              + ' zip_sha256=' + zipSha + ' manifest_sha256=' + sha256(mbuf) + '\n');
+          }
+
+          try {
+            main();
+          } catch (e) {
+            const why = e instanceof Fail ? e.message : 'error_' + String((e && (e.code || e.message)) || 'unknown');
+            process.stdout.write('SELECT_FAIL ' + why.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 80) + '\n');
+            process.exit(1);
+          }
+          EOF
+
+          # ── Trusted independent verifier (offline sandbox; ro /export) ─────
+          sudo -n tee "$HSBQ/ctl/verify.mjs" >/dev/null <<'EOF'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          import zlib from 'node:zlib';
+
+          // Re-derives the oracle input set from the retained tree and checks it,
+          // and every ZIP entry (decoded in memory only), against the manifest.
+          const X = '/export';
+          const TEXT = /\.(?:[cm]?[jt]sx?|json|html|css|txt|map)$/;
+          const MAX_INVENTORY = 134217728;
+          const MAX_ZIP = 7340032;
+          const MAX_MANIFEST = 33554432;
+          const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+          class Fail extends Error {}
+          const die = (reason) => { throw new Fail(reason); };
+          const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+          const bytewise = (a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+
+          function readExact(path, max) {
+            const fd = fs.openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            try {
+              const st = fs.fstatSync(fd);
+              if (!st.isFile()) die('nonregular');
+              if (st.size > max) die('too_large');
+              const buf = Buffer.alloc(st.size);
+              let off = 0;
+              while (off < st.size) {
+                const n = fs.readSync(fd, buf, off, st.size - off, off);
+                if (n === 0) die('short_read');
+                off += n;
+              }
+              if (fs.readSync(fd, Buffer.alloc(1), 0, 1, st.size) !== 0) die('grew');
+              return buf;
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          function walk(rel, out) {
+            for (const name of fs.readdirSync(X + '/tree/' + rel).sort(bytewise)) {
+              const r = rel + '/' + name;
+              const st = fs.lstatSync(X + '/tree/' + r);
+              if (st.isSymbolicLink()) die('tree_symlink');
+              if (st.isDirectory()) walk(r, out);
+              else if (st.isFile()) out.push(r);
+              else die('tree_nonregular');
+            }
+            return out;
+          }
+
+          function main() {
+            const mbuf = readExact(X + '/manifest.json', MAX_MANIFEST);
+            const m = JSON.parse(mbuf.toString('utf8'));
+            const members = m.members;
+            if (!Array.isArray(members) || members.length < 1 || members.length > 65535) die('manifest_members');
+            if (m.member_count !== members.length) die('manifest_count');
+            let total = 0;
+            for (let i = 0; i < members.length; i += 1) {
+              const e = members[i];
+              if (typeof e.path !== 'string' || !(e.path.startsWith('.next/static/') || e.path.startsWith('.next/server/'))) die('manifest_root');
+              if (e.path.split('/').some((s) => s === '' || s === '.' || s === '..')) die('manifest_traversal');
+              if (!TEXT.test(e.path)) die('manifest_not_text');
+              if (i > 0 && bytewise(members[i - 1].path, e.path) >= 0) die('manifest_order');
+              if (!Number.isSafeInteger(e.size) || e.size < 0) die('manifest_size');
+              if (typeof e.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(e.sha256)) die('manifest_sha256');
+              total += e.size;
+            }
+            if (total !== m.inventory_bytes || total > MAX_INVENTORY) die('manifest_inventory');
+
+            const top = fs.readdirSync(X + '/tree');
+            if (top.length !== 1 || top[0] !== '.next') die('tree_top');
+            const st = fs.lstatSync(X + '/tree/.next');
+            if (st.isSymbolicLink() || !st.isDirectory()) die('tree_next');
+            const roots = fs.readdirSync(X + '/tree/.next').sort(bytewise);
+            if (roots.length !== 2 || roots[0] !== 'server' || roots[1] !== 'static') die('tree_roots');
+            const files = walk('.next', []);
+            files.sort(bytewise);
+            if (files.length !== members.length) die('tree_member_count');
+            let inputs = 0;
+            for (let i = 0; i < files.length; i += 1) {
+              if (files[i] !== members[i].path) die('tree_member_set');
+              if (TEXT.test(files[i])) inputs += 1;
+              const b = readExact(X + '/tree/' + files[i], MAX_INVENTORY);
+              if (b.length !== members[i].size || sha256(b) !== members[i].sha256) die('tree_member_hash');
+            }
+            if (inputs !== members.length) die('oracle_input_set');
+
+            const zip = readExact(X + '/bundle.zip', MAX_ZIP);
+            const zipSha = sha256(zip);
+            if (!m.zip || m.zip.sha256 !== zipSha || m.zip.bytes !== zip.length) die('zip_identity');
+            if (zip.length < 22) die('zip_short');
+            const eo = zip.length - 22;
+            if (zip.readUInt32LE(eo) !== 0x06054b50) die('zip_eocd');
+            if (zip.readUInt16LE(eo + 4) !== 0 || zip.readUInt16LE(eo + 6) !== 0 || zip.readUInt16LE(eo + 20) !== 0) die('zip_eocd_fields');
+            const count = zip.readUInt16LE(eo + 10);
+            if (zip.readUInt16LE(eo + 8) !== count || count !== members.length) die('zip_count');
+            const cdSize = zip.readUInt32LE(eo + 12);
+            const cdOff = zip.readUInt32LE(eo + 16);
+            if (cdOff + cdSize !== eo) die('zip_layout');
+            let p = cdOff;
+            let next = 0;
+            for (let i = 0; i < count; i += 1) {
+              const e = members[i];
+              if (p + 46 > eo || zip.readUInt32LE(p) !== 0x02014b50) die('zip_cd_sig');
+              const flags = zip.readUInt16LE(p + 8);
+              const method = zip.readUInt16LE(p + 10);
+              const crc = zip.readUInt32LE(p + 16);
+              const csize = zip.readUInt32LE(p + 20);
+              const usize = zip.readUInt32LE(p + 24);
+              const nlen = zip.readUInt16LE(p + 28);
+              const xlen = zip.readUInt16LE(p + 30);
+              const clen = zip.readUInt16LE(p + 32);
+              const off = zip.readUInt32LE(p + 42);
+              if (p + 46 + nlen > eo) die('zip_cd_bounds');
+              const name = zip.subarray(p + 46, p + 46 + nlen);
+              if (xlen !== 0 || clen !== 0 || flags !== 0x0800) die('zip_cd_fields');
+              if (!name.equals(Buffer.from(e.path, 'utf8'))) die('zip_name');
+              if (off !== next || off !== e.local_header_offset) die('zip_offset');
+              if (method !== e.method || (method !== 0 && method !== 8)) die('zip_method');
+              if (usize !== e.size || csize !== e.compressed_size || crc.toString(16).padStart(8, '0') !== e.crc32) die('zip_cd_values');
+              if (off + 30 > cdOff || zip.readUInt32LE(off) !== 0x04034b50) die('zip_local_sig');
+              if (zip.readUInt16LE(off + 6) !== flags || zip.readUInt16LE(off + 8) !== method || zip.readUInt32LE(off + 14) !== crc
+                || zip.readUInt32LE(off + 18) !== csize || zip.readUInt32LE(off + 22) !== usize
+                || zip.readUInt16LE(off + 26) !== nlen || zip.readUInt16LE(off + 28) !== 0) die('zip_local_fields');
+              if (!zip.subarray(off + 30, off + 30 + nlen).equals(name)) die('zip_local_name');
+              const ds = off + 30 + nlen;
+              const de = ds + csize;
+              if (de > cdOff) die('zip_data_bounds');
+              const data = zip.subarray(ds, de);
+              const raw = method === 8 ? zlib.inflateRawSync(data, { maxOutputLength: Math.max(1, usize) }) : data;
+              if (raw.length !== usize || (zlib.crc32(raw) >>> 0) !== crc || sha256(raw) !== e.sha256) die('zip_member_hash');
+              next = de;
+              p += 46 + nlen;
+            }
+            if (next !== cdOff || p !== eo) die('zip_trailing');
+            process.stdout.write('VERIFY_OK members=' + members.length + ' oracle_inputs=' + inputs + ' inventory_bytes=' + total
+              + ' zip_bytes=' + zip.length + ' zip_sha256=' + zipSha + ' manifest_sha256=' + sha256(mbuf) + '\n');
+          }
+
+          try {
+            main();
+          } catch (e) {
+            const why = e instanceof Fail ? e.message : 'error_' + String((e && (e.code || e.message)) || 'unknown');
+            process.stdout.write('VERIFY_FAIL ' + why.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 80) + '\n');
+            process.exit(1);
+          }
+          EOF
+
+          # ── Pinned artifact-only oracle (literal spans of the pinned test) ─
+          # The original test module is never executed or imported: its bytes
+          # are read from the candidate commit object and pinned, and the three
+          # literal spans (15-18, 29-48, 129-148, one LF between spans) form the
+          # standalone oracle, which must match its own pin exactly.
+          ORACLE_SRC="$RUNNER_TEMP/hsbq-oracle-src"
+          mkdir -m 0700 "$ORACLE_SRC"
+          oracle_matches=()
+          while IFS= read -r -d '' p; do
+            case "$p" in *.test.ts) ;; *) continue ;; esac
+            h="$(git -C "$GITHUB_WORKSPACE" cat-file blob "$CANDIDATE_SHA:$p" | sha256sum | cut -d' ' -f1)"
+            if [ "$h" = "$ORIGINAL_TEST_SHA256" ]; then oracle_matches+=("$p"); fi
+          done < <(git -C "$GITHUB_WORKSPACE" ls-tree -r -z --name-only "$CANDIDATE_SHA")
+          [ "${#oracle_matches[@]}" -eq 1 ] || fail "expected exactly one pinned original test, found ${#oracle_matches[@]}"
+          ORACLE_TEST_PATH="${oracle_matches[0]}"
+          git -C "$GITHUB_WORKSPACE" cat-file blob "$CANDIDATE_SHA:$ORACLE_TEST_PATH" >"$ORACLE_SRC/original.test.ts"
+          [ "$(sha256sum <"$ORACLE_SRC/original.test.ts" | cut -d' ' -f1)" = "$ORIGINAL_TEST_SHA256" ] || fail "original test pin mismatch"
+          {
+            sed -n '15,18p' "$ORACLE_SRC/original.test.ts"
+            echo
+            sed -n '29,48p' "$ORACLE_SRC/original.test.ts"
+            echo
+            sed -n '129,148p' "$ORACLE_SRC/original.test.ts"
+          } >"$ORACLE_SRC/artifact-only-oracle.ts"
+          [ "$(sha256sum <"$ORACLE_SRC/artifact-only-oracle.ts" | cut -d' ' -f1)" = "$ORACLE_SHA256" ] || fail "extracted oracle pin mismatch"
+          sudo -n install -d -o root -g root -m 0755 "$HSBQ/ctl/oracle"
+          sudo -n install -o root -g root -m 0644 "$ORACLE_SRC/artifact-only-oracle.ts" "$HSBQ/ctl/oracle/artifact-only-oracle.ts"
+          [ "$(sha256sum <"$HSBQ/ctl/oracle/artifact-only-oracle.ts" | cut -d' ' -f1)" = "$ORACLE_SHA256" ] || fail "installed oracle pin mismatch"
+          {
+            echo "original_test_path=$ORACLE_TEST_PATH"
+            echo "original_test_sha256=$ORIGINAL_TEST_SHA256"
+            echo "oracle_sha256=$ORACLE_SHA256"
+            echo "oracle_spans=15-18,29-48,129-148 (one LF between spans)"
+          } >"$HSBQ/logs/oracle-pins.txt"
+          echo "oracle pinned: $ORACLE_TEST_PATH -> /ctl/oracle/artifact-only-oracle.ts"
+
           # ── Host decoy service and its client check (host side, trusted) ───
           sudo -n tee "$HSBQ/host/decoy.mjs" >/dev/null <<'EOF'
           import net from 'node:net';
@@ -409,6 +841,10 @@ jobs:
           L="$HSBQ/logs/$label"
           SUM="$HSBQ/logs/summary-$label.txt"
           NODE="$NODE_PREFIX/bin/node"
+          X="$HSBQ/work/export-$label"
+          O="$L/oracle"
+          ORACLE_CMD='/opt/node/bin/node --test --test-reporter=tap /ctl/oracle/artifact-only-oracle.ts'
+          BUILD_RC=not_run
           : >"$SUM"
           rec() { printf '%s=%s\n' "$1" "$2" >>"$SUM"; }
           fail() { echo "::error::[$label] control failure: $1"; rec control_failure "$1"; exit 1; }
@@ -463,12 +899,16 @@ jobs:
             else
               args+=(--ro-bind "$HSBQ/ctl/etc-online" /etc)
             fi
-            if [ "$workmode" = rw ]; then
-              args+=(--bind "$W" /work --bind "$HSBQ/work/npm-cache" /work/home/.npm --bind "$W/tmp" /tmp)
-            else
-              args+=(--ro-bind "$W" /work --ro-bind "$W/tmp" /tmp)
-            fi
-            args+=(--chdir /work/src -- /usr/bin/setpriv --reuid=23456 --regid=23456 --clear-groups
+            local wd=/work/src
+            case "$workmode" in
+              rw) args+=(--bind "$W" /work --bind "$HSBQ/work/npm-cache" /work/home/.npm --bind "$W/tmp" /tmp) ;;
+              ro) args+=(--ro-bind "$W" /work --ro-bind "$W/tmp" /tmp) ;;
+              select) args+=(--ro-bind "$W" /work --ro-bind "$W/tmp" /tmp --bind "$X" /export) ;;
+              oracle) args+=(--ro-bind "$X/tree" /work); wd=/work ;;
+              verify) args+=(--ro-bind "$X" /export); wd=/export ;;
+              *) fail "bad_workmode_${workmode}" ;;
+            esac
+            args+=(--chdir "$wd" -- /usr/bin/setpriv --reuid=23456 --regid=23456 --clear-groups
               --inh-caps=-all --bounding-set=-all --no-new-privs --)
             sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -c \
               'proof="$1"; secs="$2"; shift 2; exec 3>"$proof"; exec timeout -k 15 "$secs" /usr/bin/bwrap "$@"' \
@@ -509,6 +949,7 @@ jobs:
             decoy_check
             phase build offline 270
             rec npm_build_exit "$PHASE_RC"
+            BUILD_RC="$PHASE_RC"
           else
             rec build_exit not_run
             rec npm_build_exit not_run
@@ -523,11 +964,145 @@ jobs:
           else
             fail "build_id_reader_failed_rc_${rc}"
           fi
+          proof_ok() { [ -f "$L/$1.proof" ] && [ "$(tail -n 1 "$L/$1.proof")" = "PROOF_OK $1" ]; }
+          sha_of() { sha256sum <"$1" | cut -d' ' -f1; }
+
+          # Artifact-only oracle (candidate only), before this tree is released:
+          # select -> literal oracle -> independent verify, each in the same
+          # offline containment with a fresh probe proof. Only trusted code runs.
+          oracle_flow() {
+            local rc bid sel vfy re n inv zb zs ms orc tap_status tap_sha want f
+            bid="$(sed -n 's/^build_id=//p' "$SUM" | tail -n 1)"
+            if ! [[ "$bid" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then rec oracle_retention not_run_no_build_id; return 0; fi
+            [ ! -e "$X" ] || fail export_dir_exists
+            sudo -n install -d -o 23456 -g 23456 -m 0700 "$X"
+            mkdir -m 0755 "$O"
+            [ "$(sha_of "$HSBQ/ctl/oracle/artifact-only-oracle.ts")" = "$ORACLE_SHA256" ] || fail oracle_pin_mismatch
+            cp -- "$HSBQ/ctl/oracle/artifact-only-oracle.ts" "$O/artifact-only-oracle.ts"
+
+            decoy_check
+            rc=0
+            rec select_started "$(now)"
+            run_sb offline select 90 "$L/select.proof" /bin/sh /ctl/wrapper.sh select "${nsargs[@]}" \
+              >"$L/select.log" 2>&1 </dev/null || rc=$?
+            rec select_finished "$(now)"
+            proof_ok select || fail "select_containment_proof_missing_or_failed_rc_${rc}"
+            rec select_proof ok
+            rec select_exit "$rc"
+            sel="$(tail -n 1 "$L/select.log")"
+            re='^SELECT_OK members=([0-9]+) inventory_bytes=([0-9]+) zip_bytes=([0-9]+) zip_sha256=([0-9a-f]{64}) manifest_sha256=([0-9a-f]{64})$'
+            if [ "$rc" -ne 0 ] || ! [[ "$sel" =~ $re ]]; then rec oracle_retention failed_select; return 0; fi
+            n="${BASH_REMATCH[1]}"; inv="${BASH_REMATCH[2]}"; zb="${BASH_REMATCH[3]}"; zs="${BASH_REMATCH[4]}"; ms="${BASH_REMATCH[5]}"
+            if [ "$n" -lt 1 ] || [ "$inv" -gt 134217728 ] || [ "$zb" -gt 7340032 ]; then rec oracle_retention failed_select_bounds; return 0; fi
+
+            decoy_check
+            rc=0
+            rec oracle_started "$(now)"
+            run_sb offline oracle 60 "$L/oracle.proof" /bin/sh /ctl/wrapper.sh oracle "${nsargs[@]}" \
+              >"$O/oracle.tap" 2>"$O/oracle.stderr.log" </dev/null || rc=$?
+            rec oracle_finished "$(now)"
+            proof_ok oracle || fail "oracle_containment_proof_missing_or_failed_rc_${rc}"
+            rec oracle_proof ok
+            orc="$rc"
+            rec oracle_command "$ORACLE_CMD"
+            rec oracle_cwd "/work (read-only bind of the retained artifact-only tree)"
+            rec oracle_exit "$orc"
+            tap_status=pass
+            for want in '# tests 1' '# pass 1' '# fail 0' '# cancelled 0' '# skipped 0' '# todo 0'; do
+              grep -qxF -- "$want" "$O/oracle.tap" || tap_status=fail
+            done
+            grep -Eqx '( {4})*ok [0-9]+ - production bundles carry no Vercel Analytics client, endpoint or queue' "$O/oracle.tap" || tap_status=fail
+            if grep -Eq '^ *not ok ' "$O/oracle.tap" || grep -qF '# SKIP' "$O/oracle.tap"; then tap_status=fail; fi
+            [ "$orc" -eq 0 ] || tap_status=fail
+            tap_sha="$(sha_of "$O/oracle.tap")"
+            rec oracle_tap "$tap_status"
+            rec oracle_tap_sha256 "$tap_sha"
+
+            decoy_check
+            rc=0
+            rec verify_started "$(now)"
+            run_sb offline verify 60 "$L/verify.proof" /bin/sh /ctl/wrapper.sh verify "${nsargs[@]}" \
+              >"$L/verify.log" 2>&1 </dev/null || rc=$?
+            rec verify_finished "$(now)"
+            proof_ok verify || fail "verify_containment_proof_missing_or_failed_rc_${rc}"
+            rec verify_proof ok
+            rec verify_exit "$rc"
+            vfy="$(tail -n 1 "$L/verify.log")"
+            re='^VERIFY_OK members=([0-9]+) oracle_inputs=([0-9]+) inventory_bytes=([0-9]+) zip_bytes=([0-9]+) zip_sha256=([0-9a-f]{64}) manifest_sha256=([0-9a-f]{64})$'
+            if [ "$rc" -ne 0 ] || ! [[ "$vfy" =~ $re ]]; then rec oracle_retention failed_verify; return 0; fi
+            if [ "${BASH_REMATCH[1]}" != "$n" ] || [ "${BASH_REMATCH[2]}" != "$n" ] || [ "${BASH_REMATCH[3]}" != "$inv" ] \
+              || [ "${BASH_REMATCH[4]}" != "$zb" ] || [ "${BASH_REMATCH[5]}" != "$zs" ] || [ "${BASH_REMATCH[6]}" != "$ms" ]; then
+              rec oracle_retention failed_verify_mismatch
+              return 0
+            fi
+
+            for f in bundle.zip manifest.json; do
+              sudo -n test -f "$X/$f" && sudo -n test ! -L "$X/$f" || fail "export_${f}_not_regular"
+              sudo -n setpriv --reuid=23456 --regid=23456 --clear-groups -- cat -- "$X/$f" >"$O/$f" || fail "export_${f}_copy_failed"
+            done
+            [ "$(stat -c %s "$O/bundle.zip")" = "$zb" ] && [ "$(sha_of "$O/bundle.zip")" = "$zs" ] || fail bundle_copy_mismatch
+            [ "$(sha_of "$O/manifest.json")" = "$ms" ] || fail manifest_copy_mismatch
+            rec oracle_members "$n"
+            rec oracle_inputs "$n"
+            rec oracle_inventory_bytes "$inv"
+            rec bundle_zip_bytes "$zb"
+            rec bundle_zip_sha256 "$zs"
+            rec manifest_sha256 "$ms"
+            {
+              echo "artifact=complete artifact-only oracle bundle (candidate)"
+              echo "label=$label"
+              echo "source_sha=$sha"
+              echo "source_tree=$(git -C "$GITHUB_WORKSPACE" rev-parse "$sha^{tree}")"
+              echo "predecessor_sha=$PREDECESSOR_SHA"
+              echo "predecessor_tree=$PREDECESSOR_TREE"
+              echo "workflow_path=$WORKFLOW_PATH"
+              echo "workflow_sha256=$(git -C "$GITHUB_WORKSPACE" cat-file blob "$sha:$WORKFLOW_PATH" | sha256sum | cut -d' ' -f1)"
+              echo "predecessor_workflow_sha256=$PREDECESSOR_WORKFLOW_SHA256"
+              echo "github_workflow_ref=$GITHUB_WORKFLOW_REF"
+              echo "github_workflow_sha=$GITHUB_WORKFLOW_SHA"
+              echo "github_run_id=$GITHUB_RUN_ID"
+              echo "github_run_attempt=$GITHUB_RUN_ATTEMPT"
+              echo "build_id=$bid"
+              echo "original_test_path=$ORACLE_TEST_PATH"
+              echo "original_test_sha256=$ORIGINAL_TEST_SHA256"
+              echo "oracle_file=artifact-only-oracle.ts"
+              echo "oracle_sha256=$(sha_of "$O/artifact-only-oracle.ts")"
+              echo "oracle_pinned_sha256=$ORACLE_SHA256"
+              echo "oracle_spans=15-18,29-48,129-148 of original test, one LF between spans"
+              echo "oracle_command=$ORACLE_CMD"
+              echo "oracle_cwd=/work (read-only bind of the retained artifact-only tree)"
+              echo "oracle_containment=offline bwrap, fresh net/pid/mnt/ipc/uts namespaces, uid 23456, probe PROOF_OK oracle"
+              echo "oracle_exit=$orc"
+              echo "oracle_tap=$tap_status"
+              echo "oracle_tap_file=oracle.tap"
+              echo "oracle_tap_sha256=$tap_sha"
+              echo "node_version=$("$NODE" --version)"
+              echo "selected_members=$n"
+              echo "oracle_inputs=$n"
+              echo "inventory_bytes=$inv"
+              echo "bundle_zip=bundle.zip"
+              echo "bundle_zip_bytes=$zb"
+              echo "bundle_zip_sha256=$zs"
+              echo "manifest=manifest.json"
+              echo "manifest_sha256=$ms"
+            } >"$O/identity.txt"
+            rec oracle_retention complete
+          }
+
+          if [ "$label" = candidate ] && [ "$BUILD_RC" = 0 ]; then
+            oracle_flow
+          elif [ "$label" = candidate ]; then
+            rec oracle_retention not_run_build_failed
+          else
+            rec oracle_retention not_applicable_baseline
+          fi
           rec work_used_before_release "$(df -B1 --output=used "$HSBQ/work" | tail -n 1 | tr -d ' ')"
 
-          # Release this tree (rm does not follow symlinks; one filesystem only).
+          # Release this tree and its export (rm does not follow symlinks; one filesystem only).
           sudo -n rm -rf --one-file-system "$W"
           [ ! -e "$W" ] || fail release_incomplete
+          if [ -e "$X" ]; then sudo -n rm -rf --one-file-system "$X"; fi
+          [ ! -e "$X" ] || fail export_release_incomplete
           mountpoint -q "$HSBQ/work" || fail work_image_unmounted
           mountpoint -q "$HSBQ/logs" || fail log_image_unmounted
           rec work_used_after_release "$(df -B1 --output=used "$HSBQ/work" | tail -n 1 | tr -d ' ')"
@@ -541,6 +1116,7 @@ jobs:
           EOF
 
           sudo -n chmod 0644 "$HSBQ/ctl/probe.mjs" "$HSBQ/ctl/read-buildid.mjs" \
+            "$HSBQ/ctl/select.mjs" "$HSBQ/ctl/verify.mjs" "$HSBQ/ctl/oracle/artifact-only-oracle.ts" \
             "$HSBQ/host/decoy.mjs" "$HSBQ/host/host-check.mjs"
           sudo -n chmod 0755 "$HSBQ/ctl/wrapper.sh" "$HSBQ/host/run-tree.sh"
           sudo -n chmod -R a+rX,go-w "$HSBQ/ctl"
@@ -563,6 +1139,7 @@ jobs:
             printf 'HOST_IP=%q\n' "$HOST_IP"
             printf 'GATEWAY=%q\n' "$GATEWAY"
             printf 'DECOY_PORT=%q\n' 47613
+            printf 'ORACLE_TEST_PATH=%q\n' "$ORACLE_TEST_PATH"
             printf 'HOST_NS_NET=%q\n' "${HNS[net]}"
             printf 'HOST_NS_PID=%q\n' "${HNS[pid]}"
             printf 'HOST_NS_MNT=%q\n' "${HNS[mnt]}"
@@ -614,6 +1191,14 @@ jobs:
               if [ -f "$f" ]; then echo "----- $t/$p.log (last 40 lines)"; tail -n 40 "$f"; fi
             done
           done
+          for f in select verify; do
+            if [ -f "$L/candidate/$f.log" ]; then echo "----- candidate/$f.log (last 20 lines)"; tail -n 20 "$L/candidate/$f.log"; fi
+          done
+          if [ -f "$L/candidate/oracle/oracle.tap" ]; then
+            echo "----- candidate/oracle/oracle.tap (raw, first 64 KiB)"
+            head -c 65536 "$L/candidate/oracle/oracle.tap"
+            echo
+          fi
           echo "::$tok::"
           cat "$L/run.txt" 2>/dev/null || true
           ok=1
@@ -624,31 +1209,165 @@ jobs:
             grep -Eqx 'build_id=[A-Za-z0-9_-]{1,64}' "$s" || ok=0
             if grep -q '^control_failure=' "$s"; then ok=0; fi
           done
+          c="$L/summary-candidate.txt"
+          oracle_ok=1
+          if [ -f "$c" ]; then
+            grep -qx 'oracle_retention=complete' "$c" || oracle_ok=0
+            grep -qx 'oracle_exit=0' "$c" || oracle_ok=0
+            grep -qx 'oracle_tap=pass' "$c" || oracle_ok=0
+          else
+            oracle_ok=0
+          fi
           if [ "$ok" != 1 ]; then
             echo "::error::qualification not satisfied: both builds must exit 0 with a BUILD_ID (see summaries)"
             exit 1
           fi
-          echo "both builds exited 0 with a BUILD_ID"
+          if [ "$oracle_ok" != 1 ]; then
+            echo "::error::artifact-only oracle not satisfied on the complete retained candidate bundle (see candidate summary and oracle.tap)"
+            exit 1
+          fi
+          echo "both builds exited 0 with a BUILD_ID; literal artifact-only oracle passed on the complete retained candidate bundle"
 
-      - name: Stage safe logs (logs, proofs, summaries only)
+      - name: Stage complete oracle artifact (fail closed, size-admitted)
+        id: stage
         if: always()
         run: |
           set -euo pipefail
+          fail() { echo "::error::complete oracle artifact not admitted: $1"; exit 1; }
+          L="$HSBQ/logs"
+          S="$L/summary-candidate.txt"
+          O="$L/candidate/oracle"
           out="$RUNNER_TEMP/hsbq-artifact"
+          LOG_CAP=65536
+          INNER_ZIP_MAX=7340032
+          INVENTORY_MAX=134217728
+          STAGED_MAX=$((8388608 - 65536))
+          mountpoint -q "$L" || fail log_image_unmounted
+          [ -f "$S" ] && [ ! -L "$S" ] || fail candidate_summary_missing
+          if grep -q '^control_failure=' "$S"; then fail candidate_control_failure; fi
+          grep -qx 'oracle_retention=complete' "$S" || fail oracle_retention_incomplete
+          val() { sed -n "s/^$1=//p" "$S" | tail -n 1; }
+          sum() { sha256sum <"$1" | cut -d' ' -f1; }
+          members="$(val oracle_members)"
+          inputs="$(val oracle_inputs)"
+          inventory="$(val oracle_inventory_bytes)"
+          zip_bytes="$(val bundle_zip_bytes)"
+          zip_sha="$(val bundle_zip_sha256)"
+          manifest_sha="$(val manifest_sha256)"
+          tap_sha="$(val oracle_tap_sha256)"
+          [[ "$members" =~ ^[1-9][0-9]*$ ]] && [ "$inputs" = "$members" ] || fail selected_member_count_not_equal_oracle_inputs
+          [[ "$inventory" =~ ^[0-9]+$ ]] && [ "$inventory" -le "$INVENTORY_MAX" ] || fail inventory_over_134217728
+          [[ "$zip_bytes" =~ ^[0-9]+$ ]] && [ "$zip_bytes" -le "$INNER_ZIP_MAX" ] || fail inner_zip_over_7340032
+          for f in bundle.zip manifest.json oracle.tap oracle.stderr.log identity.txt artifact-only-oracle.ts; do
+            [ -f "$O/$f" ] && [ ! -L "$O/$f" ] || fail "missing_$f"
+          done
+          [ "$(stat -c %s "$O/bundle.zip")" = "$zip_bytes" ] || fail inner_zip_size_changed
+          [ "$(sum "$O/bundle.zip")" = "$zip_sha" ] || fail inner_zip_hash_changed
+          [ "$(sum "$O/manifest.json")" = "$manifest_sha" ] || fail manifest_hash_changed
+          [ "$(sum "$O/oracle.tap")" = "$tap_sha" ] || fail tap_hash_changed
+          [ "$(sum "$O/artifact-only-oracle.ts")" = "$ORACLE_SHA256" ] || fail oracle_pin_changed
+          rm -rf -- "$out"
           mkdir -m 0700 "$out"
-          if mountpoint -q "$HSBQ/logs"; then
-            tar -C "$HSBQ/logs" --exclude=./lost+found --exclude=./decoy.pid -cf - . | tar -C "$out" -xf -
-          fi
-          du -sb "$out"
+          notes="$RUNNER_TEMP/hsbq-staging-notes.txt"
+          : >"$notes"
+          while IFS= read -r -d '' f; do
+            rel="${f#"$L"/}"
+            case "$rel" in decoy.pid) continue ;; esac
+            [ ! -L "$f" ] || fail "symlink_in_logs_$rel"
+            mkdir -p -- "$out/$(dirname -- "$rel")"
+            size="$(stat -c %s -- "$f")"
+            case "$rel" in
+              */prep.log|*/rebuild.log|*/build.log|decoy.log)
+                if [ "$size" -gt "$LOG_CAP" ]; then
+                  tail -c "$LOG_CAP" -- "$f" >"$out/$rel"
+                  echo "truncated_log path=$rel original_bytes=$size original_sha256=$(sum "$f") kept_tail_bytes=$LOG_CAP" >>"$notes"
+                  continue
+                fi
+                ;;
+            esac
+            cp -- "$f" "$out/$rel"
+          done < <(find "$L" -mindepth 1 -path "$L/lost+found" -prune -o -type f -print0)
+          cp -- "$notes" "$out/staging-notes.txt"
+          if [ -n "$(find "$out" -name '.*' -print -quit)" ]; then fail hidden_name_in_staging; fi
+          ( cd "$out" && find . -type f -printf '%P\0' | LC_ALL=C sort -z | while IFS= read -r -d '' p; do
+              echo "$(sum "$p") $(stat -c %s -- "$p") $p"
+            done ) >"$RUNNER_TEMP/hsbq-staged-files.txt"
+          cp -- "$RUNNER_TEMP/hsbq-staged-files.txt" "$out/staged-files.txt"
+          files="$(find "$out" -type f | wc -l)"
+          total="$(find "$out" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')"
+          [ "$files" -le 256 ] || fail "too_many_files_$files"
+          [ "$total" -le "$STAGED_MAX" ] || fail "staged_bytes_${total}_over_${STAGED_MAX}"
+          [ "$(sum "$out/candidate/oracle/bundle.zip")" = "$zip_sha" ] || fail staged_inner_zip_hash
+          echo "complete oracle artifact staged: files=$files bytes=$total inner_zip_bytes=$zip_bytes members=$members oracle_inputs=$inputs inventory_bytes=$inventory"
+          echo "complete=true" >>"$GITHUB_OUTPUT"
 
-      - name: Upload safe logs
-        if: always()
+      - name: Upload complete oracle artifact
+        if: always() && steps.stage.outcome == 'success' && steps.stage.outputs.complete == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hosted-build-qualification-${{ github.run_id }}
           path: ${{ runner.temp }}/hsbq-artifact/
-          retention-days: 1
-          if-no-files-found: warn
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: true
+
+      - name: Stage diagnostic logs (bounded; not a complete oracle artifact)
+        id: diag
+        if: always() && !(steps.stage.outcome == 'success' && steps.stage.outputs.complete == 'true')
+        env:
+          STAGE_OUTCOME: ${{ steps.stage.outcome }}
+        run: |
+          set -euo pipefail
+          L="$HSBQ/logs"
+          out="$RUNNER_TEMP/hsbq-diagnostic"
+          marker="$out/DIAGNOSTIC_ONLY_NOT_A_COMPLETE_ORACLE_ARTIFACT.txt"
+          CAP=65536
+          STAGED_MAX=$((8388608 - 65536))
+          rm -rf -- "$out"
+          mkdir -m 0700 "$out"
+          {
+            echo "diagnostic_only=true"
+            echo "complete_oracle_artifact=false"
+            echo "complete_staging_outcome=$STAGE_OUTCOME"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "ref_sha=$GITHUB_SHA"
+            echo "note=no bundle.zip is included; every staged file larger than $CAP bytes keeps only its last $CAP bytes"
+          } >"$marker"
+          if mountpoint -q "$L"; then
+            while IFS= read -r -d '' f; do
+              rel="${f#"$L"/}"
+              case "$rel" in decoy.pid|candidate/oracle/bundle.zip) continue ;; esac
+              [ ! -L "$f" ] || continue
+              mkdir -p -- "$out/$(dirname -- "$rel")"
+              size="$(stat -c %s -- "$f")"
+              if [ "$size" -gt "$CAP" ]; then
+                tail -c "$CAP" -- "$f" >"$out/$rel"
+                echo "truncated path=$rel original_bytes=$size kept_tail_bytes=$CAP" >>"$marker"
+              else
+                cp -- "$f" "$out/$rel"
+              fi
+            done < <(find "$L" -mindepth 1 -path "$L/lost+found" -prune -o -type f -print0)
+          else
+            echo "log_image=unmounted" >>"$marker"
+          fi
+          files="$(find "$out" -type f | wc -l)"
+          total="$(find "$out" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')"
+          if [ "$files" -gt 256 ] || [ "$total" -gt "$STAGED_MAX" ]; then
+            echo "::error::diagnostic staging exceeds bounds (files=$files bytes=$total)"
+            exit 1
+          fi
+          echo "diagnostic logs staged (not a complete oracle artifact): files=$files bytes=$total"
+          echo "staged=true" >>"$GITHUB_OUTPUT"
+
+      - name: Upload diagnostic logs (not a complete oracle artifact)
+        if: always() && steps.diag.outcome == 'success' && steps.diag.outputs.staged == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hosted-build-qualification-diagnostic-${{ github.run_id }}
+          path: ${{ runner.temp }}/hsbq-diagnostic/
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: true
 
       - name: Stop host decoy
         if: always()
