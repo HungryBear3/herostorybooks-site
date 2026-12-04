@@ -427,3 +427,15 @@ test('approved Fleccas short-link tags survive capture, storage and Stripe metad
   assert.equal(sanitizeAttributionValue('utm_source', 'fleccas-anything'), null);
   assert.equal(sanitizeAttributionValue('utm_campaign', 'october_2026-personal-data'), null);
 });
+
+test('OpenAI first ride pilot survives the Stripe metadata round trip', () => {
+  const touch = captureAttributionTouch({
+    search: '?utm_source=openai&utm_medium=cpc&utm_campaign=2026-12-gifts&utm_content=image-a',
+    pathname: '/', now: NOW,
+  });
+  assert.ok(touch);
+  assert.deepEqual([touch.source, touch.medium, touch.campaign, touch.content],
+    ['openai', 'cpc', '2026-12-gifts', 'image-a']);
+  const state = mergeAttributionState(null, touch);
+  assert.deepEqual(attributionFromStripeMetadata(attributionToStripeMetadata(state), { now: NOW }), state);
+});
