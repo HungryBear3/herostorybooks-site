@@ -68,7 +68,7 @@ export const ATTRIBUTION_VALUE_MAX_LENGTH: Readonly<Record<AttributionUtmKey, nu
  * Add new marketing labels by reviewed code change, never by user input.
  */
 const VALUE_GRAMMARS: Readonly<Record<AttributionUtmKey, RegExp | null>> = {
-  utm_source: /^(?:facebook|instagram|google|bing|newsletter|pinterest|youtube|tiktok|telegram|fleccas)$/,
+  utm_source: /^(?:facebook|instagram|google|bing|newsletter|pinterest|youtube|tiktok|telegram|fleccas|openai)$/,
   utm_medium: /^(?:paid_social|social|email|cpc|organic|referral|podcast)$/,
   utm_campaign: /^(?:launch|october_2026|202[6-9]-(?:0[1-9]|1[0-2])-(?:gifts|holiday|birthdays|launch)(?:\.v[1-9])?)$/,
   utm_content: /^(?:video|image|carousel|text)-[abc]$/,
