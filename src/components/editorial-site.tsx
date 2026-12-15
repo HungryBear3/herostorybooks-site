@@ -553,7 +553,7 @@ function HeroSection({ trip }: { trip: boolean }) {
               <h1 className="font-serif text-[2.55rem] leading-[1.04] tracking-tight md:text-6xl">Turn your favorite family trip into <em className="text-[#964239]">a storybook.</em></h1>
               <p className="mt-3 leading-6">Share a few memories. We’ll use AI to help write and illustrate your child’s adventure. You approve every page before we print.</p>
               <Link href="/samples" className="mt-4 flex items-center gap-4 rounded-xl border border-[#d8c6a2] bg-[#fff8ec] p-2">
-                <img src="/assets/showcase/pasta-planet/table.jpg" width="88" height="88" className="shrink-0 rounded-lg" alt="Lukas smiling at the table in Lukas and the Pasta Planet" />
+                <img src="/assets/showcase/pasta-planet/magic-fork.jpg" width="88" height="88" className="shrink-0 rounded-lg" alt="Lukas watching a glowing noodle planet rise above his fork" />
                 <span className="font-semibold text-[#8f3f3f] underline underline-offset-4">See a sample book →</span>
               </Link>
               <p className="my-3 text-center text-sm"><strong>Digital from $19</strong> · Print from $39</p>
