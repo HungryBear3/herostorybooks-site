@@ -5,7 +5,7 @@ import test from 'node:test';
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const editorial = read('src/components/editorial-site.tsx');
 const samples = editorial.slice(editorial.indexOf('export function EditorialSamplesPage()'));
-const hero = editorial.slice(editorial.indexOf('function HeroSection()'), editorial.indexOf('function BookCoverStack()'));
+const hero = editorial.slice(editorial.indexOf('function HeroSection('), editorial.indexOf('function BookCoverStack()'));
 const gifts = read('src/app/gifts/page.tsx');
 const giftDetail = read('src/app/gifts/[occasion]/page.tsx');
 
