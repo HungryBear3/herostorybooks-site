@@ -32,11 +32,13 @@ export const metadata: Metadata = {
   },
 };
 
-export default function HomePage() {
+export default async function HomePage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const q = await searchParams;
+  const trip = q.utm_source === 'openai' && q.utm_medium === 'cpc' && q.utm_campaign === '2026-12-gifts.v1' && q.utm_content === 'text-a';
   return (
     <>
       <PublicStructuredData />
-      <EditorialHomePage />
+      <EditorialHomePage trip={trip} />
     </>
   );
 }
