@@ -523,10 +523,10 @@ function GhostCta({ href, children }: { href: string; children: React.ReactNode 
   );
 }
 
-export function EditorialHomePage() {
+export function EditorialHomePage({ trip = false } = { trip: false }) {
   return (
     <EditorialPageShell active="home">
-      <HeroSection />
+      <HeroSection trip={trip} />
       <TrustStrip />
       <NamePreview />
       <HowItWorksSection />
@@ -541,13 +541,25 @@ export function EditorialHomePage() {
   );
 }
 
-function HeroSection() {
+function HeroSection({ trip }: { trip: boolean }) {
   const fathersDay = getFathersDayCountdown();
   return (
     <section className="relative overflow-hidden">
       <div className="absolute inset-0 opacity-60 [background:radial-gradient(circle_at_20%_10%,#fff4d6_0,transparent_32%),radial-gradient(circle_at_80%_0,#ead8b8_0,transparent_28%)]" />
       <div className="relative mx-auto grid max-w-6xl items-center gap-12 px-5 py-16 md:grid-cols-[1.02fr_0.98fr] md:px-8 md:py-24">
         <div>
+          {trip ? (
+            <div className="-mt-10 md:mt-0">
+              <h1 className="font-serif text-[2.55rem] leading-[1.04] tracking-tight md:text-6xl">Turn your favorite family trip into <em className="text-[#964239]">a storybook.</em></h1>
+              <p className="mt-3 leading-6">Share a few memories. We’ll use AI to help write and illustrate your child’s adventure. You approve every page before we print.</p>
+              <Link href="/samples" className="mt-4 flex items-center gap-4 rounded-xl border border-[#d8c6a2] bg-[#fff8ec] p-2">
+                <img src="/assets/showcase/dog-city/page-23.jpg" width="88" height="88" className="rounded-lg" alt="Illustration from Dog City" />
+                <span className="font-semibold text-[#8f3f3f] underline underline-offset-4">See a sample book →</span>
+              </Link>
+              <p className="my-3 text-center text-sm"><strong>Digital from $19</strong> · Print from $39</p>
+              <div className="flex justify-center"><PrimaryCta href="/checkout" size="lg">Start your book</PrimaryCta></div>
+            </div>
+          ) : <>
           <div className="mb-5 inline-flex rounded-full border border-[#d8c6a2] bg-[#fff8ec]/65 px-4 py-2 text-[11px] font-bold uppercase tracking-[0.22em] text-[#695f54]">
             Personalized children&apos;s books
           </div>
@@ -560,12 +572,14 @@ function HeroSection() {
           <p className="mt-4 max-w-xl text-sm leading-7 text-[#695f54]">
             Looking for a birthday or family keepsake? Explore <Link href="/gifts" className="font-semibold text-[#8f3f3f] underline decoration-[#d8c6a2] underline-offset-4">personalized storybook gift ideas</Link>.
           </p>
+          </>}
           <aside aria-labelledby="holiday-gift-notice" className="mt-6 max-w-xl rounded-2xl border border-[#d8c6a2] bg-[#fff8ec] p-5 text-sm leading-6 text-[#51483f]">
             <h2 id="holiday-gift-notice" className="font-semibold text-[#1f1a16]">Planning a holiday gift?</h2>
-            <p className="mt-2">Printed-book arrival before Christmas is not guaranteed. Printing begins only after you approve your proof, and production and shipping times vary.</p>
+            <p className="mt-2">{trip ? 'Printed books ordered now are unlikely to arrive before Christmas. A Digital PDF is the faster option.' : 'Printed-book arrival before Christmas is not guaranteed.'} Printing begins only after you approve your proof, and production and shipping times vary.</p>
             <p className="mt-2">Digital PDF orders have no printing or shipping step; story creation and proof preparation still take time.</p>
             <Link href="#faq" className="mt-3 inline-block font-semibold text-[#8f3f3f] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-4">See delivery details</Link>
           </aside>
+          {!trip && <>
           <div className="mt-8 flex flex-col gap-3 sm:flex-row">
             <PrimaryCta href="/checkout" size="lg">Start your book</PrimaryCta>
             <GhostCta href="/samples">See a sample</GhostCta>
@@ -579,6 +593,7 @@ function HeroSection() {
             <b className="not-italic text-[#1f1a16]">Digital $19</b> · <b className="not-italic text-[#1f1a16]">Softcover $39</b> · <b className="not-italic text-[#1f1a16]">Hardcover $64</b>
             <span className="block text-sm not-italic font-semibold text-[#a64c4c]">US shipping included on printed books</span>
           </p>
+          </>}
         </div>
         <BookCoverStack />
       </div>
