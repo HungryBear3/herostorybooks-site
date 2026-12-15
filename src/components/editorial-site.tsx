@@ -776,13 +776,27 @@ function ShowcaseBookFeature({
   );
 }
 
+const galleryBooks = [{
+  id: 'lukas-and-the-kings',
+  eyebrow: 'Watercolor adventure',
+  title: 'Lukas and the Kings',
+  summary: 'A walk with Brody turns into a dinosaur adventure all the way to Heart City.',
+  leadPage: '15',
+  pages: [
+    { page: '5', title: 'Off for a Walk', note: 'Lukas and Brody', image: '/assets/showcase/kings/page-05.jpg' },
+    { page: '11', title: 'Backyard Giants', note: 'A Stegosaurus sighting', image: '/assets/showcase/kings/page-11.jpg' },
+    { page: '15', title: 'Face to Face', note: 'Meeting T. rex', image: '/assets/showcase/kings/page-15.jpg' },
+    { page: '25', title: 'Heart City', note: 'Jumping for joy with Brody', image: '/assets/showcase/kings/page-25.jpg' },
+  ],
+} as const, ...showcaseBooks];
+
 function ShowcaseGallery() {
-  const focalPoint = (page: (typeof showcaseBooks)[number]['pages'][number]) =>
+  const focalPoint = (page: (typeof galleryBooks)[number]['pages'][number]) =>
     'focalPoint' in page ? page.focalPoint : '50% 50%';
 
   return (
     <div className="space-y-10">
-      {showcaseBooks.map((book) => (
+      {galleryBooks.map((book) => (
         <section id={book.id} key={book.id} className="scroll-mt-24 rounded-[2rem] border border-[#d8c6a2] bg-[#fff8ec] p-5 shadow-[0_26px_70px_-55px_rgba(31,26,22,0.45)] md:p-8">
           <div className="mb-6 flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
             <div>
