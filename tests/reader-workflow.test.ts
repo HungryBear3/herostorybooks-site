@@ -4,7 +4,7 @@ import {randomBytes} from 'node:crypto';
 import {processReview,Refusal,type Store,type Ledger} from '../src/lib/reader-core.ts';
 import {handle} from '../src/lib/reader-http.ts';
 import type {OrderRecord} from '../src/lib/orders.ts';
-const day=86400000,now=Date.now(),id='ord_123456789abcdef0';
+const day=86400000,now=Date.now(),id='ord_'+randomBytes(8).toString('hex');
 function fixture(){
  let data:Ledger={schema:1,anchor:now-10*day,entries:[],unsubscribed:[]},v=0;
  const order={id,email:'fiction@example.invalid',bookFormat:'digital',createdAt:new Date(now-8*day).toISOString(),stripeSessionId:'cs_live_synthetic',paymentStatus:'paid'} as OrderRecord;
