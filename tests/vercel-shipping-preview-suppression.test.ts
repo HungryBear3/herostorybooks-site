@@ -8,21 +8,23 @@ const SHIPPING = 'rex/hsb-expedited-shipping-20261109';
 const PREDECESSOR_SHA256 = 'db0809f249a737730781686a7ae4e9faf973323c0bfab9af920ff6d216934332';
 const oldRow = `      "${OLD}": false`;
 const newRow = `      "${SHIPPING}": false`;
-const approvedRows = `${oldRow},\n${newRow}`;
+const FEEDBACK = 'feat/reader-feedback-1216';
+const feedbackRow = `      "${FEEDBACK}": false`;
+const approvedRows = `${oldRow},\n${newRow},\n${feedbackRow}`;
 const actual = readFileSync(new URL('../vercel.json', import.meta.url), 'utf8');
 
 // Exact inverse protects the entire JSON text, not JSON.parse's last-key view.
 // No whitespace normalization: duplicate keys, relocation and reordering fail.
 function requireApprovedSuppression(source: string): void {
   const config = JSON.parse(source);
-  assert.deepEqual(config.git, { deploymentEnabled: { [OLD]: false, [SHIPPING]: false } });
+  assert.deepEqual(config.git, { deploymentEnabled: { [OLD]: false, [SHIPPING]: false, [FEEDBACK]: false } });
   assert.equal(source.split(approvedRows).length - 1, 1, 'exact approved rows occur once');
   const predecessor = source.replace(approvedRows, () => oldRow);
   assert.equal(createHash('sha256').update(predecessor).digest('hex'), PREDECESSOR_SHA256,
     'inverse must reconstruct every predecessor config byte');
 }
 
-test('actual root config suppresses only the exact shipping and preserved safeoff branches', () => {
+test('actual root config suppresses only the exact feedback, shipping and preserved safeoff branches', () => {
   requireApprovedSuppression(actual);
   const map = JSON.parse(actual).git.deploymentEnabled;
   for (const branch of ['main', 'master', 'unrelated', `${SHIPPING}-other`, `${SHIPPING}/child`, SHIPPING.slice(0, -1)]) {
@@ -34,6 +36,10 @@ test('actual root config suppresses only the exact shipping and preserved safeof
 const canonical = actual.includes(approvedRows) ? actual : actual.replace(oldRow, approvedRows);
 const gitBlock = `  "git": {\n    "deploymentEnabled": {\n${approvedRows}\n    }\n  },\n`;
 const variants: Array<[string, string]> = [
+  ['feedback wildcard',canonical.replace(FEEDBACK,'feat/reader-*')],
+  ['feedback enabled',canonical.replace(feedbackRow,feedbackRow.replace('false','true'))],
+  ['feedback missing',canonical.replace(`,\n${feedbackRow}`,'')],
+  ['feedback duplicate',canonical.replace(feedbackRow,`${feedbackRow},\n${feedbackRow}`)],
   ['missing shipping', canonical.replace(approvedRows, oldRow)],
   ['missing old', canonical.replace(approvedRows, newRow)],
   ['wrong shipping', canonical.replace(SHIPPING, 'rex/hsb-wrong-20261109')],
