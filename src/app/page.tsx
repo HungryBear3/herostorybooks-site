@@ -5,6 +5,7 @@ import type { Metadata } from 'next';
 export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
+  other: { 'business-profile-verification': '6LQL83BH2H4PYf4ySm0RO2oxfFv2XGUK98IXf7yYRto' },
   title: 'Personalized Story Books for Children | HeroStoryBooks',
   description: 'Create a personalized keepsake storybook where your child becomes the hero.',
   alternates: { canonical: '/' },
