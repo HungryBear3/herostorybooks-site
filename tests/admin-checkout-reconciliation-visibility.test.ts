@@ -494,11 +494,12 @@ const VERCEL_SANCTIONED_TRANSFORMS: ReadonlyArray<{
   base: string;
 }> = [
   {
-    description: 'only the two approved literal release branches disable Preview deployment',
+    description: 'only the three approved literal release branches disable Preview deployment',
     candidate: `  "git": {
     "deploymentEnabled": {
       "rex/hsb-safeoff-20261019-jrm7sg1b": false,
-      "rex/hsb-expedited-shipping-20261109": false
+      "rex/hsb-expedited-shipping-20261109": false,
+      "feat/reader-feedback-1216": false
     }
   },
 `,
@@ -569,6 +570,7 @@ function withoutConfirmationEmailSweepSchedule(candidate: string): string {
     deploymentEnabled: {
       'rex/hsb-safeoff-20261019-jrm7sg1b': false,
       'rex/hsb-expedited-shipping-20261109': false,
+      'feat/reader-feedback-1216': false,
     },
   }, 'the exact suppression must be the top-level Git configuration');
   let normalized = candidate;
