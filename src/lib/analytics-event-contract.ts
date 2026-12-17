@@ -70,6 +70,7 @@ export const APPROVED_PUBLIC_ROUTE_TEMPLATES: readonly string[] = Object.freeze(
   '/about',
   '/pricing',
   '/samples',
+  '/trip',
   '/gifts',
   ...GIFT_OCCASIONS.map((occasion) => `/gifts/${occasion.id}`),
   '/checkout',

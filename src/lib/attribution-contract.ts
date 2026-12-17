@@ -82,6 +82,7 @@ const LANDING_PATHS: ReadonlySet<string> = new Set([
   '/about',
   '/pricing',
   '/samples',
+  '/trip',
   '/gifts',
   ...GIFT_OCCASIONS.map((occasion) => `/gifts/${occasion.id}`),
   '/checkout',
