@@ -29,7 +29,7 @@ export function observeHomeStoryTracking(root: HTMLElement, seen: Set<string>) {
   const watches = new Map<Element, Watch>();
   if (picker) watches.set(picker, { key: 'picker', visible: false, emit: () => track('story_picker_in_view', { location: 'home' }) });
   // Observe the stable summary, not the growing expanded details container.
-  if (sample) watches.set(sample, { key: 'sample', visible: false, emit: () => track('sample_in_view', { location: 'home', sample_id: 'kind-dragon' }) });
+  if (sample) watches.set(sample, { key: 'sample', visible: false, emit: () => track('sample_in_view', { location: 'home', sample_id: 'kings' }) });
   if (page) watches.set(page, { key: 'preview', visible: false, emit: () => track('preview_seen', { preview_type: 'page' }) });
   let disposed = false;
   const cancel = (watch: Watch) => {
@@ -72,7 +72,7 @@ export function observeHomeStoryTracking(root: HTMLElement, seen: Set<string>) {
   let wasOpen = Boolean(details?.open);
   const onToggle = () => {
     const open = Boolean(details?.open);
-    if (open && !wasOpen) track('sample_opened', { location: 'home', sample_id: 'kind-dragon' });
+    if (open && !wasOpen) track('sample_opened', { location: 'home', sample_id: 'kings' });
     wasOpen = open;
     if (page) refresh(page);
   };

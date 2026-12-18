@@ -56,7 +56,7 @@ test('StrictMode cleanup cancels timers; effect replay retains sent dedupe', () 
   const f = fixture(); let stop = f.mount(); f.enter(f.sample); f.tick(500); stop(); f.tick(1000);
   assert.equal(f.events.length, 0); stop = f.mount(); f.enter(f.sample); f.tick(1000); stop();
   stop = f.mount(); f.enter(f.sample); f.tick(1000);
-  assert.deepEqual(f.events, [['sample_in_view', { location: 'home', sample_id: 'kind-dragon' }]]); stop();
+  assert.deepEqual(f.events, [['sample_in_view', { location: 'home', sample_id: 'kings' }]]); stop();
 });
 
 test('background tab interrupts dwell and returning requires fresh intersection', () => {
@@ -69,7 +69,7 @@ test('background tab interrupts dwell and returning requires fresh intersection'
 test('opening is not preview seen: loaded, visible page is required, close cancels dwell', () => {
   const f = fixture(); const stop = f.mount();
   f.details.open = true; f.details.dispatch('toggle');
-  assert.deepEqual(f.events, [['sample_opened', { location: 'home', sample_id: 'kind-dragon' }]]);
+  assert.deepEqual(f.events, [['sample_opened', { location: 'home', sample_id: 'kings' }]]);
   f.enter(f.image); f.tick(1000); assert.equal(f.events.length, 1);
   f.image.complete = true; f.image.naturalWidth = 300; f.image.dispatch('load');
   f.enter(f.image); f.tick(999); assert.equal(f.events.length, 1);

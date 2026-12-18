@@ -585,10 +585,10 @@ function HeroSection({ trip }: { trip: boolean }) {
           </nav>
           <details data-home-sample-details className="mt-3 max-w-xl rounded-xl border border-[#d8c6a2] bg-[#fff8ec] p-2">
             <summary data-home-sample className="flex cursor-pointer items-center gap-4 font-semibold text-[#873834] underline">
-              <img src={kindDragonSample.cover} alt="" width="52" className="h-auto rounded" />Read a page from {kindDragonSample.title}
+              <img src="/assets/showcase/kings/page-15.jpg" alt="" width="52" height="52" className="shrink-0 rounded-lg" />See inside Lukas and the Kings
             </summary>
-            <img data-home-sample-page className="mx-auto mt-3 h-auto w-full max-w-sm" src={kindDragonSample.pages[0].image} alt={kindDragonSample.pages[0].imageAlt} loading="lazy" />
-            <p className="p-3">{kindDragonSample.pages[0].body}</p>
+            <img data-home-sample-page className="mx-auto mt-3 h-auto w-full max-w-sm rounded-lg" src="/assets/showcase/kings/page-15.jpg" alt="Lukas and Brody face to face with a T. rex" loading="lazy" />
+            <Link href="/samples#lukas-and-the-kings" prefetch={false} className="block p-3 text-center font-semibold text-[#873834] underline">See all four illustrations →</Link>
           </details>
           </HomeStoryTracking>
           <p className="mt-4 max-w-xl text-sm leading-7 text-[#695f54]">

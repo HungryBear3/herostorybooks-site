@@ -177,6 +177,7 @@ const FORMATS = [
     id: "digital",
     label: "Digital proof",
     icon: "Digital",
+    photo: "/assets/showcase/kings/page-25.jpg",
     price: "$19.00",
     priceNum: 19,
     badge: "Most flexible",
@@ -188,6 +189,7 @@ const FORMATS = [
     id: "classic",
     label: "Classic softcover",
     icon: "Softcover",
+    photo: "/assets/physical-books/biggest-day-softcover-cover.jpg",
     price: "$39.00",
     priceNum: 39,
     delivery: "Proof first, then softcover ships after approval",
@@ -198,6 +200,7 @@ const FORMATS = [
     id: "premium",
     label: "Premium hardcover",
     icon: "Hardcover",
+    photo: "/assets/physical-books/pasta-planet-hardcover-space.jpg",
     price: "$64.00",
     priceNum: 64,
     delivery: "Proof first, then hardcover ships after approval",
@@ -3297,9 +3300,9 @@ export function CheckoutForm({
                   `}
                   >
                     <div className="flex items-start gap-3 sm:gap-4">
-                      <span className="min-w-[4.5rem] flex-shrink-0 rounded-full border border-[#dfd2b8] bg-[#fffaf1] px-2 py-1 text-center text-[10px] font-bold uppercase tracking-[0.12em] text-[#695f54] sm:min-w-[5.5rem] sm:text-xs">
-                        {fmt.icon}
-                      </span>
+                      <span className="sr-only">{fmt.icon}</span>
+                      <img src={fmt.photo} alt="" width="112" height="84" loading="lazy"
+                        className="aspect-[4/3] w-[32%] max-w-36 shrink-0 rounded-lg object-cover" />
                       <div className="min-w-0 flex-1">
                         <div className="mb-1 flex flex-wrap items-center gap-2">
                           <p className="font-bold leading-5 text-[#1f1a16]">

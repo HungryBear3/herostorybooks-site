@@ -5,6 +5,6 @@ const hero=readFileSync('src/components/editorial-site.tsx','utf8').split('funct
 test('homepage offers story choice before notices and a real sample page',()=>{
  assert.ok(hero.includes('Choose a story'));
  for(const direction of ['dragon','space','dinosaur','ocean']) assert.ok(hero.includes(`'/checkout?direction=${direction}'`));
- assert.ok(hero.includes('kindDragonSample.pages[0].image'));
- assert.ok(existsSync('public/assets/kind-dragon-v5/01-scale-in-the-creek.jpg'));
+ assert.ok(hero.includes('/samples#lukas-and-the-kings'));
+ assert.ok(existsSync('public/assets/showcase/kings/page-15.jpg'));
 });
