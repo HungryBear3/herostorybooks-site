@@ -794,13 +794,16 @@ export function CheckoutForm({
       occasion: occasionFromUrl,
     });
 
-    const entryTheme = themeFromDirection || (hasSavedDraft ? saved?.theme : "");
-    entryThemeRef.current = typeof entryTheme === "string" && LAUNCH_THEME_IDS.has(entryTheme) ? entryTheme : "";
-
     const savedFormat = savedWithDefaults?.bookFormat ?? "";
     // Saved-draft presence is independent of format truthiness: any valid
     // saved detail restores, and a saved blank format stays blank on entry.
     const hasRestorableSaved = checkoutDraftHasSavedContent(savedWithDefaults);
+    // Attribute the theme the form actually enters with. A restored saved
+    // draft (same predicate as the restore branch below) keeps only its own
+    // theme, and a saved blank is no theme; URL direction applies only to a
+    // fresh entry. Only launch-catalog ids are reported.
+    const entryTheme = savedWithDefaults && hasRestorableSaved ? savedWithDefaults.theme : themeFromDirection;
+    entryThemeRef.current = typeof entryTheme === "string" && LAUNCH_THEME_IDS.has(entryTheme) ? entryTheme : "";
     const formatPreference = resolveEntryFormatPreference(savedFormat, nextFormat, hasRestorableSaved);
     // A restored saved draft takes no URL name, theme or occasion, not even
     // into its blank fields. Only the resolved saved format applies; a

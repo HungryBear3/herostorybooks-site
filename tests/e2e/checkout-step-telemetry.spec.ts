@@ -81,7 +81,8 @@ test('step view is deduplicated, complete/blocked follow validation, attribution
   ]);
 
   // Navigate back to step 1 and forward again: no second view for either step.
-  await page.getByRole('button', { name: /^(✓|1)\s*Hero details$/ }).click();
+  // Step design: aria-hidden counter, sr-only status prefix, then the title.
+  await page.getByRole('button', { name: 'Step 1, complete: Hero details', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Hero details' })).toBeVisible();
   await continueButton.click();
   await expect(page.getByRole('heading', { level: 1, name: 'Hero photo or description' })).toBeVisible();

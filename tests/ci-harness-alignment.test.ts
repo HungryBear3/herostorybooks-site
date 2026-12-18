@@ -366,15 +366,52 @@ test('default browser config keeps feature-off, credential-blank, loopback postu
   assert.equal(env.HSB_ORDER_STORE_DIR, path.join(ROOT, '.e2e-store'));
 });
 
-test('default browser config collects exactly the 152 ordinary tests and no layout test', { timeout: 180_000 }, () => {
+const GIFT_SPEC = 'gift-release.spec.ts';
+const GIFT_WIDTH_TITLES = [
+  'fresh gift entry is neutral; an explicit premium link names Hardcover',
+  'saved format conflict: keyboard Keep holds the saved format and focuses Change',
+  'saved format conflict: keyboard Switch applies the link format, focuses Change, survives reload',
+  'saved blank theme and format stay blank against URL direction, format and name, across reload',
+  'message-only partial draft restores without URL theme, format or name, across reload',
+  'synthetic no-charge progression reaches only the in-memory Stripe stub',
+];
+const GIFT_ENTRY_NAMES = [
+  'fresh story direction',
+  'saved story beats URL direction',
+  'saved blank theme ignores trip entry',
+  'message-only draft ignores URL direction',
+];
+const EXPECTED_GIFT_TITLES = [
+  ...['390px', '1440px'].flatMap((width) => GIFT_WIDTH_TITLES.map((title) => `${width} > ${title}`)),
+  ...GIFT_ENTRY_NAMES.flatMap((name) => [
+    `permitted analytics: ${name} reports the entered theme once`,
+    `unset consent: ${name} emits zero events`,
+    `no consent: ${name} emits zero events`,
+  ]),
+];
+
+test('default browser config collects exactly the 176 ordinary tests (152 preexisting + 24 gift-release) and no layout test', { timeout: 180_000 }, () => {
   const listed = listWith('playwright.config.ts');
   const layoutHere = listed.tests.filter((t) => path.basename(t.file) === LAYOUT_SPEC);
   assert.deepEqual(layoutHere.map((t) => t.title), [], 'layout cases still run feature-off in the default config');
+
+  // All 24 gift-release cases, by exact title and collection order.
+  assert.equal(EXPECTED_GIFT_TITLES.length, 24);
+  const gift = listed.tests.filter((t) => path.basename(t.file) === GIFT_SPEC);
+  assert.deepEqual(gift.map((t) => t.title), EXPECTED_GIFT_TITLES);
+  assert.ok(gift.every((t) => t.project === 'desktop-chromium'), 'gift-release cases must collect in desktop-chromium only');
+
+  // The preexisting 152 stay pinned separately, excluding only the gift spec.
+  const preexisting = listed.tests.filter((t) => path.basename(t.file) !== GIFT_SPEC);
+  assert.equal(preexisting.filter((t) => t.project === 'mobile-chromium').length, 18);
+  assert.equal(preexisting.filter((t) => t.project === 'desktop-chromium').length, 134);
+  assert.equal(preexisting.filter((t) => path.basename(t.file) === 'home-pricing-row.spec.ts').length, 4);
+  assert.equal(preexisting.filter((t) => path.basename(t.file) === 'checkout-step-telemetry.spec.ts').length, 3);
+  assert.equal(preexisting.length, 152);
+
   assert.equal(listed.tests.filter((t) => t.project === 'mobile-chromium').length, 18);
-  assert.equal(listed.tests.filter((t) => t.project === 'desktop-chromium').length, 134);
-  assert.equal(listed.tests.filter((t) => path.basename(t.file) === 'home-pricing-row.spec.ts').length, 4);
-  assert.equal(listed.tests.filter((t) => path.basename(t.file) === 'checkout-step-telemetry.spec.ts').length, 3);
-  assert.equal(listed.tests.length, 152);
+  assert.equal(listed.tests.filter((t) => t.project === 'desktop-chromium').length, 158);
+  assert.equal(listed.tests.length, 176);
 });
 
 test('layout config is one feature-on project collecting exactly the 9 layout tests', { timeout: 180_000 }, () => {
@@ -403,7 +440,7 @@ test('default and layout partitions are disjoint and together cover every spec o
   assert.deepEqual(layout.tests.map(key).filter((k) => ordinaryKeys.has(k)), [], 'a test runs in both partitions');
   const covered = [...new Set([...ordinary.tests, ...layout.tests].map((t) => path.basename(t.file)))].sort();
   assert.deepEqual(covered, specFiles);
-  assert.equal(ordinary.tests.length + layout.tests.length, 161);
+  assert.equal(ordinary.tests.length + layout.tests.length, 185);
 });
 
 test('layout HTML report folder is distinct from the default report', () => {

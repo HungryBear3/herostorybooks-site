@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { createDirectIntakePreparation, captureDirectIntakeAttemptAuthority, submitCheckoutIntakeOrder, type DirectIntakeSubmissionCache } from '../src/lib/checkout-intake-client-flow.ts';
 import { checkoutStepEventProps, createCheckoutStepViewDeduper } from '../src/lib/checkout-step-telemetry.ts';
+import { checkoutDraftHasSavedContent, resolveEntryFormatPreference, resolveEntryPrefill } from '../src/lib/checkout-format-receipt.ts';
 
 // Execute actual component effect/handler ASTs offline, not rewritten logic.
 // This is not a mounted-browser or final vendor-envelope test.
@@ -39,11 +40,15 @@ function entry(search = '', saved: Record<string, unknown> | null = null, handof
     entryInitializedRef: ref(false), entryThemeRef: ref(''), checkoutOpenedRef: ref(false),
     stepViewDeduperRef: ref(createCheckoutStepViewDeduper()), entryReady: false,
     currentStepId: 'hero-details', form: { theme: '', bookFormat: '' },
-    setShowRecovery: () => {}, checkoutStepEventProps,
+    showRecovery: false, formatEntry: null, checkoutStepEventProps,
+    // Real entry helpers the restore effect now calls (bound, not rewritten).
+    checkoutDraftHasSavedContent, resolveEntryFormatPreference, resolveEntryPrefill,
     track: (...args: unknown[]) => events.push(JSON.parse(JSON.stringify(args))),
   };
   context.setForm = (fn: (x: unknown) => unknown) => { context.form = fn(context.form); };
   context.setEntryReady = (value: boolean) => { context.entryReady = value; };
+  context.setShowRecovery = (value: boolean) => { context.showRecovery = value; };
+  context.setFormatEntry = (value: unknown) => { context.formatEntry = value; };
   context.LAUNCH_THEME_IDS = run(`new Set(${variable('LAUNCH_THEME_IDS').replace(/^new Set\(/, '').replace(/\)$/, '')})`, context);
   context.DIRECTION_TO_THEME = run(`(${variable('DIRECTION_TO_THEME')})`, context);
   const directionFn = nodes.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'themeIdFromDirection')!;
@@ -97,6 +102,36 @@ test('explicit format wins; hostile directions and saved themes never enter tele
   }
   const h = entry('', { childName: 'PRIVATE', theme: 'PRIVATE_THEME', bookFormat: 'premium' });
   h.restore(); h.view(); assert.equal(JSON.stringify(h.events).includes('PRIVATE'), false);
+});
+
+test('message-only and partial saved drafts ignore URL theme, name, occasion and format; saved blanks stay blank', () => {
+  const blankView = ['checkout_step_view', { ...checkoutStepEventProps('hero-details', ''), theme_preselected: false }];
+  const drafts: Record<string, unknown>[] = [
+    { giftMessage: 'PRIVATE_MESSAGE' },
+    { occasion: 'PRIVATE_OCCASION', recipientName: 'PRIVATE_RECIPIENT' },
+    { childName: 'PRIVATE_NAME', theme: '', bookFormat: '' },
+  ];
+  for (const saved of drafts) for (const direction of ['space', 'trip', 'custom']) {
+    const h = entry(`?direction=${direction}&format=premium&childName=URL_NAME&occasion=Christmas`, saved);
+    h.restore(); h.view(); h.restore(); h.view();
+    assert.equal(h.context.entryThemeRef.current, '');
+    assert.equal(h.context.form.theme, '');
+    assert.equal(h.context.form.bookFormat, '');
+    assert.equal(h.context.form.childName ?? '', saved.childName ?? '');
+    assert.equal(h.context.form.occasion ?? '', saved.occasion ?? '');
+    for (const key of Object.keys(saved)) assert.equal(h.context.form[key], saved[key]);
+    // formatEntry is built inside the vm realm, so its prototype differs from this realm's Object.
+    // Pin it exactly: a non-null object, exactly these two keys, each strictly ''.
+    assert.equal(typeof h.context.formatEntry, 'object');
+    assert.notEqual(h.context.formatEntry, null);
+    assert.deepEqual(Object.keys(h.context.formatEntry).sort(), ['requestedFormat', 'savedFormat']);
+    assert.equal(h.context.formatEntry.savedFormat, '');
+    assert.equal(h.context.formatEntry.requestedFormat, '');
+    assert.equal(h.context.showRecovery, Boolean(saved.childName));
+    assert.deepEqual(h.events, [['checkout_opened', { bookFormat: '' }], blankView]);
+    assert.equal(JSON.stringify(h.events).includes('PRIVATE'), false);
+    assert.equal(JSON.stringify(h.events).includes('URL_NAME'), false);
+  }
 });
 
 test('both actual story-choice handlers emit only canonical theme and checkout location', () => {
