@@ -189,7 +189,7 @@ const FORMATS = [
     id: "classic",
     label: "Classic softcover",
     icon: "Softcover",
-    photo: "/assets/physical-books/biggest-day-softcover-shark.jpg",
+    photo: "/assets/physical-books/dino-earth-softcover.jpg",
     price: "$39.00",
     priceNum: 39,
     delivery: "Proof first, then softcover ships after approval",
@@ -3302,7 +3302,7 @@ export function CheckoutForm({
                     <div className="flex items-start gap-3 sm:gap-4">
                       <span className="sr-only">{fmt.icon}</span>
                       <img src={fmt.photo} alt="" width="112" height="84" loading="lazy"
-                        style={{ aspectRatio: fmt.id === "classic" ? "16 / 9" : undefined }} className="aspect-[4/3] w-[32%] max-w-36 shrink-0 rounded-lg object-cover" />
+                        style={{ aspectRatio: fmt.id === "classic" ? "1" : undefined }} className="aspect-[4/3] w-[32%] max-w-36 shrink-0 rounded-lg object-cover" />
                       <div className="min-w-0 flex-1">
                         <div className="mb-1 flex flex-wrap items-center gap-2">
                           <p className="font-bold leading-5 text-[#1f1a16]">
