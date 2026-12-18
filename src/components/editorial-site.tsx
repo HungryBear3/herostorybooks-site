@@ -571,7 +571,7 @@ function HeroSection({ trip }: { trip: boolean }) {
           <HomeStoryTracking>
           <nav data-home-story-picker aria-label="Choose a story" className="mt-4 max-w-xl">
             <Link href="/checkout?format=premium&direction=custom" prefetch={false} className="block rounded-xl bg-[#873834] px-4 py-4 text-center font-semibold text-white hover:bg-[#692a27]">Start your Custom Story →</Link>
-            <p className="my-2 text-center text-sm">$64 premium hardcover · Change format at checkout</p>
+            <p style={{textAlign:'center',fontSize:'clamp(13px,4vw,14px)',letterSpacing:'-0.015em',margin:'8px 0 12px'}}>Digital $19 · Softcover $39 · Hardcover $64</p>
             <details><summary className="cursor-pointer py-3 font-semibold">Need inspiration? Browse four story ideas</summary>
             <div className="grid grid-cols-2 gap-2">
               {[

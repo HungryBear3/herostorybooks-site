@@ -133,7 +133,12 @@ async function journey(format: 'expedited' | 'classic' | 'digital', mode: string
   const ship = createShippingRouteHandler({ blob: sdk.io });
   try {
     await context.addCookies([{ name: '_ga', value: 'GA1.1.123456789.1700000000', url: BASE }]);
-    await page.addInitScript(() => { (window as any).dataLayer = []; (window as any).gtag = (...args: any[]) => (window as any).dataLayer.push(args); });
+    await page.addInitScript(() => {
+      // Explicit browser opt-in preserves the literal metadata custody check.
+      // This is not a trusted server grant; MP must remain disabled below.
+      localStorage.setItem('hsb:analytics:v1', 'yes');
+      (window as any).dataLayer = []; (window as any).gtag = (...args: any[]) => (window as any).dataLayer.push(args);
+    });
     await page.route('**/*', async route => {
       const req = route.request(); const url = new URL(req.url());
       if (url.origin !== BASE) return route.abort();
@@ -286,9 +291,10 @@ async function settle(j: any, payment = 'timely', delayed = false) {
   await new Promise(r => setTimeout(r, 20));
   assert.equal(j.emails.length, sent); assert.equal(j.mp.length, metrics); assert.equal((await j.read()).paidAt, paidAt);
   assert.equal(sent, payment === 'timely' ? 1 : 0);
-  assert.equal(j.mp.flatMap((r: any) => r.events).filter((e: any) => e.name === 'shipping_payment_completed').length, j.selected && payment === 'timely' ? 1 : 0);
+  // Real server consent remains OFF even with browser opt-in, signed metadata,
+  // configured MP transport and a settled order. No consent-boundary mock here.
+  assert.deepEqual(j.mp, [], 'purchase and shipping analytics remain disabled');
   if (payment === 'timely') {
-    assert.equal(j.mp.flatMap((r: any) => r.events).filter((e: any) => e.name === 'purchase').length, 1);
     assert.equal((await deliverOrderConfirmationEmail(financial.id)).status, 'blocked');
     if (j.selected) {
       assert.equal((publicShippingSummary(await j.read()) as any).status, 'confirmed');

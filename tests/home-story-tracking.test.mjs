@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { projectBrowserEventParams } from '../src/lib/analytics-event-contract.ts';
 
 const path = new URL('../src/components/home-story-tracking.tsx', import.meta.url);
 function fixture() {
@@ -30,7 +31,7 @@ function fixture() {
   }
   const exports = {};
   vm.runInNewContext(ts.transpileModule(fs.readFileSync(path, 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText, {
-    exports, require: n => n.includes('analytics-consent') ? { analyticsAllowed: () => allowed, consentChangedEvent: 'consent' } : n.includes('analytics') ? { track: (name, params) => allowed ? events.push([name, JSON.parse(JSON.stringify(params))]) : null } : {},
+    exports, require: n => n.includes('analytics-consent') ? { analyticsAllowed: () => allowed, consentChangedEvent: 'consent' } : n.includes('analytics') ? { track: (name, params) => allowed ? events.push([name, projectBrowserEventParams(name, JSON.parse(JSON.stringify(params)))]) : null } : {},
     document, window, IntersectionObserver: IO,
     setTimeout: (fn, ms) => { timers.set(++id, { fn, at: now + ms }); return id; }, clearTimeout: id => timers.delete(id),
   });
@@ -78,13 +79,33 @@ test('opening is not preview seen: loaded, visible page is required, close cance
   f.enter(f.image); f.tick(1000); assert.equal(f.events.filter(([n]) => n === 'preview_seen').length, 1); stop();
 });
 
-test('only canonical picker links emit the fixed home theme payload without changing navigation', () => {
+for (const [direction, theme] of [
+  ['dragon', 'dragon-quest'], ['space', 'space-voyager'],
+  ['dinosaur', 'dinosaur-discovery'], ['ocean', 'ocean-dreams'],
+  ['custom', 'custom-voice-story'],
+]) {
+  test(`homepage ${direction} selection survives the real analytics projection`, () => {
+    const f = fixture(); const stop = f.mount();
+    try {
+      const href = `/checkout?format=premium&direction=${direction}`;
+      const link = { getAttribute: () => href };
+      f.picker.dispatch('click', { target: { closest: () => link } });
+      assert.deepEqual(f.events, [['story_selected', { theme, location: 'home' }]]);
+      assert.equal(link.getAttribute('href'), href);
+      f.consent(false);
+      f.picker.dispatch('click', { target: { closest: () => link } });
+      assert.equal(f.events.length, 1, 'denied selections are not emitted');
+    } finally { stop(); }
+  });
+}
+
+test('unknown picker directions emit nothing', () => {
   const f = fixture(); const stop = f.mount();
-  for (const theme of ['dragon', 'space', 'dinosaur', 'ocean', 'private-name']) {
-    const link = { getAttribute: () => `/checkout?format=premium&direction=${theme}` };
+  try {
+    const link = { getAttribute: () => '/checkout?format=premium&direction=private-name' };
     f.picker.dispatch('click', { target: { closest: () => link } });
-  }
-  assert.deepEqual(f.events, ['dragon', 'space', 'dinosaur', 'ocean'].map(theme => ['story_selected', { theme, location: 'home' }])); stop();
+    assert.deepEqual(f.events, []);
+  } finally { stop(); }
 });
 
 test('existing links and sample assets stay in server-rendered editorial markup', () => {

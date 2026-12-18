@@ -13,10 +13,10 @@ export function observeHomeStoryTracking(root: HTMLElement, seen: Set<string>) {
   const page = root.querySelector<HTMLImageElement>('[data-home-sample-page]');
   const choices = new Map([
     ['/checkout?format=premium&direction=custom', 'custom-voice-story'],
-    ['/checkout?format=premium&direction=dragon', 'dragon'],
-    ['/checkout?format=premium&direction=space', 'space'],
-    ['/checkout?format=premium&direction=dinosaur', 'dinosaur'],
-    ['/checkout?format=premium&direction=ocean', 'ocean'],
+    ['/checkout?format=premium&direction=dragon', 'dragon-quest'],
+    ['/checkout?format=premium&direction=space', 'space-voyager'],
+    ['/checkout?format=premium&direction=dinosaur', 'dinosaur-discovery'],
+    ['/checkout?format=premium&direction=ocean', 'ocean-dreams'],
   ]);
   const onSelect = (event: Event) => {
     const link = (event.target as Element | null)?.closest('a');

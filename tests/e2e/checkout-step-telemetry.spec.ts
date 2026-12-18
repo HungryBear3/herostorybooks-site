@@ -1,5 +1,5 @@
 /**
- * Browser smoke for the five-step checkout telemetry. Runs under the hermetic
+ * Browser smoke for the four-step checkout telemetry after explicit opt-in. Runs under the hermetic
  * hand-off harness: /api/order is mocked, every off-origin request (including
  * analytics vendors) is aborted, and the final submit is never clicked. The
  * assertions read the in-page `window.hsbEvents` buffer the analytics layer
@@ -33,6 +33,8 @@ const shape = (events: StepEvent[]) =>
 
 test('step view is deduplicated, complete/blocked follow validation, attribution survives, no PII is emitted', async ({ page, baseURL }) => {
   const harness = await installHandoffHarness(page, baseURL!);
+  // Positive local-buffer fixture only; all vendor requests remain blocked.
+  await page.addInitScript(() => localStorage.setItem('hsb:analytics:v1', 'yes'));
   await page.goto(
     '/checkout?utm_source=telegram&utm_medium=social&utm_campaign=launch&utm_content=video-a&utm_term=312-555-0100&ref=e2efounder',
   );
@@ -119,7 +121,7 @@ test('step view is deduplicated, complete/blocked follow validation, attribution
   const allowed = new Set([
     'event', 'timestamp', 'href', 'pathname',
     'utm_source', 'utm_medium', 'utm_campaign', 'utm_content',
-    'step_id', 'step_number', 'total_steps', 'selected_format', 'reason',
+    'step_id', 'step_number', 'total_steps', 'selected_format', 'reason', 'theme_preselected', 'theme',
   ]);
   for (const event of await stepEvents(page)) {
     for (const key of Object.keys(event)) expect(allowed, `field ${key} on ${event.event}`).toContain(key);
@@ -130,6 +132,13 @@ test('step view is deduplicated, complete/blocked follow validation, attribution
     expect(event).not.toHaveProperty('utm_term');
     expect(event).not.toHaveProperty('ref');
     expect(event.total_steps).toBe(4);
+    if (event.event === 'checkout_step_view') {
+      expect(event.theme_preselected).toBe(false);
+      expect(event).not.toHaveProperty('theme');
+    } else {
+      expect(event).not.toHaveProperty('theme_preselected');
+      expect(event).not.toHaveProperty('theme');
+    }
   }
 
   // The fake PII typed into the form never reached the event buffer at all —
@@ -140,3 +149,17 @@ test('step view is deduplicated, complete/blocked follow validation, attribution
   // No order, session, or submit happened.
   expect(harness.orderRequests).toHaveLength(0);
 });
+
+for (const choice of [null, 'no'] as const) {
+  test(`checkout telemetry remains denied with ${choice ?? 'undecided'} consent`, async ({ page, baseURL }) => {
+    const harness = await installHandoffHarness(page, baseURL!);
+    if (choice) await page.addInitScript(value => localStorage.setItem('hsb:analytics:v1', value), choice);
+    await page.goto('/checkout?utm_source=telegram&utm_medium=social&utm_campaign=launch');
+    // A working validation transition proves the page hydrated before the negative assertion.
+    await page.getByTestId('checkout-bottom-continue').click();
+    await expect(page.getByText(/^Missing: Story direction/)).toBeVisible();
+    expect(await stepEvents(page)).toEqual([]);
+    expect(await allEventsSerialized(page)).toBe('[]');
+    expect(harness.orderRequests).toHaveLength(0);
+  });
+}
