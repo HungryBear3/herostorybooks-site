@@ -14,6 +14,14 @@ import {
 import { checkoutTrackingFromSearchParams } from "@/lib/checkout-tracking";
 import { VoiceRecorderSection } from "@/components/checkout/VoiceRecorderSection";
 import { GuidedPhotoCapture } from "@/components/checkout/GuidedPhotoCapture";
+import { FormatReceipt } from "@/components/checkout/FormatReceipt";
+import {
+  checkoutDraftHasSavedContent,
+  describeFormatReceipt,
+  resolveEntryFormatPreference,
+  resolveEntryPrefill,
+  shouldAutosaveCheckoutDraft,
+} from "@/lib/checkout-format-receipt";
 import {
   appendGuidedCaptureToFormData,
   isGuidedPhotoCaptureEnabled,
@@ -724,6 +732,9 @@ export function CheckoutForm({
 
   const entryInitializedRef = useRef(false);
   const [entryReady, setEntryReady] = useState(false);
+  // Format restored from a saved draft, and a conflicting URL format awaiting
+  // an explicit Keep/Switch decision. Never auto-applied over saved data.
+  const [formatEntry, setFormatEntry] = useState({ savedFormat: "", requestedFormat: "" });
   const entryThemeRef = useRef("");
   const checkoutOpenedRef = useRef(false);
   // Asset identifiers stay in memory solely for deduplication, never telemetry.
@@ -775,20 +786,38 @@ export function CheckoutForm({
       : null;
     // NamePreview URL contract: childNameFromUrl ? { childName: childNameFromUrl }
     const childNamePrefill = childNameFromHandoff || childNameFromUrl;
-    const queryPrefill: Partial<FormState> = {
-      ...(nextFormat ? { bookFormat: nextFormat } : {}),
-      ...(childNamePrefill ? { childName: childNamePrefill } : {}),
-      ...(themeFromDirection ? { theme: themeFromDirection } : {}),
-      ...(occasionFromUrl ? { occasion: occasionFromUrl } : {}),
-    };
+    const queryPrefill: Partial<FormState> = resolveEntryPrefill({
+      savedDraftPresent: false,
+      bookFormat: nextFormat,
+      childName: childNamePrefill,
+      theme: themeFromDirection,
+      occasion: occasionFromUrl,
+    });
 
     const entryTheme = themeFromDirection || (hasSavedDraft ? saved?.theme : "");
     entryThemeRef.current = typeof entryTheme === "string" && LAUNCH_THEME_IDS.has(entryTheme) ? entryTheme : "";
 
-    if (savedWithDefaults && (savedWithDefaults.childName || savedWithDefaults.theme)) {
-      setShowRecovery(true);
+    const savedFormat = savedWithDefaults?.bookFormat ?? "";
+    // Saved-draft presence is independent of format truthiness: any valid
+    // saved detail restores, and a saved blank format stays blank on entry.
+    const hasRestorableSaved = checkoutDraftHasSavedContent(savedWithDefaults);
+    const formatPreference = resolveEntryFormatPreference(savedFormat, nextFormat, hasRestorableSaved);
+    // A restored saved draft takes no URL name, theme or occasion, not even
+    // into its blank fields. Only the resolved saved format applies; a
+    // conflicting URL format is offered as an explicit Keep/Switch choice.
+    const savedSafePrefill: Partial<FormState> = resolveEntryPrefill({
+      savedDraftPresent: true,
+      bookFormat: formatPreference.bookFormat,
+      childName: childNamePrefill,
+      theme: themeFromDirection,
+      occasion: occasionFromUrl,
+    });
+    setFormatEntry({ savedFormat, requestedFormat: formatPreference.requestedFormat });
+
+    if (savedWithDefaults && hasRestorableSaved) {
+      if (hasSavedDraft) setShowRecovery(true);
       setForm((prev) => {
-        const restored = { ...prev, ...savedWithDefaults, ...queryPrefill };
+        const restored = { ...prev, ...savedWithDefaults, ...savedSafePrefill };
         return restored.theme === CUSTOM_STORY_THEME_ID
           ? restored
           : {
@@ -807,12 +836,21 @@ export function CheckoutForm({
     setEntryReady(true);
   }, []);
 
-  // Auto-save on meaningful changes
+  // Auto-save on meaningful changes. Waits for entry restore so the blank
+  // initial state never overwrites a saved draft, and persists a format-only
+  // choice so a reload keeps it.
   useEffect(() => {
-    if (form.childName || form.theme || form.email) {
+    if (shouldAutosaveCheckoutDraft({
+      entryReady,
+      childName: form.childName,
+      theme: form.theme,
+      email: form.email,
+      bookFormat: form.bookFormat,
+    })) {
       saveProgress(form);
     }
   }, [
+    entryReady,
     form.theme,
     form.childName,
     form.childAge,
@@ -993,6 +1031,25 @@ export function CheckoutForm({
   const heroName = form.childName || "Your child";
   const printFormat = selectedFormat?.label ?? "Choose a format";
   const totalPrice = selectedFormat ? selectedFormat.price : "—";
+  const savedReceiptStory = showRecovery
+    ? selectedTheme
+      ? form.childName.trim()
+        ? `${form.childName.trim()}'s ${selectedTheme.label}`
+        : selectedTheme.label
+      : form.childName.trim()
+    : "";
+  const formatReceiptView = describeFormatReceipt({
+    options: FORMATS.map((fmt) => ({ id: fmt.id, name: fmt.icon, price: fmt.price })),
+    selectedFormat: form.bookFormat,
+    savedFormat: formatEntry.savedFormat,
+    requestedFormat: formatEntry.requestedFormat,
+    savedStory: savedReceiptStory,
+  });
+  const keepSavedFormat = () => setFormatEntry((prev) => ({ ...prev, requestedFormat: "" }));
+  const switchToRequestedFormat = (formatId: string) => {
+    set("bookFormat", formatId);
+    setFormatEntry((prev) => ({ ...prev, requestedFormat: "" }));
+  };
   const coverTitle = selectedTheme
     ? `${heroName}'s ${selectedTheme.label}`
     : "Your Wonderful Story";
@@ -1166,6 +1223,7 @@ export function CheckoutForm({
       setPhotoNotice(null);
       setCurrentStepId("hero-details");
       localStorage.removeItem(STORAGE_KEY);
+      setFormatEntry({ savedFormat: "", requestedFormat: "" });
       setShowRecovery(false);
     });
   };
@@ -2018,7 +2076,7 @@ export function CheckoutForm({
                 </button>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#8c7b68]">
+            <div role="group" aria-label="Checkout steps" className="grid grid-cols-4 gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#8c7b68] sm:flex sm:flex-wrap sm:items-center">
               {checkoutSteps.map((step, index) => (
                 <button
                   key={step.id}
@@ -2030,7 +2088,7 @@ export function CheckoutForm({
                   }}
                   disabled={!canNavigateToCheckoutStep(checkoutSteps, step.id)}
                   aria-current={step.id === currentStep.id ? "step" : undefined}
-                  className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  className={`inline-flex min-h-[44px] min-w-0 items-center justify-center gap-2 rounded-full border px-2 py-1.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#241914] focus-visible:ring-offset-2 focus-visible:ring-offset-[#efe3ca] disabled:cursor-not-allowed disabled:opacity-50 sm:justify-start sm:px-3 ${
                     step.id === currentStep.id
                       ? "border-deep-gold bg-[#fff8ec] text-[#241914]"
                       : step.status === "complete"
@@ -2040,13 +2098,19 @@ export function CheckoutForm({
                           : "border-[#d8c6a2] bg-[#f8f0dd] text-[#8c7b68]"
                   }`}
                 >
-                  <span className="flex h-5 w-5 items-center justify-center rounded-full border border-current text-[10px]">
+                  <span aria-hidden="true" className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full border border-current text-[10px]">
                     {step.complete ? "✓" : index + 1}
                   </span>
-                  {step.title}
+                  <span className="sr-only">Step {index + 1}{step.complete ? ", complete" : ""}: </span>
+                  <span className="sr-only sm:not-sr-only">{step.title}</span>
                 </button>
               ))}
             </div>
+            {nextStep && (
+              <p data-testid="checkout-mobile-next-step" className="text-xs leading-5 text-[#695f54] sm:hidden">
+                Next: {nextStep.title}
+              </p>
+            )}
             {stepError && (
               <div
                 role="alert"
@@ -2092,6 +2156,14 @@ export function CheckoutForm({
           className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[minmax(0,1fr)_340px]"
         >
           <div data-testid="checkout-primary-steps" className="flex min-w-0 flex-col gap-5 lg:col-start-1 lg:row-start-1">
+            {entryReady && currentStepId === "hero-details" && (
+              <FormatReceipt
+                view={formatReceiptView}
+                onSelect={(formatId) => set("bookFormat", formatId)}
+                onKeep={keepSavedFormat}
+                onSwitch={switchToRequestedFormat}
+              />
+            )}
             {/* ── 1. Theme ── */}
             <section
               ref={(node) => {

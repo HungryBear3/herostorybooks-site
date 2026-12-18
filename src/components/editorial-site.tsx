@@ -547,7 +547,7 @@ function HeroSection({ trip }: { trip: boolean }) {
   return (
     <section className="relative overflow-hidden">
       <div className="absolute inset-0 opacity-60 [background:radial-gradient(circle_at_20%_10%,#fff4d6_0,transparent_32%),radial-gradient(circle_at_80%_0,#ead8b8_0,transparent_28%)]" />
-      <div className="relative mx-auto grid max-w-6xl items-center gap-12 px-5 py-16 md:grid-cols-[1.02fr_0.98fr] md:px-8 md:py-24">
+      <div className={`relative mx-auto grid max-w-6xl items-center gap-12 px-5 ${trip ? 'py-16' : 'pb-16 pt-8'} md:grid-cols-[1.02fr_0.98fr] md:px-8 md:py-24`}>
         <div>
           {trip ? (
             <div className="-mt-10 md:mt-0">
@@ -572,6 +572,7 @@ function HeroSection({ trip }: { trip: boolean }) {
           <nav data-home-story-picker aria-label="Choose a story" className="mt-4 max-w-xl">
             <Link href="/checkout?direction=custom" prefetch={false} className="block rounded-xl bg-[#873834] px-4 py-4 text-center font-semibold text-white hover:bg-[#692a27]">Start your Custom Story →</Link>
             <p style={{textAlign:'center',fontSize:'clamp(13px,4vw,14px)',letterSpacing:'-0.015em',margin:'8px 0 12px'}}>Digital $19 · Softcover $39 · Hardcover $64</p>
+            <Link href="/checkout?format=premium" prefetch={false} data-home-gift-format className="mb-3 flex min-h-[44px] flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border-2 border-[#873834] px-4 py-3 text-[#873834] hover:bg-[#fff8ec] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#873834]"><span>Giving it as a gift?</span><span className="font-semibold">Choose Hardcover · $64 →</span></Link>
             <details><summary className="cursor-pointer py-3 font-semibold">Need inspiration? Browse four story ideas</summary>
             <div className="grid grid-cols-2 gap-2">
               {[
