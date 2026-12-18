@@ -189,7 +189,7 @@ const FORMATS = [
     id: "classic",
     label: "Classic softcover",
     icon: "Softcover",
-    photo: "/assets/physical-books/biggest-day-softcover-cover.jpg",
+    photo: "/assets/showcase/biggest-day-ever/page-19.jpg",
     price: "$39.00",
     priceNum: 39,
     delivery: "Proof first, then softcover ships after approval",
