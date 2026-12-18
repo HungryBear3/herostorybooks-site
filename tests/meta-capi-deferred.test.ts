@@ -95,7 +95,7 @@ test('the server purchase resolves to one frozen DEFERRED status for any input a
   }
 });
 
-test('with every Meta env name set, concurrent and replayed webhooks dispatch one GA4 purchase and contact no Meta host', async () => {
+test('with every Meta env name set, concurrent and replayed webhooks settle without GA4 or Meta transport', async () => {
   const restore = setupWebhookStore(META_ENV);
   const originalRead = fsPromises.readFile;
   let reads = 0;
@@ -135,11 +135,7 @@ test('with every Meta env name set, concurrent and replayed webhooks dispatch on
     assert.equal(reads, 2, 'both deliveries must have read the pending order');
     assert.deepEqual([...concurrent.statuses, ...replay.statuses], [200, 200, 200]);
     const outbound = [...concurrent.outbound, ...replay.outbound];
-    assert.equal(outbound.length, 1, outbound.map((call) => new URL(call.url).host).join(','));
-    assert.ok(outbound[0].url.startsWith(`${MP_ENDPOINT}?`));
-    assert.deepEqual(checkGa4PurchasePayload(outbound[0].body), []);
-    assert.equal(outbound.some((call) => /facebook\.com|fbcdn|meta\.com/i.test(new URL(call.url).host)), false);
-    assert.doesNotMatch(outbound[0].body, /fbp|fbc|IwAR|marketingConsent|jane/);
+    assert.deepEqual(outbound, [], 'no GA or Meta transport without trusted server consent');
     assert.equal((await getOrder(order.id))?.paymentStatus, 'paid');
   } finally {
     clearTimeout(timeout);

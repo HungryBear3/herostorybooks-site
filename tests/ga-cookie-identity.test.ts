@@ -25,7 +25,8 @@ const CLIENT_ONLY = { clientId: CLIENT, sessionId: null, sessionNumber: null };
 
 test('the session cookie is read for the same GA property the root layout loads', () => {
   const layout = readFileSync('src/app/layout.tsx', 'utf8');
-  assert.equal(HSB_GA4_MEASUREMENT_ID, layout.match(/const googleAnalyticsMeasurementId = '([^']+)'/)?.[1]);
+  assert.equal(HSB_GA4_MEASUREMENT_ID, 'G-68FKEDZEG3');
+  assert.doesNotMatch(layout, /googletagmanager|googleAnalyticsMeasurementId/);
 });
 
 test('reads the anonymous client id and the property-specific GS2 session', () => {

@@ -6,27 +6,11 @@ const layoutSource = readFileSync(new URL('../src/app/layout.tsx', import.meta.u
 const analyticsSource = readFileSync(new URL('../src/lib/analytics.ts', import.meta.url), 'utf8');
 const pageViewSource = readFileSync(new URL('../src/components/analytics-page-view.tsx', import.meta.url), 'utf8');
 
-test('root layout loads the Google Analytics gtag script with the production measurement id', () => {
-  assert.match(layoutSource, /G-68FKEDZEG3/);
-  assert.match(layoutSource, /process\.env\.VERCEL_ENV === 'production'/);
-  assert.match(layoutSource, /googleAnalyticsEnabled \? \(/);
-  assert.match(layoutSource, /googletagmanager\.com\/gtag\/js\?id=\$\{googleAnalyticsMeasurementId\}/);
-  assert.match(layoutSource, /<Script id="google-analytics-gtag" strategy="beforeInteractive">/);
-  assert.match(layoutSource, /gtag\('js', new Date\(\)\)/);
-  // Paths go through hsbSafeRoute, so GA sees only an approved route, a route
-  // template such as /status/[orderId], or /(other); the referrer is reduced to
-  // its origin. See analytics-path-boundary.test.ts.
-  assert.match(
-    layoutSource,
-    /var pageLocation = window\.location\.origin \+ hsbSafeRoute\(window\.location\.pathname\)/,
-  );
-  assert.match(layoutSource, /if \(!ignoreReferrer\) pageReferrer = referrerUrl\.origin;/);
-  assert.match(layoutSource, /send_page_view: false/);
-  assert.match(layoutSource, /page_location: pageLocation/);
-  assert.match(layoutSource, /page_referrer: pageReferrer/);
-  assert.match(layoutSource, /ignore_referrer: ignoreReferrer/);
-  assert.match(layoutSource, /referrerUrl\.hostname\.toLowerCase\(\) === 'checkout\.stripe\.com'/);
-  assert.match(layoutSource, /<AnalyticsPageView \/>/);
+test('provider bootstrap remains disabled pending separate activation', () => {
+  const layout = readFileSync(new URL('../src/app/layout.tsx', import.meta.url), 'utf8');
+  const consent = readFileSync(new URL('../src/components/analytics-choices.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(layout + consent, /<Script|googletagmanager\.com|gtag\('config'/);
+  assert.match(layout, /<AnalyticsChoices/);
 });
 
 test('shared analytics layer forwards HSB funnel events to gtag once when available', () => {
@@ -54,7 +38,7 @@ test('global page views track pathname changes without query strings', () => {
 
 test('runtime payload strips PII and preserves first-touch campaign attribution across navigation', async () => {
   const calls: unknown[][] = [];
-  const storage = new Map<string, string>();
+  const storage = new Map<string, string>([['hsb:analytics:v1','yes']]);
   const mockWindow = {
     location: new URL(
       'https://herostorybooks.com/checkout?childName=PrivateName&utm_source=telegram&utm_medium=social&utm_campaign=launch',
@@ -152,6 +136,7 @@ test('Stripe Checkout returns preserve the original session attribution', async 
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: {
+      localStorage: {getItem: (key: string) => key === 'hsb:analytics:v1' ? 'yes' : null},
       location: new URL('https://herostorybooks.com/thank-you'),
       gtag: (...args: unknown[]) => calls.push(args),
       sessionStorage: { getItem: () => null, setItem: () => undefined },
@@ -180,7 +165,7 @@ test('Stripe Checkout returns preserve the original session attribution', async 
   }
 });
 
-test('GA cookie parsing returns only the anonymous GA client id', async () => {
+test('GA cookie parsing refuses access without browser consent', async () => {
   const priorDocument = globalThis.document;
   Object.defineProperty(globalThis, 'document', {
     configurable: true,
@@ -188,7 +173,7 @@ test('GA cookie parsing returns only the anonymous GA client id', async () => {
   });
   try {
     const { currentGaClientId } = await import('../src/lib/analytics.ts');
-    assert.equal(currentGaClientId(), '123456789.987654321');
+    assert.equal(currentGaClientId(), null);
   } finally {
     if (priorDocument === undefined) Reflect.deleteProperty(globalThis, 'document');
     else Object.defineProperty(globalThis, 'document', { configurable: true, value: priorDocument });

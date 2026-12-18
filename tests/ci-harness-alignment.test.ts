@@ -50,7 +50,9 @@ const e2eJob = code(workflow.slice(Math.max(e2eAt, 0)));
 
 /** Explicit child environment: nothing inherited, NODE_TEST_CONTEXT never set. */
 function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  return { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? os.homedir(), ...extra };
+  // Next requires NODE_ENV in ProcessEnv, but these child-process tests intentionally omit it.
+  const env: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? os.homedir(), ...extra };
+  return env as NodeJS.ProcessEnv;
 }
 
 function scratchDir(prefix: string): string {
@@ -364,13 +366,15 @@ test('default browser config keeps feature-off, credential-blank, loopback postu
   assert.equal(env.HSB_ORDER_STORE_DIR, path.join(ROOT, '.e2e-store'));
 });
 
-test('default browser config collects exactly the 143 ordinary tests and no layout test', { timeout: 180_000 }, () => {
+test('default browser config collects exactly the 152 ordinary tests and no layout test', { timeout: 180_000 }, () => {
   const listed = listWith('playwright.config.ts');
   const layoutHere = listed.tests.filter((t) => path.basename(t.file) === LAYOUT_SPEC);
   assert.deepEqual(layoutHere.map((t) => t.title), [], 'layout cases still run feature-off in the default config');
-  assert.equal(listed.tests.filter((t) => t.project === 'mobile-chromium').length, 15);
-  assert.equal(listed.tests.filter((t) => t.project === 'desktop-chromium').length, 128);
-  assert.equal(listed.tests.length, 143);
+  assert.equal(listed.tests.filter((t) => t.project === 'mobile-chromium').length, 18);
+  assert.equal(listed.tests.filter((t) => t.project === 'desktop-chromium').length, 134);
+  assert.equal(listed.tests.filter((t) => path.basename(t.file) === 'home-pricing-row.spec.ts').length, 4);
+  assert.equal(listed.tests.filter((t) => path.basename(t.file) === 'checkout-step-telemetry.spec.ts').length, 3);
+  assert.equal(listed.tests.length, 152);
 });
 
 test('layout config is one feature-on project collecting exactly the 9 layout tests', { timeout: 180_000 }, () => {
@@ -399,7 +403,7 @@ test('default and layout partitions are disjoint and together cover every spec o
   assert.deepEqual(layout.tests.map(key).filter((k) => ordinaryKeys.has(k)), [], 'a test runs in both partitions');
   const covered = [...new Set([...ordinary.tests, ...layout.tests].map((t) => path.basename(t.file)))].sort();
   assert.deepEqual(covered, specFiles);
-  assert.equal(ordinary.tests.length + layout.tests.length, 152);
+  assert.equal(ordinary.tests.length + layout.tests.length, 161);
 });
 
 test('layout HTML report folder is distinct from the default report', () => {

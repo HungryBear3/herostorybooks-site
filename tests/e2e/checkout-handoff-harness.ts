@@ -124,9 +124,15 @@ export async function installHandoffHarness(
  * fields, and return the enabled payment CTA. Deliberately touches nothing
  * beyond what `isReadyToPay` needs — no photo, no voice note, no extra people.
  */
-export async function fillCheckoutToReview(page: Page): Promise<Locator> {
-  await page.goto('/checkout');
-  await page.getByRole('button', { name: /Space Voyager/ }).click();
+export async function fillCheckoutToReview(page: Page, customIndex?: number): Promise<Locator> {
+  if (customIndex !== undefined) {
+    await page.goto('/');
+    await page.getByRole('link', {name: /Start your Custom Story/}).first().click();
+    await page.locator('#customStoryMemory').fill('We built a little wooden boat and raced it down the creek together on a sunny afternoon.');
+  } else {
+    await page.goto('/checkout');
+    await page.getByRole('button', { name: /Space Voyager/ }).click();
+  }
   await page.locator('#childName').fill('Testhero');
 
   const continueButton = page.getByTestId('checkout-bottom-continue');
@@ -139,6 +145,11 @@ export async function fillCheckoutToReview(page: Page): Promise<Locator> {
   await page.locator('#email').fill('e2e-buyer@example.invalid');
 
   const pay = page.getByRole('button', { name: /Continue to secure payment/ });
+  await expect(pay).toBeDisabled();
+  const cards = page.locator('button[aria-pressed]').filter({hasText: /\$(19|39|64)\.00/});
+  await expect(cards).toHaveCount(3);
+  for (const card of await cards.all()) await expect(card).toHaveAttribute('aria-pressed', 'false');
+  await cards.nth(customIndex ?? 0).click();
   await expect(pay).toBeEnabled();
   return pay;
 }

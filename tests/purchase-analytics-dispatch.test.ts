@@ -7,6 +7,9 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {serverConsent} from '../src/lib/purchase-analytics.ts';
+// Simulate independently verified grants for transport tests only.
+test.before(()=>{ test.mock.method(serverConsent,'permits',()=>true); });
 
 import {
   dispatchTrustedPurchaseAnalytics,
@@ -41,7 +44,8 @@ const METADATA = {
 };
 
 const SETTLEMENT: TrustedPurchaseSettlement = {
-  transactionId: 'cs_test_a1B2c3D4e5',
+  transactionId: 'cs_live_a1B2c3D4e5',
+  livemode: true,
   amountCents: 1900,
   currency: 'usd',
   paymentStatus: 'paid',
@@ -109,7 +113,7 @@ test('a verified settlement sends one GA4 purchase with session continuity and b
     events: [{
       name: 'purchase',
       params: {
-        transaction_id: 'cs_test_a1B2c3D4e5',
+        transaction_id: 'cs_live_a1B2c3D4e5',
         value: 19,
         currency: 'USD',
         items: [{ item_id: 'book_digital', item_name: 'HeroStoryBooks digital', price: 19, quantity: 1 }],
@@ -156,7 +160,7 @@ test('session continuity is sent only to the property that issued the session co
   const params = JSON.parse(calls[0].body).events[0].params;
   assert.equal('session_id' in params, false);
   assert.equal('session_number' in params, false);
-  assert.equal(params.transaction_id, 'cs_test_a1B2c3D4e5');
+  assert.equal(params.transaction_id, 'cs_live_a1B2c3D4e5');
 });
 
 test('without a real GA client id the session is withheld and a transaction-scoped id is used', async () => {
@@ -192,6 +196,8 @@ test('an unverifiable settlement is refused before any transport', async () => {
     { transactionId: 'pi_3Abc123' },
     { transactionId: 'cs_test_' },
     { transactionId: 'cs_test_a/../b' },
+    { livemode: false },
+    { transactionId: 'cs_test_a1B2c3D4e5' },
     { amountCents: -1 },
     { amountCents: 19.5 },
     { amountCents: null },
@@ -211,18 +217,14 @@ test('an unverifiable settlement is refused before any transport', async () => {
     );
     assert.equal(calls.length, 0, JSON.stringify(override));
   }
-  const { calls, fetchImpl } = recordingFetch();
-  assert.deepEqual(
-    await dispatchTrustedPurchaseAnalytics(
-      { ...SETTLEMENT, amountCents: 0, paymentStatus: 'no_payment_required', itemId: 'print_upgrade_premium' },
-      { env: PROD_ENV, fetchImpl, now: NOW },
-    ),
-    { status: 'sent' },
-    'a zero-amount promotion completion remains measurable',
-  );
-  const params = JSON.parse(calls[0].body).events[0].params;
-  assert.equal(params.value, 0);
-  assert.deepEqual(params.items, [{ item_id: 'print_upgrade_premium', item_name: 'Print upgrade: premium', price: 0, quantity: 1 }]);
+  for (const paymentStatus of ['no_payment_required', 'paid'] as const) {
+    const { calls, fetchImpl } = recordingFetch();
+    assert.deepEqual(await dispatchTrustedPurchaseAnalytics(
+      { ...SETTLEMENT, amountCents: 0, paymentStatus, itemId: 'print_upgrade_premium' },
+      { env: PROD_ENV, fetchImpl, now: NOW }), { status: 'skipped', reason: 'unverified_settlement' });
+    assert.equal(calls.length, 0);
+  }
+
 });
 
 test('transport failures are typed and redacted, and never thrown', async () => {
@@ -272,7 +274,7 @@ test('scheduling defers past the response and runs exactly once across both sche
   immediates[0]();
   await afters[0]();
   assert.equal(calls.length, 1, 'the second scheduler joins the first run instead of sending again');
-  assert.deepEqual(lines, ['[purchase-analytics] ga4=sent transaction=cs_test_a1B2c3D4e5']);
+  assert.deepEqual(lines, ['[purchase-analytics] ga4=sent transaction=cs_live_a1B2c3D4e5']);
 });
 
 test('an unavailable after() and a failing transport never escape into the webhook', async () => {
@@ -288,7 +290,7 @@ test('an unavailable after() and a failing transport never escape into the webho
   }));
   await ran;
   for (let i = 0; i < 20 && lines.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.deepEqual(lines, ['[purchase-analytics] ga4=failed:ga4_network transaction=cs_test_a1B2c3D4e5']);
+  assert.deepEqual(lines, ['[purchase-analytics] ga4=failed:ga4_network transaction=cs_live_a1B2c3D4e5']);
   assert.doesNotMatch(lines.join('\n'), new RegExp(`${SECRET}|api_secret|boom`));
 });
 
@@ -304,5 +306,5 @@ test('a skipped dispatch is logged with its typed reason', async () => {
   });
   await ran;
   for (let i = 0; i < 20 && lines.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.deepEqual(lines, ['[purchase-analytics] ga4=skipped:unverified_settlement transaction=cs_test_a1B2c3D4e5']);
+  assert.deepEqual(lines, ['[purchase-analytics] ga4=skipped:unverified_settlement transaction=cs_live_a1B2c3D4e5']);
 });

@@ -159,16 +159,11 @@ function bootstrapConfig(href: string, referrer: string): Record<string, unknown
   return config[2] as Record<string, unknown>;
 }
 
-test('the bootstrap config publishes only the approved route and a referrer origin', () => {
-  for (const [label, path, route] of HOSTILE_PATHS) {
-    const params = bootstrapConfig(`${ORIGIN}${path}`, HOSTILE_REFERRER);
-    assert.equal(params.page_location, `${ORIGIN}${route}`, label);
-    assert.equal(params.page_referrer, 'https://mail.example', label);
-    assert.equal(params.send_page_view, false, label);
-    assert.doesNotMatch(JSON.stringify(params), LEAK, label);
-  }
-  const fromStripe = bootstrapConfig(`${ORIGIN}/thank-you?session_id=cs_live_a1B2c3D4e5F6`, 'https://checkout.stripe.com/c/pay/cs_live_a1B2c3D4e5F6');
-  assert.deepEqual([fromStripe.page_location, fromStripe.page_referrer, fromStripe.ignore_referrer], [`${ORIGIN}/thank-you`, '', true]);
+test('provider bootstrap remains disabled pending separate activation', () => {
+  const layout = readFileSync(new URL('../src/app/layout.tsx', import.meta.url), 'utf8');
+  const consent = readFileSync(new URL('../src/components/analytics-choices.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(layout + consent, /<Script|googletagmanager\.com|gtag\('config'/);
+  assert.match(layout, /<AnalyticsChoices/);
 });
 
 test('the inline route function is the module boundary, value for value', () => {

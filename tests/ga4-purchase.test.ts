@@ -60,13 +60,13 @@ test('unpaid sessions and missing configuration are no-ops', async () => {
   assert.equal(calls, 0);
 });
 
-test('zero-dollar promotion-completed sessions remain measurable', async () => {
+test('zero-dollar promotion-completed sessions never send purchases', async () => {
   let calls = 0;
-  await sendGa4Purchase({
+  for (const paymentStatus of ['paid', 'no_payment_required']) await sendGa4Purchase({
     transactionId: 'cs_zero', amountCents: 0, itemId: 'book_premium',
-    itemName: 'HeroStoryBooks premium', paymentStatus: 'no_payment_required',
+    itemName: 'HeroStoryBooks premium', paymentStatus,
   }, { env: configuredEnv, fetchImpl: async () => { calls += 1; return new Response(null, { status: 204 }); } });
-  assert.equal(calls, 1);
+  assert.equal(calls, 0);
 });
 
 test('replays use the same transaction_id so GA4 can deduplicate purchase revenue', async () => {

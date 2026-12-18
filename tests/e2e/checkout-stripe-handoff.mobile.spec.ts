@@ -73,3 +73,14 @@ test('a dropped hand-off leaves a working manual link on mobile', async ({ page,
   await expect(page.locator(`#${STRIPE_STUB_MARKER}`)).toBeVisible();
   expect(harness.orderRequests, 'the fallback must not create a second order').toHaveLength(1);
 });
+
+for (const [index, format] of ['digital', 'classic', 'premium'].entries()) {
+  test('Custom Story sends only the selected format: ' + format, async ({page, baseURL}) => {
+    const harness = await installHandoffHarness(page, baseURL!, {redirectTo: STRIPE_SESSION_URL});
+    const pay = await fillCheckoutToReview(page, index);
+    await pay.tap();
+    await expect(page.locator('#' + STRIPE_STUB_MARKER)).toBeVisible();
+    expect(harness.orderBodies).toHaveLength(1);
+    expect(harness.orderBodies[0]).toContain('name="bookFormat"\r\n\r\n' + format + '\r\n');
+  });
+}

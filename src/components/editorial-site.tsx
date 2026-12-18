@@ -1,6 +1,7 @@
 import { RealBookVideos } from '@/components/real-book-videos';
 import Link from 'next/link';
 import { NamePreview } from '@/components/name-preview';
+import { HomeStoryTracking } from '@/components/home-story-tracking';
 import { getFathersDayCountdown, type FathersDayCountdown } from '@/lib/fathers-day';
 import {
   PRINT_TIMING_AFTER_APPROVAL,
@@ -566,9 +567,30 @@ function HeroSection({ trip }: { trip: boolean }) {
           <h1 className="max-w-3xl font-serif text-[clamp(3.2rem,8vw,7.9rem)] font-medium leading-[0.86] tracking-[-0.045em] text-[#1f1a16]">
             Your child becomes <em className="font-normal italic text-[#a64c4c]">the hero</em> of the story.
           </h1>
-          <p className="mt-7 max-w-xl text-lg leading-8 text-[#695f54] md:text-xl">
-            Create a personalized keepsake storybook from your child&apos;s photo, interests, and family details. AI-assisted illustration and story writing come together in a full digital proof you approve before anything prints.
-          </p>
+          <p className="mt-4 leading-6 text-[#695f54]">Tell us about a family trip, a bedtime ritual, or a joke only your child gets. We use AI to turn it into an illustrated book you approve before printing.</p>
+          <HomeStoryTracking>
+          <nav data-home-story-picker aria-label="Choose a story" className="mt-4 max-w-xl">
+            <Link href="/checkout?direction=custom" prefetch={false} className="block rounded-xl bg-[#873834] px-4 py-4 text-center font-semibold text-white hover:bg-[#692a27]">Start your Custom Story →</Link>
+            <p style={{textAlign:'center',fontSize:'clamp(13px,4vw,14px)',letterSpacing:'-0.015em',margin:'8px 0 12px'}}>Digital $19 · Softcover $39 · Hardcover $64</p>
+            <details><summary className="cursor-pointer py-3 font-semibold">Need inspiration? Browse four story ideas</summary>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                ['Dragon quest', '/checkout?direction=dragon'],
+                ['Space voyage', '/checkout?direction=space'],
+                ['Dinosaur discovery', '/checkout?direction=dinosaur'],
+                ['Ocean dreams', '/checkout?direction=ocean'],
+              ].map(([label,href]) => <Link key={href} href={href} prefetch={false} className="rounded-xl bg-[#873834] px-2 py-3 text-center text-sm font-semibold text-white hover:bg-[#692a27]">{label}</Link>)}
+            </div>
+            </details>
+          </nav>
+          <details data-home-sample-details className="mt-3 max-w-xl rounded-xl border border-[#d8c6a2] bg-[#fff8ec] p-2">
+            <summary data-home-sample className="flex cursor-pointer items-center gap-4 font-semibold text-[#873834] underline">
+              <img src="/assets/showcase/kings/page-15.jpg" alt="" width="52" height="52" className="shrink-0 rounded-lg" />See inside Lukas and the Kings
+            </summary>
+            <img data-home-sample-page className="mx-auto mt-3 h-auto w-full max-w-sm rounded-lg" src="/assets/showcase/kings/page-15.jpg" alt="Lukas and Brody face to face with a T. rex" loading="lazy" />
+            <Link href="/samples#lukas-and-the-kings" prefetch={false} className="block p-3 text-center font-semibold text-[#873834] underline">See all four illustrations →</Link>
+          </details>
+          </HomeStoryTracking>
           <p className="mt-4 max-w-xl text-sm leading-7 text-[#695f54]">
             Looking for a birthday or family keepsake? Explore <Link href="/gifts" className="font-semibold text-[#8f3f3f] underline decoration-[#d8c6a2] underline-offset-4">personalized storybook gift ideas</Link>.
           </p>

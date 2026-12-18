@@ -18,7 +18,7 @@ function fixture(run: (f: ReturnType<typeof browser>) => void) {
   }
 }
 function browser() {
-  const local = new Map<string, string>();
+  const local = new Map<string, string>([['hsb:analytics:v1','yes']]);
   const legacy = new Map<string, string>();
   const writes: string[] = [];
   const ga: unknown[][] = [];
@@ -52,7 +52,7 @@ for (const transition of ['partial', 'direct', 'tampered'] as const) {
     } else {
       f.win.location.search = '';
       if (transition === 'direct') {
-        f.local.clear(); // No governed touch remains (not ordinary last-touch-preserving navigation).
+        f.local.clear(); f.local.set('hsb:analytics:v1','yes'); // No governed touch remains (not ordinary last-touch-preserving navigation).
         recordBrowserAttributionLanding();
       } else {
         const stored = JSON.parse(f.local.get(ATTRIBUTION_STORAGE_KEY)!);
@@ -152,14 +152,14 @@ test('campaign first touch fallback and direct absence are deterministic', () =>
   f.local.set(ATTRIBUTION_STORAGE_KEY, JSON.stringify(state));
   track('begin_checkout');
   assert.equal(f.win.hsbEvents[0].utm_source, 'newsletter');
-  f.local.clear();
+  f.local.clear(); f.local.set('hsb:analytics:v1','yes');
   f.win.location.search = '';
   recordBrowserAttributionLanding();
   trackPageView('/');
   assert.equal(f.win.hsbEvents[1].utm_source, undefined);
 }));
 
-test('blocked storage retains the validated captured landing without recapturing query', () => fixture((f) => {
+test('blocked consent storage refuses capture and all telemetry', () => fixture((f) => {
   Object.defineProperty(f.win, 'localStorage', { get() { throw new Error('blocked'); } });
   Object.defineProperty(f.win, 'sessionStorage', { get() { throw new Error('blocked'); } });
   f.win.location.search = '?utm_source=pinterest&utm_medium=social&utm_content=image-c';
@@ -167,6 +167,7 @@ test('blocked storage retains the validated captured landing without recapturing
   trackPageView('/');
   f.win.location.search = '?utm_source=google&utm_term=312-555-0100';
   track('begin_checkout');
-  assert.deepEqual(f.win.hsbEvents.map((e) => e.utm_source), ['pinterest', 'pinterest']);
+  assert.deepEqual(f.win.hsbEvents, []);
+  assert.deepEqual(f.ga, []);
   assert.doesNotMatch(f.serialized(), forbidden);
 }));

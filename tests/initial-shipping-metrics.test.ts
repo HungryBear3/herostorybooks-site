@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
+import {serverConsent} from '../src/lib/purchase-analytics.ts';
+// Simulate independently verified grants for transport tests only.
+test.before(()=>{ test.mock.method(serverConsent,'permits',()=>true); });
 // Only SDK/storage and scheduling I/O are replaced. constructEvent stays real.
 const { default: RealStripe } = await import('stripe');
 const realBlob = await import('@vercel/blob');
@@ -177,10 +180,10 @@ test('real signed HTTP winner emits one closed MP completion after durability; c
   assert.ok((await Promise.all([j.send(), j.send(), j.send()])).every(r => r.status === 200));
   await drain();
   assert.equal(names().filter(n => n === 'shipping_payment_completed').length, 1);
-  assert.equal(names().filter(n => n === 'purchase').length, 1);
+  assert.equal(names().filter(n => n === 'purchase').length, 0, 'test-mode Stripe sessions cannot count as purchases');
   const event = requests.flatMap(r => r.events).find(e => e.name === 'shipping_payment_completed');
   assert.deepEqual(event.params, { service_label: 'expedited', book_format: 'classic', outcome: 'paid', pricing_rule: 'landed-delta-v1', engagement_time_msec: 1 });
-  assert.equal((await j.send()).status, 200); await drain(); assert.equal(requests.length, 2);
+  assert.equal((await j.send()).status, 200); await drain(); assert.equal(requests.length, 1, 'shipping metric only, no test purchase');
 })));
 test('receipt-first and financial-first crash repairs emit only first public commit, never repair purchase', () => withLuluEnv(async () => {
   for (const stage of ['financial', 'projection']) await signedJourney(async j => {
@@ -194,7 +197,7 @@ test('receipt-first and financial-first crash repairs emit only first public com
     j.orders.adapter.replaceIfVersion = replace;
     assert.equal((await j.send()).status, 200); await drain();
     assert.equal(names().filter(n => n === 'shipping_payment_completed').length, 1);
-    assert.equal(names().filter(n => n === 'purchase').length, stage === 'financial' ? 1 : 0);
+    assert.equal(names().filter(n => n === 'purchase').length, 0, 'no test-mode purchase even during repair');
     assert.equal((await j.send()).status, 200); await drain();
     assert.equal(names().filter(n => n === 'shipping_payment_completed').length, 1);
   });

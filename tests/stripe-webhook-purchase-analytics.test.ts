@@ -18,6 +18,9 @@ import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
+import {serverConsent} from '../src/lib/purchase-analytics.ts';
+// Simulate independently verified grants for transport tests only.
+test.before(()=>{ test.mock.method(serverConsent,'permits',()=>true); });
 import Stripe from 'stripe';
 
 import { POST } from '../src/app/api/webhooks/stripe/route.ts';
@@ -64,7 +67,7 @@ async function seedOrder(hex: string, overrides: Partial<OrderRecord> = {}): Pro
       { childName: 'ZQX-CHILD-7731', bookFormat: 'digital', email: 'zqx.parent.7731@example.invalid' },
       { id: `ord_${hex}`, now: new Date().toISOString() },
     ),
-    stripeSessionId: `cs_test_${hex}`,
+    stripeSessionId: `cs_live_${hex}`,
     paymentStatus: 'pending',
     ...overrides,
   } as OrderRecord;
@@ -102,13 +105,13 @@ function checkoutMetadata(order: OrderRecord, firstAt: string, lastAt: string): 
 function completedEvent(order: OrderRecord, metadata: Record<string, string>, sessionOverrides: Record<string, unknown> = {}) {
   return {
     id: `evt_${order.id.slice(4)}`,
-    object: 'event',
+    object: 'event', livemode: true,
     type: 'checkout.session.completed',
     created: 1_800_000_000,
     data: {
       object: {
         id: order.stripeSessionId,
-        object: 'checkout.session',
+        object: 'checkout.session', livemode: true,
         client_reference_id: order.id,
         metadata,
         payment_intent: `pi_${order.id.slice(4)}`,
@@ -182,6 +185,32 @@ async function runWebhook(
 }
 
 const NEWLY_PAID = [ANALYTICS_SETTLED, CONFIRMATION_EMAIL_SETTLED, FULFILLMENT_KICKOFF_SETTLED];
+
+for (const mismatch of ['event','session','missing']) test(`non-live ${mismatch} still settles without GA purchase`, async () => {
+  const restore = setupStore();
+  try {
+    const order = await seedOrder('5a6b7c8d9e0f1a2b');
+    const event = completedEvent(order, checkoutMetadata(order,capturedAgo(3*DAY),capturedAgo(DAY)), mismatch==='session'?{livemode:false}:mismatch==='missing'?{livemode:undefined}:{});
+    if(mismatch==='event') event.livemode=false;
+    const {response,mp}=await runWebhook(event,{settledBy:NEWLY_PAID});
+    assert.equal(response.status,200);
+    assert.equal((await getOrder(order.id))?.paymentStatus,'paid');
+    assert.equal(mp.length,0);
+  } finally {restore();}
+});
+
+for (const kind of ['promotion','test-mode']) test(`${kind} settles without recording a customer purchase`, async () => {
+  const restore = setupStore();
+  try {
+    const order = await seedOrder('5a6b7c8d9e0f1a2b',kind==='test-mode'?{stripeSessionId:'cs_test_5a6b7c8d9e0f1a2b'}:{});
+    const event = completedEvent(order, checkoutMetadata(order,capturedAgo(3*DAY),capturedAgo(DAY)), kind==='test-mode'?{livemode:false}:{amount_total:0,payment_status:'no_payment_required',total_details:{amount_discount:order.priceCents,amount_tax:0,amount_shipping:0}});
+    event.livemode=kind!=='test-mode';
+    const {response,mp}=await runWebhook(event,{settledBy:NEWLY_PAID});
+    assert.equal(response.status,200);
+    assert.equal((await getOrder(order.id))?.paymentStatus,'paid');
+    assert.equal(mp.length,0);
+  } finally {restore();}
+});
 
 test('the newly-paid transition sends exactly one GA4 purchase with session continuity and bounded attribution', async () => {
   const restore = setupStore();

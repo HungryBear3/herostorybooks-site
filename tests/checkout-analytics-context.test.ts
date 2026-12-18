@@ -77,7 +77,7 @@ test('the browser adapter reads window storage and document cookies and never th
   try {
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
-      value: { localStorage: memoryStorage({ [ATTRIBUTION_STORAGE_KEY]: JSON.stringify(recentState) }) },
+      value: { localStorage: memoryStorage({ 'hsb:analytics:v1':'yes', [ATTRIBUTION_STORAGE_KEY]: JSON.stringify(recentState) }) },
     });
     Object.defineProperty(globalThis, 'document', { configurable: true, value: { cookie: COOKIE } });
     assert.deepEqual(browserCheckoutAnalyticsFormFields(), {

@@ -77,7 +77,7 @@ function configured(env: NodeJS.ProcessEnv) {
 }
 
 function isVerifiedPayment(status: string | null | undefined): boolean {
-  return status === 'paid' || status === 'no_payment_required';
+  return status === 'paid';
 }
 
 /**
@@ -129,7 +129,7 @@ export async function sendGa4Purchase(
   input: Ga4PurchaseInput,
   deps: Ga4PurchaseDeps = {},
 ): Promise<'sent' | 'skipped'> {
-  if (!isVerifiedPayment(input.paymentStatus)) return 'skipped';
+  if (!isVerifiedPayment(input.paymentStatus) || !Number.isSafeInteger(input.amountCents) || input.amountCents <= 0) return 'skipped';
 
   const config = configured(deps.env ?? process.env);
   if (!config) return 'skipped';

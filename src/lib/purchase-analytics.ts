@@ -6,7 +6,7 @@
  * the durable payment transition have both succeeded. From there:
  *
  *  - The settlement facts are re-checked before anything is built: a Checkout
- *    Session id as `transaction_id`, a non-negative integer amount, USD, a
+ *    Session id as `transaction_id`, a positive integer amount, USD, a
  *    settled payment status, and one catalog item.
  *  - Provider-signed metadata is re-validated with the same contracts the
  *    checkout API used; unknown keys are never read, a GA session survives
@@ -31,6 +31,7 @@ import { Ga4PurchaseError, sendGa4ShippingCompletion, sendGa4Purchase, type Ga4P
 export interface TrustedPurchaseSettlement {
   /** Stripe Checkout Session id: the deterministic GA4 transaction_id. */
   transactionId: string;
+  livemode: boolean;
   amountCents: number | null | undefined;
   currency: string | null | undefined;
   paymentStatus: string | null | undefined;
@@ -47,7 +48,10 @@ export interface TrustedPurchaseAnalytics {
   attribution: AttributionState | null;
 }
 
-export type PurchaseAnalyticsSkipReason = 'unverified_settlement' | 'not_production' | 'not_configured';
+// No trusted revocable server grant is available yet. Never infer it from
+// payment, a browser flag, or metadata. Positive transport tests mock this boundary.
+export const serverConsent = { permits(_metadata: unknown): boolean { return false; } };
+export type PurchaseAnalyticsSkipReason = 'consent_required' | 'unverified_settlement' | 'not_production' | 'not_configured';
 
 export type PurchaseAnalyticsOutcome =
   | { status: 'sent' }
@@ -104,13 +108,12 @@ export function readTrustedPurchaseAnalytics(metadata: unknown, now: number): Tr
 
 function verifiedSettlement(input: TrustedPurchaseSettlement): { amountCents: number; itemName: string } | null {
   if (typeof input.transactionId !== 'string' || !CHECKOUT_SESSION_ID_RE.test(input.transactionId)) return null;
+  if (input.livemode !== true || !input.transactionId.startsWith('cs_live_')) return null;
   const amountCents = input.amountCents;
   if (typeof amountCents !== 'number' || !Number.isSafeInteger(amountCents)) return null;
-  if (amountCents < 0 || amountCents > MAX_AMOUNT_CENTS) return null;
+  if (amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) return null;
   if (input.currency !== 'usd') return null;
-  const settled = input.paymentStatus === 'paid'
-    || (input.paymentStatus === 'no_payment_required' && amountCents === 0);
-  if (!settled) return null;
+  if (input.paymentStatus !== 'paid') return null;
   if (!Object.prototype.hasOwnProperty.call(PURCHASE_ITEMS, input.itemId)) return null;
   return { amountCents, itemName: PURCHASE_ITEMS[input.itemId] };
 }
@@ -125,6 +128,7 @@ export async function dispatchTrustedPurchaseAnalytics(
     if (!settlement) return { status: 'skipped', reason: 'unverified_settlement' };
     const env = deps.env ?? process.env;
     if (env.VERCEL_ENV !== 'production') return { status: 'skipped', reason: 'not_production' };
+    if (!serverConsent.permits(input.metadata)) return { status: 'skipped', reason: 'consent_required' };
     const context = readTrustedPurchaseAnalytics(input.metadata, deps.now ?? Date.now());
     const result = await sendGa4Purchase({
       transactionId: input.transactionId,
@@ -152,6 +156,7 @@ export async function dispatchTrustedShippingCompletion(params: ShippingMetricPa
     if (!safe || safe.outcome !== 'paid' || safe.service_label !== 'expedited') return { status: 'skipped', reason: 'unverified_settlement' };
     const env = deps.env ?? process.env;
     if (env.VERCEL_ENV !== 'production') return { status: 'skipped', reason: 'not_production' };
+    if (!serverConsent.permits(metadata)) return { status: 'skipped', reason: 'consent_required' };
     const context = readTrustedPurchaseAnalytics(metadata, deps.now ?? Date.now());
     // No new identifier or hashed shipping surrogate when existing GA identity is unavailable.
     if (!context.gaClientId) return { status: 'skipped', reason: 'unverified_settlement' };

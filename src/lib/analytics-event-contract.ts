@@ -74,6 +74,7 @@ export const APPROVED_PUBLIC_ROUTE_TEMPLATES: readonly string[] = Object.freeze(
   ...GIFT_OCCASIONS.map((occasion) => `/gifts/${occasion.id}`),
   '/checkout',
   '/create/your-memory',
+  '/trip',
 ]);
 
 // ── Parameter rules ─────────────────────────────────────────────────────────
@@ -183,14 +184,20 @@ export const BROWSER_EVENT_CONTRACT: Readonly<Record<BrowserEventName, BrowserEv
   shipping_unavailable: tracked(false, shippingParams('unavailable')),
   page_view: tracked(true, { pathname: routePath }),
   begin_checkout: tracked(true, { bookFormat: oneOf(BOOK_FORMATS) }),
-  checkout_step_view: tracked(true, STEP_PARAMS),
+  checkout_step_view: tracked(true, { ...STEP_PARAMS, theme_preselected: flag, theme: oneOf(THEME_IDS) }),
   checkout_step_complete: tracked(true, STEP_PARAMS),
   checkout_step_blocked: tracked(true, { ...STEP_PARAMS, reason: oneOf(CHECKOUT_STEP_BLOCKED_REASONS, { dimension: true }) }),
   // No name length: it is derived from a child's typed name (funnel context only).
   name_preview_submitted: tracked(true, { has_name: flag }),
   start_checkout: tracked(false, {}),
   format_selected: tracked(false, { format: oneOf(BOOK_FORMATS) }),
-  story_selected: tracked(false, { theme: oneOf(THEME_IDS) }),
+  story_selected: tracked(false, { theme: oneOf(THEME_IDS), location: oneOf(['home','samples','checkout']) }),
+  story_picker_in_view: tracked(false, { location: oneOf(['home','samples','checkout']) }),
+  sample_in_view: tracked(false, { location: oneOf(['home','samples']), sample_id: oneOf(['kings']) }),
+  sample_opened: tracked(false, { location: oneOf(['home','samples']), sample_id: oneOf(['kings']) }),
+  checkout_opened: tracked(false, { bookFormat: oneOf(BOOK_FORMATS) }),
+  photo_uploaded: tracked(false, { count: integer(1,20), failed: flag }),
+  preview_seen: tracked(false, { preview_type: oneOf(['name','cover','page']) }),
   order_submit_attempt: tracked(true, INTENT_PARAMS),
   purchase_intent: tracked(false, INTENT_PARAMS),
   proof_approved: tracked(false, { bookFormat: oneOf(BOOK_FORMATS) }),

@@ -118,6 +118,8 @@ import { assertLegacyCheckoutPayloadWithinLimit } from "@/lib/checkout-legacy-pa
 const CHECKOUT_PHOTO_MAX_BYTES = 1.1 * 1024 * 1024;
 
 const CUSTOM_STORY_THEME_ID = "custom-voice-story";
+// Closed /trip entry token: exact URL value only, never a handoff, never fuzzy.
+const TRIP_DIRECTION = "trip";
 
 const LAUNCH_THEME_IDS = new Set([
   CUSTOM_STORY_THEME_ID,
@@ -175,6 +177,7 @@ const FORMATS = [
     id: "digital",
     label: "Digital proof",
     icon: "Digital",
+    photo: "/assets/showcase/kings/page-25.jpg",
     price: "$19.00",
     priceNum: 19,
     badge: "Most flexible",
@@ -186,6 +189,7 @@ const FORMATS = [
     id: "classic",
     label: "Classic softcover",
     icon: "Softcover",
+    photo: "/assets/physical-books/dino-earth-softcover.jpg",
     price: "$39.00",
     priceNum: 39,
     delivery: "Proof first, then softcover ships after approval",
@@ -196,6 +200,7 @@ const FORMATS = [
     id: "premium",
     label: "Premium hardcover",
     icon: "Hardcover",
+    photo: "/assets/physical-books/pasta-planet-hardcover-front.jpg",
     price: "$64.00",
     priceNum: 64,
     delivery: "Proof first, then hardcover ships after approval",
@@ -204,7 +209,7 @@ const FORMATS = [
   },
 ];
 
-const DEFAULT_BOOK_FORMAT = "digital";
+const DEFAULT_BOOK_FORMAT = "";
 
 const SUPPORTING_CHARACTER_LIMIT = 4;
 const PRIMARY_HERO_BETA_ENABLED = process.env.NEXT_PUBLIC_HSB_PRIMARY_HERO_BETA === "true";
@@ -717,11 +722,33 @@ export function CheckoutForm({
   const stepViewDeduperRef = useRef<ReturnType<typeof createCheckoutStepViewDeduper> | null>(null);
   if (!stepViewDeduperRef.current) stepViewDeduperRef.current = createCheckoutStepViewDeduper();
 
+  const entryInitializedRef = useRef(false);
+  const [entryReady, setEntryReady] = useState(false);
+  const entryThemeRef = useRef("");
+  const checkoutOpenedRef = useRef(false);
+  // Asset identifiers stay in memory solely for deduplication, never telemetry.
+  const reportedPhotoAssetsRef = useRef(new Set<string>());
+  const reportVerifiedPhotos = (cache: DirectIntakeSubmissionCache | null) => {
+    if (!cache) return;
+    const selection = cache.submission.selection;
+    const photoIds = [
+      selection.primaryHeroPhotoAssetId,
+      ...selection.familyCharacterAssets.map((asset) => asset.assetId),
+      ...selection.guidedStillAssetIds,
+    ].filter((id): id is string => typeof id === "string" && Boolean(id));
+    const fresh = [...new Set(photoIds)].filter((id) => !reportedPhotoAssetsRef.current.has(id));
+    if (!fresh.length) return;
+    fresh.forEach((id) => reportedPhotoAssetsRef.current.add(id));
+    track("photo_uploaded", { count: fresh.length, failed: false });
+  };
+
   // Restore saved progress on mount + honor checkout entry context.
   // NamePreview carries typed names through sessionStorage so a child's name
   // is not put into server-visible query strings. `childName` query support is
   // kept only for backward compatibility with older internal preview links.
   useEffect(() => {
+    if (entryInitializedRef.current) return;
+    entryInitializedRef.current = true;
     const saved = loadProgress();
     const params = new URLSearchParams(window.location.search);
     const namePreviewHandoff = readNamePreviewHandoff();
@@ -730,7 +757,12 @@ export function CheckoutForm({
     const childNameFromHandoff = namePreviewHandoff?.childName ?? "";
     const directionFromUrl = params.get("direction") || namePreviewHandoff?.direction || "";
     const occasionFromUrl = (params.get("occasion") || "").trim().slice(0, 100);
-    const themeFromDirection = themeIdFromDirection(directionFromUrl);
+    const tripEntry = params.get("direction") === TRIP_DIRECTION;
+    const hasSavedDraft = Boolean(saved && (saved.childName || saved.theme));
+    // /trip selects Custom Story only on a fresh entry; a saved draft keeps its theme and story.
+    const themeFromDirection = hasSavedDraft ? "" : (tripEntry || params.get("direction") === "custom")
+      ? CUSTOM_STORY_THEME_ID
+      : themeIdFromDirection(directionFromUrl);
     const nextFormat = normalizeBookFormat(formatFromUrl);
     const savedWithDefaults = saved
       ? {
@@ -749,6 +781,9 @@ export function CheckoutForm({
       ...(themeFromDirection ? { theme: themeFromDirection } : {}),
       ...(occasionFromUrl ? { occasion: occasionFromUrl } : {}),
     };
+
+    const entryTheme = themeFromDirection || (hasSavedDraft ? saved?.theme : "");
+    entryThemeRef.current = typeof entryTheme === "string" && LAUNCH_THEME_IDS.has(entryTheme) ? entryTheme : "";
 
     if (savedWithDefaults && (savedWithDefaults.childName || savedWithDefaults.theme)) {
       setShowRecovery(true);
@@ -769,7 +804,7 @@ export function CheckoutForm({
     } else if (nextFormat || childNamePrefill || themeFromDirection || occasionFromUrl) {
       setForm((prev) => ({ ...prev, ...queryPrefill }));
     }
-
+    setEntryReady(true);
   }, []);
 
   // Auto-save on meaningful changes
@@ -1057,13 +1092,21 @@ export function CheckoutForm({
     }
   }, [checkoutProgress.currentStep.id, checkoutSteps, currentStepId]);
 
-  // Step-funnel telemetry: the active step became visible. Payload is step
-  // identity plus the selected format identifier only
-  // (src/lib/checkout-step-telemetry.ts); never buyer-entered content.
+  // Step-funnel telemetry waits for restored entry state, then dedupes per
+  // step. Entry theme is a closed catalog identifier, never buyer-entered text.
   useEffect(() => {
+    if (!entryReady) return;
+    if (!checkoutOpenedRef.current) {
+      checkoutOpenedRef.current = true;
+      track("checkout_opened", { bookFormat: form.bookFormat });
+    }
     if (!stepViewDeduperRef.current?.shouldEmit(currentStepId)) return;
-    track("checkout_step_view", checkoutStepEventProps(currentStepId, form.bookFormat));
-  }, [currentStepId, form.bookFormat]);
+    track("checkout_step_view", {
+      ...checkoutStepEventProps(currentStepId, form.bookFormat),
+      theme_preselected: Boolean(entryThemeRef.current),
+      ...(entryThemeRef.current ? { theme: entryThemeRef.current } : {}),
+    });
+  }, [entryReady, currentStepId, form.bookFormat]);
 
   const scrollToField = useCallback((fieldName: string | null, stepId?: string) => {
     if (stepId) {
@@ -1342,6 +1385,7 @@ export function CheckoutForm({
       assertDirectIntakeAttemptAuthorityIsCurrent(authority, directIntakePreparationRef.current);
       if (!prepared) throw new Error('Direct checkout required');
       intakeSessionRef.current = prepared.cache;
+      reportVerifiedPhotos(prepared.cache);
       return prepared.submission.session;
     });
   };
@@ -1723,6 +1767,10 @@ export function CheckoutForm({
           assertLegacyCheckoutPayloadWithinLimit(payload);
         },
         dispatchOrder: async (payload) => {
+          // The orchestrator has reconciled every upload and fenced stale work
+          // before committing this cache. Local FileReader/Blob success alone
+          // is not upload completion; legacy multipart has no such receipt.
+          reportVerifiedPhotos(intakeSessionRef.current);
           try { shipping.bind(payload, submitShippingEpoch, form.bookFormat); }
           catch { throw new CheckoutSubmitDiagnosticError("intake_preparation_failed", 'Shipping changed. Review shipping before payment.'); }
           if (!serverLeaseBacked && !markCheckoutAttemptSent(checkoutAttemptId)) {
@@ -2073,7 +2121,7 @@ export function CheckoutForm({
                   onClick={() => {
                     const next = customStoryTheme.id;
                     set("theme", next);
-                    if (next) track("story_selected", { theme: next });
+                    if (next) track("story_selected", { theme: next, location: "checkout" });
                   }}
                   className={`w-full rounded-[1.5rem] border-2 p-4 text-left transition-all ${
                     form.theme === customStoryTheme.id
@@ -2134,7 +2182,7 @@ export function CheckoutForm({
                           customStorySourceMode: value.trim() ? "written" : prev.voiceFile ? "audio" : "",
                         }));
                       }}
-                      placeholder="Paste a memory, funny quote, family moment, or the story idea you want us to build from..."
+                      placeholder="Tell us about a family trip, a bedtime ritual, or a joke only your child gets. What happened, who was there, and what should your child remember?"
                       rows={5}
                       className="mt-2 w-full resize-y rounded-2xl border-2 border-[#b8aa90] bg-[#fffaf1] px-4 py-3 text-sm text-[#1f1a16] placeholder:text-[#8a7b6a] focus:border-[#241914] focus:outline-none focus:ring-2 focus:ring-[#241914]/30"
                     />
@@ -2190,7 +2238,7 @@ export function CheckoutForm({
                       onClick={() => {
                         const next = theme.id;
                         set("theme", next);
-                        if (next) track("story_selected", { theme: next });
+                        if (next) track("story_selected", { theme: next, location: "checkout" });
                       }}
                       className={`flex items-start gap-3 rounded-2xl border-2 p-4 text-left transition-all ${
                         form.theme === theme.id
@@ -3235,7 +3283,8 @@ export function CheckoutForm({
                 {FORMATS.map((fmt) => (
                   <button
                     key={fmt.id}
-                    ref={fmt.id === DEFAULT_BOOK_FORMAT ? registerFieldRef("bookFormat") : undefined}
+                    aria-pressed={form.bookFormat === fmt.id}
+                    ref={fmt.id === FORMATS[0].id ? registerFieldRef("bookFormat") : undefined}
                     type="button"
                     onClick={() => {
                       set("bookFormat", fmt.id);
@@ -3251,9 +3300,9 @@ export function CheckoutForm({
                   `}
                   >
                     <div className="flex items-start gap-3 sm:gap-4">
-                      <span className="min-w-[4.5rem] flex-shrink-0 rounded-full border border-[#dfd2b8] bg-[#fffaf1] px-2 py-1 text-center text-[10px] font-bold uppercase tracking-[0.12em] text-[#695f54] sm:min-w-[5.5rem] sm:text-xs">
-                        {fmt.icon}
-                      </span>
+                      <span className="sr-only">{fmt.icon}</span>
+                      <img src={fmt.photo} alt="" width="112" height="84" loading="lazy"
+                        style={{ aspectRatio: fmt.id === "classic" || fmt.id === "premium" ? "1" : undefined }} className="aspect-[4/3] w-[32%] max-w-36 shrink-0 rounded-lg object-cover" />
                       <div className="min-w-0 flex-1">
                         <div className="mb-1 flex flex-wrap items-center gap-2">
                           <p className="font-bold leading-5 text-[#1f1a16]">
@@ -3378,7 +3427,7 @@ export function CheckoutForm({
                       Shipping
                     </dt>
                     <dd className="mt-1 font-semibold text-[#a64c4c]">
-                      {form.bookFormat === "digital" ? "None" : "US, included"}
+                      {!selectedFormat ? "—" : form.bookFormat === "digital" ? "None" : "US, included"}
                     </dd>
                   </div>
                 </dl>
@@ -3418,10 +3467,10 @@ export function CheckoutForm({
                   )}
                   <div className="flex justify-between gap-3">
                     <span>
-                      {shippingView.mode === "expedited" ? "Standard shipping" : "Shipping"} {form.bookFormat === "digital" ? "" : "(US)"}
+                      {shippingView.mode === "expedited" ? "Standard shipping" : "Shipping"} {!selectedFormat || form.bookFormat === "digital" ? "" : "(US)"}
                     </span>
                     <span className="font-semibold text-[#a64c4c]">
-                      {form.bookFormat === "digital" ? "—" : "Included"}
+                      {!selectedFormat || form.bookFormat === "digital" ? "—" : "Included"}
                     </span>
                   </div>
                   {shippingView.receipt && shippingView.mode === 'expedited' && <>
@@ -3446,7 +3495,7 @@ export function CheckoutForm({
                     </h2>
                     <p className="text-sm text-[#695f54]">
                       Enter your email here, then continue directly to secure payment.
-                      {form.bookFormat !== "digital" && shippingView.mode !== "expedited" && (
+                      {selectedFormat && form.bookFormat !== "digital" && shippingView.mode !== "expedited" && (
                         <>
                           {" "}
                           For printed books, your shipping address and a delivery phone number

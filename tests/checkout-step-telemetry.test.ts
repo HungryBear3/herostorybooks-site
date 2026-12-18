@@ -402,7 +402,7 @@ test('adversarial: fake PII in every free-form field never reaches any emitted s
     location: new URL('https://herostorybooks.com/checkout?utm_source=newsletter&utm_medium=email&utm_campaign=launch&ref=zqxfounder'),
     gtag: (...args: unknown[]) => gtagCalls.push(args),
     localStorage: {
-      getItem: (key: string) => storage.get(key) ?? null,
+      getItem: (key: string) => key === 'hsb:analytics:v1' ? 'yes' : storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value),
     },
     hsbEvents: undefined as Array<Record<string, unknown>> | undefined,

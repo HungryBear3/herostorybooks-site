@@ -26,6 +26,7 @@
  * Isomorphic and dependency-light: the browser, the checkout API and the
  * webhook all read the same rules.
  */
+import {analyticsAllowed} from './analytics-consent.ts';
 import { analyticsPathBootstrapScript, sanitizeAnalyticsPath } from './analytics-path.ts';
 import { GIFT_OCCASIONS } from './gift-occasions.ts';
 
@@ -86,6 +87,7 @@ const LANDING_PATHS: ReadonlySet<string> = new Set([
   ...GIFT_OCCASIONS.map((occasion) => `/gifts/${occasion.id}`),
   '/checkout',
   '/create/your-memory',
+  '/trip',
   '/order',
   '/privacy',
   '/terms',
@@ -382,7 +384,7 @@ function browserAttributionStorage(): AttributionStorage {
 
 /** The sole browser landing capture owner. Legacy sessionStorage is never read or written. */
 export function recordBrowserAttributionLanding(): AttributionState | null {
-  if (typeof window === 'undefined') return null;
+  if (!analyticsAllowed()) return null;
   try {
     return recordAttributionLanding({
       storage: browserAttributionStorage(),
@@ -398,7 +400,7 @@ export function recordBrowserAttributionLanding(): AttributionState | null {
 /** Read-only, final vendor-boundary projection. Never captures a URL landing. */
 export function currentBrowserCampaignParams(): Partial<Record<'utm_source' | 'utm_medium' | 'utm_campaign' | 'utm_content', string>> {
   const result: Partial<Record<'utm_source' | 'utm_medium' | 'utm_campaign' | 'utm_content', string>> = {};
-  if (typeof window === 'undefined') return result;
+  if (!analyticsAllowed()) return result;
   try {
     const state = parseAttributionState(browserAttributionStorage().getItem(ATTRIBUTION_STORAGE_KEY), {
       now: Date.now(), maxAgeMs: ATTRIBUTION_WINDOW_MS,

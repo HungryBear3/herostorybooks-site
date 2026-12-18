@@ -35,7 +35,7 @@ async function browser(run: (events: any[]) => Promise<void>) {
   const dataLayer: any[] = [];
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {
     location: new URL('https://herostorybooks.com/checkout?private=PRIVATE'), dataLayer,
-    gtag: (...args: any[]) => dataLayer.push(args), localStorage: { getItem: () => null },
+    gtag: (...args: any[]) => dataLayer.push(args), localStorage: { getItem: (key: string) => key === 'hsb:analytics:v1' ? 'yes' : null },
   } });
   Object.defineProperty(globalThis, 'document', { configurable: true, value: { referrer: '', cookie: '' } });
   try { await run(dataLayer); } finally {

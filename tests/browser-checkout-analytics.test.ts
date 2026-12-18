@@ -74,7 +74,7 @@ test('every page view records the landing through the attribution contract', () 
 });
 
 test('the browser landing recorder reads location and localStorage and never throws', () => {
-  const map = new Map<string, string>();
+  const map = new Map<string, string>([['hsb:analytics:v1','yes']]);
   const localStorage = { getItem: (key: string) => map.get(key) ?? null, setItem: (key: string, value: string) => { map.set(key, value); } };
   const state = withGlobals({
     window: {
@@ -93,7 +93,7 @@ test('the browser landing recorder reads location and localStorage and never thr
       get localStorage(): never { throw new Error('SecurityError'); },
     },
   }, () => recordBrowserAttributionLanding());
-  assert.equal(blocked?.firstTouch.source, 'instagram', 'blocked storage still yields the current landing');
+  assert.equal(blocked, null, 'unreadable consent refuses landing capture');
 
   assert.equal(withGlobals({}, () => recordBrowserAttributionLanding()), null, 'server render records nothing');
 });
@@ -103,6 +103,7 @@ test('the browser landing recorder reads location and localStorage and never thr
 test('the browser analytics layer refuses to write a purchase event', async () => {
   const calls: unknown[][] = [];
   const mockWindow: Record<string, unknown> = {
+    localStorage: {getItem: (key: string) => key === 'hsb:analytics:v1' ? 'yes' : null},
     location: new URL('https://herostorybooks.com/thank-you'),
     gtag: (...args: unknown[]) => { calls.push(args); },
     sessionStorage: { getItem: () => null, setItem: () => undefined },

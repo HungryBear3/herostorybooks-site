@@ -30,6 +30,7 @@ export const maxDuration = 300;
 void isPrintFormat;
 
 interface StripeCheckoutSession extends StripeDeliverySessionLike {
+  livemode?: boolean;
   id: string;
   metadata?: Record<string, string> | null;
   client_reference_id?: string | null;
@@ -137,6 +138,7 @@ export async function POST(request: Request) {
           );
           scheduleTrustedPurchaseAnalytics({
             transactionId: session.id,
+          livemode: event.livemode === true && session.livemode === true,
             amountCents: session.amount_total,
             currency: session.currency,
             paymentStatus: session.payment_status,
@@ -242,6 +244,7 @@ export async function POST(request: Request) {
         );
         scheduleTrustedPurchaseAnalytics({
           transactionId: session.id,
+          livemode: event.livemode === true && session.livemode === true,
           amountCents: session.amount_total,
           currency: session.currency,
           paymentStatus: session.payment_status,
@@ -482,6 +485,7 @@ export async function POST(request: Request) {
       // change this acknowledgement, the order, or fulfillment.
       if (settlement?.transitionedToPaid) scheduleTrustedPurchaseAnalytics({
         transactionId: session.id,
+          livemode: event.livemode === true && session.livemode === true,
         amountCents: session.amount_total,
         currency: session.currency,
         paymentStatus: session.payment_status,
