@@ -200,7 +200,7 @@ const FORMATS = [
     id: "premium",
     label: "Premium hardcover",
     icon: "Hardcover",
-    photo: "/assets/physical-books/pasta-planet-hardcover-space.jpg",
+    photo: "/assets/physical-books/pasta-planet-hardcover-front.jpg",
     price: "$64.00",
     priceNum: 64,
     delivery: "Proof first, then hardcover ships after approval",
@@ -3302,7 +3302,7 @@ export function CheckoutForm({
                     <div className="flex items-start gap-3 sm:gap-4">
                       <span className="sr-only">{fmt.icon}</span>
                       <img src={fmt.photo} alt="" width="112" height="84" loading="lazy"
-                        style={{ aspectRatio: fmt.id === "classic" ? "1" : undefined }} className="aspect-[4/3] w-[32%] max-w-36 shrink-0 rounded-lg object-cover" />
+                        style={{ aspectRatio: fmt.id === "classic" || fmt.id === "premium" ? "1" : undefined }} className="aspect-[4/3] w-[32%] max-w-36 shrink-0 rounded-lg object-cover" />
                       <div className="min-w-0 flex-1">
                         <div className="mb-1 flex flex-wrap items-center gap-2">
                           <p className="font-bold leading-5 text-[#1f1a16]">
