@@ -94,6 +94,7 @@ test('a dotless-domain email keeps Pay disabled and never reaches /api/order', a
   await bottom.click(); // → Contact, delivery, and review
   await expect(page.getByRole('heading', { level: 1, name: 'Contact, delivery, and review' })).toBeVisible();
 
+  await page.locator('button[aria-pressed]').filter({ hasText: 'Digital proof' }).click();
   await page.locator('#email').fill('alexy@gmail');
 
   const pay = page.getByRole('button', { name: /Continue to secure payment/ });
