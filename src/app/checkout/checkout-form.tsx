@@ -206,7 +206,7 @@ const FORMATS = [
   },
 ];
 
-const DEFAULT_BOOK_FORMAT = "digital";
+const DEFAULT_BOOK_FORMAT = "";
 
 const SUPPORTING_CHARACTER_LIMIT = 4;
 const PRIMARY_HERO_BETA_ENABLED = process.env.NEXT_PUBLIC_HSB_PRIMARY_HERO_BETA === "true";
@@ -760,8 +760,7 @@ export function CheckoutForm({
     const themeFromDirection = hasSavedDraft ? "" : (tripEntry || params.get("direction") === "custom")
       ? CUSTOM_STORY_THEME_ID
       : themeIdFromDirection(directionFromUrl);
-    const nextFormat = normalizeBookFormat(formatFromUrl)
-      || (!hasSavedDraft && themeFromDirection ? "premium" : "");
+    const nextFormat = normalizeBookFormat(formatFromUrl);
     const savedWithDefaults = saved
       ? {
           ...saved,
@@ -3281,7 +3280,8 @@ export function CheckoutForm({
                 {FORMATS.map((fmt) => (
                   <button
                     key={fmt.id}
-                    ref={fmt.id === DEFAULT_BOOK_FORMAT ? registerFieldRef("bookFormat") : undefined}
+                    aria-pressed={form.bookFormat === fmt.id}
+                    ref={fmt.id === FORMATS[0].id ? registerFieldRef("bookFormat") : undefined}
                     type="button"
                     onClick={() => {
                       set("bookFormat", fmt.id);
@@ -3424,7 +3424,7 @@ export function CheckoutForm({
                       Shipping
                     </dt>
                     <dd className="mt-1 font-semibold text-[#a64c4c]">
-                      {form.bookFormat === "digital" ? "None" : "US, included"}
+                      {!selectedFormat ? "—" : form.bookFormat === "digital" ? "None" : "US, included"}
                     </dd>
                   </div>
                 </dl>
@@ -3464,10 +3464,10 @@ export function CheckoutForm({
                   )}
                   <div className="flex justify-between gap-3">
                     <span>
-                      {shippingView.mode === "expedited" ? "Standard shipping" : "Shipping"} {form.bookFormat === "digital" ? "" : "(US)"}
+                      {shippingView.mode === "expedited" ? "Standard shipping" : "Shipping"} {!selectedFormat || form.bookFormat === "digital" ? "" : "(US)"}
                     </span>
                     <span className="font-semibold text-[#a64c4c]">
-                      {form.bookFormat === "digital" ? "—" : "Included"}
+                      {!selectedFormat || form.bookFormat === "digital" ? "—" : "Included"}
                     </span>
                   </div>
                   {shippingView.receipt && shippingView.mode === 'expedited' && <>
@@ -3492,7 +3492,7 @@ export function CheckoutForm({
                     </h2>
                     <p className="text-sm text-[#695f54]">
                       Enter your email here, then continue directly to secure payment.
-                      {form.bookFormat !== "digital" && shippingView.mode !== "expedited" && (
+                      {selectedFormat && form.bookFormat !== "digital" && shippingView.mode !== "expedited" && (
                         <>
                           {" "}
                           For printed books, your shipping address and a delivery phone number

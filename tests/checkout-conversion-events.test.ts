@@ -35,10 +35,10 @@ function entry(search = '', saved: Record<string, unknown> | null = null, handof
     normalizeSavedFamilyCharacters: (x: unknown) => x,
     sanitizeChildNameParam: (x: string) => x || '',
     normalizeBookFormat: (x: string) => ['digital', 'classic', 'premium'].includes(x) ? x : '',
-    DEFAULT_BOOK_FORMAT: 'digital', TRIP_DIRECTION: 'trip', CUSTOM_STORY_THEME_ID: 'custom-voice-story',
+    DEFAULT_BOOK_FORMAT: '', TRIP_DIRECTION: 'trip', CUSTOM_STORY_THEME_ID: 'custom-voice-story',
     entryInitializedRef: ref(false), entryThemeRef: ref(''), checkoutOpenedRef: ref(false),
     stepViewDeduperRef: ref(createCheckoutStepViewDeduper()), entryReady: false,
-    currentStepId: 'hero-details', form: { theme: '', bookFormat: 'digital' },
+    currentStepId: 'hero-details', form: { theme: '', bookFormat: '' },
     setShowRecovery: () => {}, checkoutStepEventProps,
     track: (...args: unknown[]) => events.push(JSON.parse(JSON.stringify(args))),
   };
@@ -53,14 +53,14 @@ function entry(search = '', saved: Record<string, unknown> | null = null, handof
   return { context, events, restore, view };
 }
 
-test('fresh story direction opens once with premium after restoration; StrictMode replay is inert', () => {
+test('fresh story direction opens once without a format after restoration; StrictMode replay is inert', () => {
   const h = entry('?direction=dinosaur&childName=PRIVATE_NAME');
   h.view(); assert.deepEqual(h.events, []);
   h.restore(); h.view(); h.restore(); h.view();
-  assert.equal(h.context.form.bookFormat, 'premium');
+  assert.equal(h.context.form.bookFormat, '');
   assert.deepEqual(h.events, [
-    ['checkout_opened', { bookFormat: 'premium' }],
-    ['checkout_step_view', { ...checkoutStepEventProps('hero-details', 'premium'), theme_preselected: true, theme: 'dinosaur-discovery' }],
+    ['checkout_opened', { bookFormat: '' }],
+    ['checkout_step_view', { ...checkoutStepEventProps('hero-details', ''), theme_preselected: true, theme: 'dinosaur-discovery' }],
   ]);
   h.context.currentStepId = 'hero-appearance'; h.view(); h.view();
   assert.equal(h.events.length, 3);
@@ -71,9 +71,9 @@ test('one-time handoff survives effect replay; each new visit can open again', (
   const h = entry('', null, { childName: 'PRIVATE_CHILD', direction: 'space' });
   h.restore(); h.context.readNamePreviewHandoff = () => null; h.restore(); h.view();
   assert.equal(h.context.form.theme, 'space-voyager');
-  assert.equal(h.context.form.bookFormat, 'premium');
+  assert.equal(h.context.form.bookFormat, '');
   const again = entry(); again.restore(); again.view();
-  assert.deepEqual(again.events[0], ['checkout_opened', { bookFormat: 'digital' }]);
+  assert.deepEqual(again.events[0], ['checkout_opened', { bookFormat: '' }]);
 });
 
 test('saved draft story, format and custom text survive direction entry', () => {
@@ -92,8 +92,8 @@ test('explicit format wins; hostile directions and saved themes never enter tele
   assert.equal(explicit.context.form.bookFormat, 'digital');
   for (const direction of ['PRIVATE_EMAIL', 'constructor', '__proto__']) {
     const h = entry(`?direction=${direction}`); h.restore(); h.view();
-    assert.equal(h.context.form.bookFormat, 'digital');
-    assert.deepEqual(h.events[1], ['checkout_step_view', { ...checkoutStepEventProps('hero-details', 'digital'), theme_preselected: false }]);
+    assert.equal(h.context.form.bookFormat, '');
+    assert.deepEqual(h.events[1], ['checkout_step_view', { ...checkoutStepEventProps('hero-details', ''), theme_preselected: false }]);
   }
   const h = entry('', { childName: 'PRIVATE', theme: 'PRIVATE_THEME', bookFormat: 'premium' });
   h.restore(); h.view(); assert.equal(JSON.stringify(h.events).includes('PRIVATE'), false);

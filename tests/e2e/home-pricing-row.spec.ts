@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 
 for (const width of [320, 375, 390, 1440]) {
-  test(`home pricing row fits at ${width}px and Custom Story retains premium`, async ({ page, baseURL }, testInfo) => {
+  test(`home pricing row fits at ${width}px and Custom Story leaves format open`, async ({ page, baseURL }, testInfo) => {
     await page.setViewportSize({ width, height: 1000 });
     const unexpected: string[] = [];
     await page.route('**/*', route => {
@@ -44,15 +44,15 @@ for (const width of [320, 375, 390, 1440]) {
     console.log('HOME_PRICING_GEOMETRY', JSON.stringify(geometry));
     await page.screenshot({ path: testInfo.outputPath(`pricing-${width}.png`), fullPage: false });
     await cta.click();
-    await expect(page).toHaveURL(/\/checkout\?format=premium&direction=custom$/);
+    await expect(page).toHaveURL(/\/checkout\?direction=custom$/);
     await expect(page.getByRole('heading', { name: 'Hero details', exact: true })).toBeVisible();
     await expect.poll(() => page.evaluate(() => {
       const saved = JSON.parse(localStorage.getItem('hsb_order_v1') || '{}');
       return saved;
-    })).toMatchObject({ bookFormat: 'premium', theme: 'custom-voice-story' });
+    })).toMatchObject({ bookFormat: '', theme: 'custom-voice-story' });
     const summary = page.getByRole('complementary').filter({ has: page.getByRole('heading', { name: 'Order summary', exact: true }) });
-    await expect(summary.locator('dd').filter({ hasText: /^Premium hardcover$/ })).toBeVisible();
-    await expect(summary.getByText('$64.00', { exact: true }).first()).toBeVisible();
+    await expect(summary.locator('dd').filter({ hasText: /^Choose a format$/ })).toBeVisible();
+    await expect(summary.getByText('$64.00', { exact: true })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath(`checkout-${width}.png`), fullPage: false });
     expect(unexpected).toEqual([]);
   });

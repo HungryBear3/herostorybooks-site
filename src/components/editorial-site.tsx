@@ -570,15 +570,15 @@ function HeroSection({ trip }: { trip: boolean }) {
           <p className="mt-4 leading-6 text-[#695f54]">Tell us about a family trip, a bedtime ritual, or a joke only your child gets. We use AI to turn it into an illustrated book you approve before printing.</p>
           <HomeStoryTracking>
           <nav data-home-story-picker aria-label="Choose a story" className="mt-4 max-w-xl">
-            <Link href="/checkout?format=premium&direction=custom" prefetch={false} className="block rounded-xl bg-[#873834] px-4 py-4 text-center font-semibold text-white hover:bg-[#692a27]">Start your Custom Story →</Link>
+            <Link href="/checkout?direction=custom" prefetch={false} className="block rounded-xl bg-[#873834] px-4 py-4 text-center font-semibold text-white hover:bg-[#692a27]">Start your Custom Story →</Link>
             <p style={{textAlign:'center',fontSize:'clamp(13px,4vw,14px)',letterSpacing:'-0.015em',margin:'8px 0 12px'}}>Digital $19 · Softcover $39 · Hardcover $64</p>
             <details><summary className="cursor-pointer py-3 font-semibold">Need inspiration? Browse four story ideas</summary>
             <div className="grid grid-cols-2 gap-2">
               {[
-                ['Dragon quest', '/checkout?format=premium&direction=dragon'],
-                ['Space voyage', '/checkout?format=premium&direction=space'],
-                ['Dinosaur discovery', '/checkout?format=premium&direction=dinosaur'],
-                ['Ocean dreams', '/checkout?format=premium&direction=ocean'],
+                ['Dragon quest', '/checkout?direction=dragon'],
+                ['Space voyage', '/checkout?direction=space'],
+                ['Dinosaur discovery', '/checkout?direction=dinosaur'],
+                ['Ocean dreams', '/checkout?direction=ocean'],
               ].map(([label,href]) => <Link key={href} href={href} prefetch={false} className="rounded-xl bg-[#873834] px-2 py-3 text-center text-sm font-semibold text-white hover:bg-[#692a27]">{label}</Link>)}
             </div>
             </details>

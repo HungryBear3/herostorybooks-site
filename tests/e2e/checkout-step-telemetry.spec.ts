@@ -50,7 +50,7 @@ test('step view is deduplicated, complete/blocked follow validation, attribution
     step_id: 'hero-details',
     step_number: 1,
     total_steps: 4,
-    selected_format: 'digital',
+    selected_format: null,
     utm_source: 'telegram',
     utm_medium: 'social',
     utm_campaign: 'launch',

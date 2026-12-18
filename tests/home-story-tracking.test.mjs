@@ -87,7 +87,7 @@ for (const [direction, theme] of [
   test(`homepage ${direction} selection survives the real analytics projection`, () => {
     const f = fixture(); const stop = f.mount();
     try {
-      const href = `/checkout?format=premium&direction=${direction}`;
+      const href = `/checkout?direction=${direction}`;
       const link = { getAttribute: () => href };
       f.picker.dispatch('click', { target: { closest: () => link } });
       assert.deepEqual(f.events, [['story_selected', { theme, location: 'home' }]]);
@@ -102,7 +102,7 @@ for (const [direction, theme] of [
 test('unknown picker directions emit nothing', () => {
   const f = fixture(); const stop = f.mount();
   try {
-    const link = { getAttribute: () => '/checkout?format=premium&direction=private-name' };
+    const link = { getAttribute: () => '/checkout?direction=private-name' };
     f.picker.dispatch('click', { target: { closest: () => link } });
     assert.deepEqual(f.events, []);
   } finally { stop(); }
@@ -111,7 +111,7 @@ test('unknown picker directions emit nothing', () => {
 test('existing links and sample assets stay in server-rendered editorial markup', () => {
   const source = fs.readFileSync(new URL('../src/components/editorial-site.tsx', import.meta.url), 'utf8');
   assert.match(source, /<HomeStoryTracking>/);
-  for (const theme of ['dragon', 'space', 'dinosaur', 'ocean']) assert.ok(source.includes(`/checkout?format=premium&direction=${theme}`));
+  for (const theme of ['dragon', 'space', 'dinosaur', 'ocean']) assert.ok(source.includes(`/checkout?direction=${theme}`));
   for (const marker of ['data-home-story-picker', 'data-home-sample', 'data-home-sample-details', 'data-home-sample-page']) assert.ok(source.includes(marker));
 });
 
