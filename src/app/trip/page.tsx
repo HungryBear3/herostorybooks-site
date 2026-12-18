@@ -12,7 +12,7 @@ export default function TripPage() {
           <h1 className="my-6 font-serif text-4xl leading-tight md:text-6xl">Turn your favorite trip together into a storybook.</h1>
           <p className="text-lg leading-relaxed">Tell us about the day in a few sentences or a voice note. We use AI to help write and illustrate a story about your family. You review every page before anything prints.</p>
           <a href="#sample" className="my-5 inline-block rounded-full bg-[#123550] px-6 py-4 font-bold text-white">See inside a printed book ↓</a>
-          <p><a className="font-bold underline underline-offset-4" href="/checkout?format=premium">Start with your trip · Hardcover $64</a></p>
+          <p><a className="font-bold underline underline-offset-4" href="/checkout?format=premium&direction=trip">Start with your trip · Hardcover $64</a></p>
           <p className="mt-3 text-sm">Softcover $39 · Digital PDF $19</p>
           <p className="mt-2 text-sm">U.S. shipping included on print books. Christmas delivery isn’t guaranteed.</p>
         </div>
@@ -27,7 +27,7 @@ export default function TripPage() {
         <video className="mx-auto max-h-[65vh] max-w-full rounded-xl" controls playsInline preload="metadata" poster="/videos/real-books/biggest-day-ever.jpg" src="/videos/real-books/biggest-day-ever.mp4">
           <track default kind="captions" srcLang="en" label="English" src="/videos/real-books/biggest-day-ever.vtt" />
         </video>
-        <a className="mt-6 inline-block rounded-full bg-[#ffdb84] px-6 py-4 font-bold text-[#122d47]" href="/checkout?format=premium">Create your hardcover · $64</a>
+        <a className="mt-6 inline-block rounded-full bg-[#ffdb84] px-6 py-4 font-bold text-[#122d47]" href="/checkout?format=premium&direction=trip">Create your hardcover · $64</a>
       </section>
     </main>
   );

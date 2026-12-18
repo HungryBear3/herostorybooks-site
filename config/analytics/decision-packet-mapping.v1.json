@@ -194,6 +194,9 @@
       "/checkout": {
         "blocked": "PACKET_LANDING_PATH_VOCABULARY_MISSING"
       },
+      "/trip": {
+        "blocked": "PACKET_LANDING_PATH_VOCABULARY_MISSING"
+      },
       "/create/your-memory": {
         "blocked": "PACKET_LANDING_PATH_VOCABULARY_MISSING"
       },

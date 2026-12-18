@@ -48,6 +48,8 @@ export async function withBrowser<T>(
   run: (fixture: BrowserFixture) => T | Promise<T>,
 ): Promise<T> {
   const local = new Map(Object.entries(options.storage ?? {}));
+  // Existing positive projections exercise an opted-in browser.
+  if (!local.has('hsb:analytics:v1')) local.set('hsb:analytics:v1','yes');
   const gtag: unknown[][] = [];
   const vercel: unknown[][] = [];
   const domWrites: string[] = [];

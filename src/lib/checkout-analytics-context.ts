@@ -73,8 +73,9 @@ export function checkoutAnalyticsFormFields(input: {
 }
 
 /** The browser adapter: this document's localStorage and cookies, never throwing. */
+import {analyticsAllowed} from './analytics-consent.ts';
 export function browserCheckoutAnalyticsFormFields(): Record<string, string> {
-  if (typeof window === 'undefined') return {};
+  if (!analyticsAllowed()) return {};
   let storage: Pick<AttributionStorage, 'getItem'> | null = null;
   let cookie: string | undefined;
   try {

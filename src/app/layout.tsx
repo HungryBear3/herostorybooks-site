@@ -1,11 +1,6 @@
 import './globals.css';
 import type { Metadata } from 'next';
-import Script from 'next/script';
-import { AnalyticsPageView } from '@/components/analytics-page-view';
-import { analyticsRouteBootstrapScript } from '@/lib/attribution-contract';
-
-const googleAnalyticsMeasurementId = 'G-68FKEDZEG3';
-const googleAnalyticsEnabled = process.env.VERCEL_ENV === 'production';
+import { AnalyticsChoices } from '@/components/analytics-choices';
 
 export const metadata: Metadata = {
   metadataBase: new URL('https://herostorybooks.com'),
@@ -23,44 +18,8 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className="font-sans">
-      <head>
-        {googleAnalyticsEnabled ? (
-          <>
-            <Script
-              async
-              src={`https://www.googletagmanager.com/gtag/js?id=${googleAnalyticsMeasurementId}`}
-              strategy="afterInteractive"
-            />
-            <Script id="google-analytics-gtag" strategy="beforeInteractive">
-              {`
-                ${analyticsRouteBootstrapScript()}
-                window.dataLayer = window.dataLayer || [];
-                function gtag(){dataLayer.push(arguments);}
-                window.gtag = window.gtag || gtag;
-                var pageLocation = window.location.origin + hsbSafeRoute(window.location.pathname);
-                var pageReferrer = '';
-                var ignoreReferrer = false;
-                try {
-                  if (document.referrer) {
-                    var referrerUrl = new URL(document.referrer);
-                    ignoreReferrer = referrerUrl.hostname.toLowerCase() === 'checkout.stripe.com';
-                    if (!ignoreReferrer) pageReferrer = referrerUrl.origin;
-                  }
-                } catch (_) {}
-                gtag('js', new Date());
-                gtag('config', '${googleAnalyticsMeasurementId}', {
-                  send_page_view: false,
-                  page_location: pageLocation,
-                  page_referrer: pageReferrer,
-                  ignore_referrer: ignoreReferrer
-                });
-              `}
-            </Script>
-          </>
-        ) : null}
-      </head>
       <body className="bg-cream text-gray-900">
-        <AnalyticsPageView />
+        <AnalyticsChoices />
         {children}
       </body>
     </html>

@@ -22,6 +22,7 @@ type GtagCall = unknown[];
 type Harness = {
   calls: GtagCall[];
   window: {
+    localStorage: { getItem: (k: string) => string | null };
     location: URL;
     gtag: (...args: unknown[]) => void;
     sessionStorage: { getItem: (k: string) => string | null; setItem: () => void };
@@ -38,6 +39,7 @@ async function withAnalytics(
   const harness: Harness = {
     calls,
     window: {
+      localStorage: {getItem: key => key === 'hsb:analytics:v1' ? 'yes' : null},
       location: new URL(init.href),
       gtag: (...args: unknown[]) => calls.push(args),
       sessionStorage: { getItem: () => null, setItem: () => undefined },
@@ -232,42 +234,11 @@ test('the sanitizer collapses identifier routes and leaves everything else alone
   assert.equal(sanitizeAnalyticsUrl('not a url'), 'not a url');
 });
 
-test('the inline gtag bootstrap config never publishes a raw status URL', async () => {
-  const { analyticsRouteBootstrapScript } = await import('../src/lib/attribution-contract.ts');
-  const layoutSource = readFileSync(new URL('../src/app/layout.tsx', import.meta.url), 'utf8');
-  const inline = layoutSource.match(
-    /<Script id="google-analytics-gtag"[^>]*>\s*\{`([\s\S]*?)`\}\s*<\/Script>/,
-  );
-  assert.ok(inline, 'expected an inline google-analytics-gtag bootstrap script');
-  const body = inline[1]
-    .replaceAll('${googleAnalyticsMeasurementId}', 'G-TEST')
-    .replaceAll('${analyticsRouteBootstrapScript()}', analyticsRouteBootstrapScript());
-  // Guard the substitution above: a new interpolation must not be silently
-  // evaluated as dead literal text.
-  assert.doesNotMatch(body, /\$\{/, 'unresolved interpolation in the extracted bootstrap script');
-
-  const sandbox: Record<string, unknown> = {
-    document: { referrer: STATUS_URL },
-    URL,
-    Date,
-    location: new URL(STATUS_URL),
-  };
-  sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(body, sandbox);
-
-  const dataLayer = sandbox.dataLayer as IArguments[];
-  assert.ok(Array.isArray(dataLayer));
-  const config = Array.from(dataLayer)
-    .map((args) => Array.from(args))
-    .find((args) => args[0] === 'config');
-  assert.ok(config, 'expected a gtag config call');
-  const params = config[2] as Record<string, unknown>;
-  assert.equal(params.page_location, 'https://herostorybooks.com/status/[orderId]');
-  assert.equal(params.page_referrer, 'https://herostorybooks.com');
-  assert.equal(params.send_page_view, false);
-
-  assertNoBearerMaterial(JSON.stringify(Array.from(dataLayer).map((a) => Array.from(a))), 'gtag config');
+test('provider bootstrap remains disabled pending separate activation', () => {
+  const layout = readFileSync(new URL('../src/app/layout.tsx', import.meta.url), 'utf8');
+  const consent = readFileSync(new URL('../src/components/analytics-choices.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(layout + consent, /<Script|googletagmanager\.com|gtag\('config'/);
+  assert.match(layout, /<AnalyticsChoices/);
 });
 
 // Vercel Web Analytics used to be a second sink here. Its route (`dp`) and

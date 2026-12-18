@@ -216,7 +216,12 @@ test('a throwing caller prop cannot throw into the UI and is not forwarded', asy
   });
 });
 
-// ── Projection: the contract admits every live value and nothing else ───────
+test('conversion events retain only bounded public choices',()=>{
+ for(const [event,props] of Object.entries({story_picker_in_view:{location:'home'},sample_in_view:{location:'home',sample_id:'kind-dragon'},sample_opened:{location:'home',sample_id:'kind-dragon'},story_selected:{location:'checkout',theme:'dragon-quest'},checkout_opened:{bookFormat:'premium'},checkout_step_view:{theme_preselected:true,theme:'dragon-quest'},photo_uploaded:{count:1,failed:false},preview_seen:{preview_type:'page'}})){
+ assert.deepEqual(projectBrowserEventParams(event,{...props,email:'private',filename:'private.jpg'}),props);
+ assert.deepEqual(projectBrowserEventParams(event,{location:'private',sample_id:'private',theme:'child',count:999,preview_type:'private'}),{});
+ }
+});
 
 test('projection keeps every value the real prop builders and catalogs produce', () => {
   for (const step of CHECKOUT_TELEMETRY_STEP_IDS) {

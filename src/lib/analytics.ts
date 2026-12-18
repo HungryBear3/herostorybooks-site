@@ -1,6 +1,7 @@
 // Thin analytics shim. Calls window.gtag if it's loaded; otherwise no-ops.
 // Vercel Web Analytics is intentionally not a sink: its route and referrer
 // fields cannot be redacted at the final boundary (docs/analytics/README.md).
+import {analyticsAllowed} from './analytics-consent.ts';
 import type { CoverVariant } from './cover-variant';
 import { sanitizeAnalyticsUrl } from './analytics-path.ts';
 import { analyticsRoutePath, currentBrowserCampaignParams } from './attribution-contract.ts';
@@ -25,7 +26,7 @@ export type CoverEventName =
   | 'checkout_start';
 
 export function trackCoverEvent(name: CoverEventName, params: Record<string, unknown>): void {
-  if (typeof window === 'undefined') return;
+  if (!analyticsAllowed()) return;
   try {
     // Only the event contract's declared params survive; an undeclared event is not sent.
     const declared = projectBrowserEventParams(name, params);
@@ -80,6 +81,12 @@ export type HsbEventName =
   | 'start_checkout'
   | 'format_selected'
   | 'story_selected'
+  | 'story_picker_in_view'
+  | 'sample_in_view'
+  | 'sample_opened'
+  | 'checkout_opened'
+  | 'photo_uploaded'
+  | 'preview_seen'
   | 'order_submit_attempt'
   // Aliased name kept for the brief's "purchase_intent" terminology;
   // emitted alongside order_submit_attempt for downstream flexibility.
@@ -178,7 +185,7 @@ export function safeDecodeCookieValue(raw: string | null | undefined): string {
 }
 
 export function currentGaClientId(): string | null {
-  if (typeof document === 'undefined') return null;
+  if (!analyticsAllowed() || typeof document === 'undefined') return null;
   const gaCookie = document.cookie
     .split(';')
     .map((part) => part.trim())
@@ -239,7 +246,7 @@ export function track(
   event: HsbEventName,
   props: Record<string, string | number | boolean | null | undefined> = {},
 ): HsbEventRecord | null {
-  if (typeof window === 'undefined' || isServerOnlyEvent(event)) return null;
+  if (!analyticsAllowed() || isServerOnlyEvent(event)) return null;
   // The checked-in event contract is the vendor boundary: only its declared
   // params with in-vocabulary values survive (src/lib/analytics-event-contract.ts).
   const declared = projectBrowserEventParams(event, props);

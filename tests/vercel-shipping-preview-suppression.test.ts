@@ -10,14 +10,16 @@ const oldRow = `      "${OLD}": false`;
 const newRow = `      "${SHIPPING}": false`;
 const FEEDBACK = 'feat/reader-feedback-1216';
 const feedbackRow = `      "${FEEDBACK}": false`;
-const approvedRows = `${oldRow},\n${newRow},\n${feedbackRow}`;
+const RELEASE = 'feat/hsb-custom-story-release1217';
+const releaseRow = `      "${RELEASE}": false`;
+const approvedRows = `${oldRow},\n${newRow},\n${feedbackRow},\n${releaseRow}`;
 const actual = readFileSync(new URL('../vercel.json', import.meta.url), 'utf8');
 
 // Exact inverse protects the entire JSON text, not JSON.parse's last-key view.
 // No whitespace normalization: duplicate keys, relocation and reordering fail.
 function requireApprovedSuppression(source: string): void {
   const config = JSON.parse(source);
-  assert.deepEqual(config.git, { deploymentEnabled: { [OLD]: false, [SHIPPING]: false, [FEEDBACK]: false } });
+  assert.deepEqual(config.git, { deploymentEnabled: { [OLD]: false, [SHIPPING]: false, [FEEDBACK]: false, [RELEASE]: false } });
   assert.equal(source.split(approvedRows).length - 1, 1, 'exact approved rows occur once');
   const predecessor = source.replace(approvedRows, () => oldRow);
   assert.equal(createHash('sha256').update(predecessor).digest('hex'), PREDECESSOR_SHA256,
@@ -36,6 +38,10 @@ test('actual root config suppresses only the exact feedback, shipping and preser
 const canonical = actual.includes(approvedRows) ? actual : actual.replace(oldRow, approvedRows);
 const gitBlock = `  "git": {\n    "deploymentEnabled": {\n${approvedRows}\n    }\n  },\n`;
 const variants: Array<[string, string]> = [
+  ['release enabled',canonical.replace(releaseRow,releaseRow.replace('false','true'))],
+  ['release missing',canonical.replace(`,\n${releaseRow}`,'')],
+  ['release wildcard',canonical.replace(RELEASE,'feat/hsb-custom-story-*')],
+  ['release duplicate',canonical.replace(releaseRow,`${releaseRow},\n${releaseRow}`)],
   ['feedback wildcard',canonical.replace(FEEDBACK,'feat/reader-*')],
   ['feedback enabled',canonical.replace(feedbackRow,feedbackRow.replace('false','true'))],
   ['feedback missing',canonical.replace(`,\n${feedbackRow}`,'')],

@@ -294,7 +294,7 @@ test('the mapping contract states the packet vocabulary gaps explicitly', () => 
       content: ['carousel-c', 'image-c', 'text-c', 'video-c'],
       landing_path: [
         '/about', '/checkout', '/create/your-memory', '/gifts', '/gifts/birthdays', '/gifts/child-as-hero',
-        '/gifts/grandparents', '/gifts/holidays', '/gifts/pets', '/gifts/siblings', '/pricing', '/samples',
+        '/gifts/grandparents', '/gifts/holidays', '/gifts/pets', '/gifts/siblings', '/pricing', '/samples', '/trip',
       ],
     },
     extensions_required: [
