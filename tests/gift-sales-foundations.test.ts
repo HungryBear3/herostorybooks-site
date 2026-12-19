@@ -26,7 +26,9 @@ test('gift page foundation avoids forbidden promises and private promo codes', (
 test('checkout accepts the gift-page occasion handoff without exposing child data', () => {
   const source = readFileSync(new URL('../src/app/checkout/checkout-form.tsx', import.meta.url), 'utf8');
   assert.match(source, /params\.get\("occasion"\)/);
-  assert.match(source, /occasionFromUrl \? \{ occasion: occasionFromUrl \}/);
+  // Fresh-entry prefill carries the gift occasion through the shared helper;
+  // a restored saved draft never takes it (see checkout-format-receipt tests).
+  assert.match(source, /resolveEntryPrefill\(\{\s*savedDraftPresent: false,[\s\S]*?occasion: occasionFromUrl,[\s\S]*?\}\);/);
 });
 
 test('lifecycle drafts preserve privacy and proof-first gates without sending anything', () => {
