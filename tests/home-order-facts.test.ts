@@ -116,10 +116,19 @@ test('refund and cancellation policy is unchanged except the removed print claus
     'Digital orders are fully refundable up until you approve the proof. Approving accepts the book, and the digital order is final from that point.',
   );
   const facts = await loadFacts();
+  // Owner-authorized procedural replacement for the removed approval-implies-
+  // cancellation-cutoff clause. Both Terms-backed sentences stay literal.
   assert.equal(
     printed,
-    `Printed books are refundable up until you approve the proof for print. After proof approval, we can only replace books with printing defects or fulfillment errors — the book generally cannot be canceled. ${facts.HOME_PRINT_MANUAL_HOLD}`,
+    `Printed books are refundable up until you approve the proof for print. After proof approval, we can only replace books with printing defects or fulfillment errors. ${facts.HOME_PRINT_MANUAL_HOLD} To request a cancellation, contact support@herostorybooks.com promptly. Requests are handled under our Terms of Service (https://herostorybooks.com/terms).`,
   );
+  assert.ok(printed.includes('Printed books are refundable up until you approve the proof for print.'), 'printed pre-approval refund protection must stay literal');
+  assert.ok(printed.includes('After proof approval, we can only replace books with printing defects or fulfillment errors.'), 'post-approval defect remedy must stay literal');
+  assert.ok(printed.includes(facts.HOME_PRINT_MANUAL_HOLD), 'approval-is-not-submission must come from the shared fact');
+  assert.doesNotMatch(printed, /cannot be cancel/i, 'approval alone must not be stated to foreclose cancellation');
+  const cancelSentences = printed.split(/(?<=\.)\s+/).filter((s) => /cancel/i.test(s));
+  assert.deepEqual(cancelSentences, ['To request a cancellation, contact support@herostorybooks.com promptly.'], 'exactly one procedural cancellation-request sentence');
+  assert.doesNotMatch(printed, /\bwill\s+(?:be\s+)?cancel|\bguarantee|\bentitle|\bright\s+to\b|\bwithin\s+\d|\bhours?\b|\bexception/i, 'no cancellation assurance, entitlement, SLA, or exception');
   const revision = faqAnswer('What if my child doesn’t like the proof?');
   assert.ok(revision.includes('One consolidated revision round is included.'));
   assert.ok(revision.includes('$19 restart fee'));
