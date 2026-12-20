@@ -191,11 +191,18 @@ test('checkout intro states accurate pre-payment requirements and saved-draft li
     /email/,
     /hero photo or a written appearance description/,
     /Custom Story also needs a memory, voice recording, or document/,
-    /permission for any file you attach/,
-    /delivery details are collected at the payment step/,
+    /Printed books need delivery details before completing payment/,
+    /person or pet you add/,
+    /required details/,
+    /save or cancel any open person draft/,
+    /permission for any photos, recordings, or documents you attach/,
     /saved draft is not an order or payment/,
-    /selected again/,
+    /selected again after a reload/,
   ]) assert.match(intro, pattern);
+  assert.doesNotMatch(intro, /at the payment step/, 'delivery details are not always collected at the payment step');
+  assert.doesNotMatch(intro, /Custom Story also needs[^.]*permission/, 'permission must not read as Custom-Story-only');
+  assert.doesNotMatch(intro, /permission for any file you attach/);
+  assert.doesNotMatch(intro, /optional/i, 'remaining fields are not categorically optional');
 });
 
 test('saved drafts keep text and format but no files or consents, so files must be reselected', () => {

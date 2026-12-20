@@ -2186,7 +2186,7 @@ export function CheckoutForm({
                   Start with a fully custom story from your own memory, or use one of the ready adventure templates below.
                 </p>
                 <p className="mt-2 rounded-2xl border border-[#d8c6a2] bg-[#fffaf1] px-3 py-2 text-xs leading-5 text-[#695f54]">
-                  Required before payment: book format, the hero&apos;s name, a story direction, your email, and either a hero photo or a written appearance description. Custom Story also needs a memory, voice recording, or document, plus the matching permission for any file you attach. Printed-book delivery details are collected at the payment step. A saved draft is not an order or payment, and photos, files, and file permissions need to be selected again after a reload. Everything else is optional and helps us make the proof better.
+                  Required before payment: book format, the hero&apos;s name, a story direction, your email, and either a hero photo or a written appearance description. Custom Story also needs a memory, voice recording, or document. Printed books need delivery details before completing payment. Any person or pet you add needs its required details, so save or cancel any open person draft before payment. Confirm the required permission for any photos, recordings, or documents you attach. A saved draft is not an order or payment, and photos, files, and file permissions need to be selected again after a reload. Additional story details help us make the proof better.
                 </p>
               </div>
 
