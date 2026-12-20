@@ -137,7 +137,9 @@ test('A3-1: the exported key constants match a hand-written allowlist', () => {
     'formatLabel', 'internalDisposition', 'internalDispositionNote',
     'customerQueueStatus', 'checkoutTracking', 'stage', 'attention',
   ];
-  assert.deepEqual([...ADMIN_ORDER_LIST_ITEM_KEYS], expected);
+  // The list alone gains the server-derived, PII-free Retry affordance; the
+  // detail allowlist is unchanged.
+  assert.deepEqual([...ADMIN_ORDER_LIST_ITEM_KEYS], [...expected, 'automaticRetryAvailable']);
   assert.deepEqual([...ADMIN_ORDER_DETAIL_KEYS], expected);
 });
 

@@ -12,7 +12,14 @@ import {
   withOrderTransaction,
   type OrderRecord,
 } from './orders.ts';
-import { triggerFulfillment, approvePrintProof, type FulfillmentDeps } from './fulfillment.ts';
+import {
+  triggerFulfillment,
+  approvePrintProof,
+  APPROVED_AFTER_PUBLICATION,
+  type FulfillmentDeps,
+  type TriggerResult,
+} from './fulfillment.ts';
+import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
 import { hasMediaBackedCustomStorySource } from './story-generator.ts';
 import {
   sendProofReadyEmail,
@@ -40,6 +47,59 @@ export type ActionResult =
   | { ok: false; status: 400 | 404 | 409 | 502 | 503; error: string };
 
 export type RetryResult = ActionResult;
+
+/** Fixed, explicit refusals. Never reported as a completed retry. */
+const APPROVED_RETRY_REFUSAL: ActionResult = {
+  ok: false,
+  status: 409,
+  error: `Approved proof is immutable; automatic retry and regeneration are refused (${APPROVED_PROOF_IMMUTABLE})`,
+};
+const APPROVED_RETRY_RACE_REFUSAL: ActionResult = {
+  ok: false,
+  status: 409,
+  error: `Proof was approved while the retry ran; regeneration stopped, nothing was published and the approved proof was preserved (${APPROVED_PROOF_IMMUTABLE})`,
+};
+const APPROVED_AFTER_PUBLICATION_REFUSAL: ActionResult = {
+  ok: false,
+  status: 409,
+  error: `Proof was approved after the retry published a new proof revision and before its delivery email was attempted; the email was not sent, the published proof and the approval were left unchanged, and operator review is required (${APPROVED_PROOF_IMMUTABLE})`,
+};
+/** A started run that did not reach a settled, lease-free state. Never success. */
+const RETRY_OUTCOME_UNCONFIRMED: ActionResult = {
+  ok: false,
+  status: 409,
+  error: 'Fulfillment retry outcome is not confirmed: the run did not reach a settled state or a fulfillment claim is still held. No automatic recovery was attempted and no evidence was cleared; operator reconciliation is required',
+};
+/** Statuses a run settles in. proof_approved is accepted so a later, unrelated approval cannot flip a settled run. */
+const RETRY_SETTLED_STATUSES = new Set(['complete', 'proof_ready', 'delivery_email_failed', 'proof_approved']);
+
+/** Every explicit skipped/refused trigger result maps to a fixed, truthful non-success. */
+function nonStartedRetryResult(triggered: Exclude<TriggerResult, { status: 'started' }>): ActionResult {
+  switch (triggered.status) {
+    case 'not_found':
+      return { ok: false, status: 404, error: 'Order not found' };
+    case 'not_paid_yet':
+      return { ok: false, status: 409, error: 'Fulfillment retry did not start: payment could not be confirmed as paid; nothing was regenerated' };
+    case 'skipped_already_complete':
+      if (triggered.fulfillmentStatus === APPROVED_PROOF_IMMUTABLE) return APPROVED_RETRY_RACE_REFUSAL;
+      if (triggered.fulfillmentStatus === APPROVED_AFTER_PUBLICATION) return APPROVED_AFTER_PUBLICATION_REFUSAL;
+      if (triggered.fulfillmentStatus === 'payment_not_paid') {
+        return { ok: false, status: 409, error: 'Fulfillment retry did not start: payment is no longer confirmed; nothing was regenerated' };
+      }
+      return { ok: false, status: 409, error: 'Fulfillment retry did not start: fulfillment is already complete; nothing was regenerated' };
+    case 'skipped_already_running':
+      if (triggered.fulfillmentStatus === 'policy_not_auto') {
+        return { ok: false, status: 409, error: 'Fulfillment retry did not start: the order is not eligible for automatic fulfillment; nothing was regenerated' };
+      }
+      if (triggered.fulfillmentStatus === 'media_story_manual_review_required') {
+        return { ok: false, status: 409, error: 'Media-backed Custom Stories require manual fulfillment' };
+      }
+      return { ok: false, status: 409, error: 'Fulfillment retry did not start: another fulfillment run holds the claim or the order changed before start; this retry started no new work' };
+  }
+}
+
+const PRINT_DELIVERY_EMAIL_RECONCILIATION =
+  'Print proof artifacts exist but the proof email was not confirmed sent. No automated print email recovery exists for this state; operator reconciliation is required before any retry or customer contact';
 
 type EmailResendKind = NonNullable<OrderRecord['emailResendClaimKind']>;
 
@@ -121,6 +181,11 @@ export async function retryOrderFulfillment(
   // closed and require the dedicated resend operation instead of sending from
   // a stale pre-read or silently regenerating already-correct artifacts.
   if (order.fulfillmentStatus === 'delivery_email_failed') {
+    // resendDigitalDelivery is digital-only and resendProofEmail requires
+    // proof_ready, so print orders in this state have no automated recovery.
+    if (order.bookFormat === 'classic' || order.bookFormat === 'premium') {
+      return { ok: false, status: 409, error: PRINT_DELIVERY_EMAIL_RECONCILIATION };
+    }
     return {
       ok: false,
       status: 409,
@@ -128,24 +193,37 @@ export async function retryOrderFulfillment(
     };
   }
 
+  // Approval evidence (any form, any format) makes the proof immutable. Refuse
+  // before the retry-preparation write and before any expensive work.
+  if (hasApprovalEvidence(order)) return APPROVED_RETRY_REFUSAL;
+
   const prepared = await prepareOrderForAdminFulfillmentRetry(
     orderId,
-    (current) => !hasMediaBackedCustomStorySource(current),
+    (current) => !hasMediaBackedCustomStorySource(current) && !hasApprovalEvidence(current),
   );
   if (!prepared) {
+    // The policy callback runs on the fresh transactional record, so an
+    // approval committed after the pre-read is reported explicitly.
+    const fresh = await getOrder(orderId);
+    if (fresh && hasApprovalEvidence(fresh)) return APPROVED_RETRY_REFUSAL;
     return { ok: false, status: 409, error: 'Order is not eligible for an automatic retry' };
   }
 
   // Awaited so the admin retry actually waits for fulfillment to start.
   // On Vercel/serverless a fire-and-forget promise gets dropped when the
   // request returns, leaving the order stuck at not_started.
+  let triggered: TriggerResult;
   try {
-    await triggerFulfillment(orderId, fulfillmentDeps);
+    triggered = await triggerFulfillment(orderId, fulfillmentDeps);
   } catch (err) {
     console.error(`[admin] retry trigger failed for ${orderId}:`, err);
     const message = err instanceof Error ? err.message : String(err);
     return { ok: false, status: 502, error: `Fulfillment retry failed: ${message.slice(0, 240)}` };
   }
+
+  // Every explicit skipped/refused result maps to a fixed non-success; only a
+  // started run can be reported as success, and only once it has settled.
+  if (triggered.status !== 'started') return nonStartedRetryResult(triggered);
 
   const afterRetry = await getOrder(orderId);
   if (afterRetry?.fulfillmentStatus === 'failed_manual_review') {
@@ -154,6 +232,16 @@ export async function retryOrderFulfillment(
       status: 502,
       error: `Fulfillment retry failed: ${(afterRetry.fulfillmentLastError ?? 'manual review required').slice(0, 240)}`,
     };
+  }
+  // Conservative about a lost claim or policy change mid-run: a still-held
+  // claim or an unsettled status is never success. Approval is deliberately not
+  // consulted here, so an unrelated approval after a settled run cannot flip it.
+  if (
+    !afterRetry
+    || afterRetry.fulfillmentKickoffId
+    || !RETRY_SETTLED_STATUSES.has(afterRetry.fulfillmentStatus ?? 'not_started')
+  ) {
+    return RETRY_OUTCOME_UNCONFIRMED;
   }
   return { ok: true };
 }

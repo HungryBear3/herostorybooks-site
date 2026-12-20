@@ -1,5 +1,6 @@
 import type { OrderRecord } from './orders.ts';
 import { isPrintSubmissionAmbiguous } from './order-incident.ts';
+import { fulfillmentClaimState, isApprovedRetryRefusedHold } from './approved-proof-policy.ts';
 
 function isPrintFormatForStage(bookFormat: string): boolean {
   return bookFormat === 'classic' || bookFormat === 'premium';
@@ -126,6 +127,26 @@ export function deriveOrderAttention(order: OrderRecord, options: DeriveOrderSta
 
   if (stage === 'print_submitted' || stage === 'in_print_production' || stage === 'shipped' || stage === 'delivered' || stage === 'closed') {
     return { severity: 'none', reason: 'none', queue: 'none', nextActionOwner: 'none' };
+  }
+
+  // Fixed-code operational holds, ranked ahead of the email/manual-review and
+  // soft QA branches. A held or live fulfillment claim over a published
+  // artifact is an operations matter, not a proof-not-sent QA nudge.
+  if (isApprovedRetryRefusedHold(order)) {
+    return { severity: 'blocked', reason: 'approved_proof_retry_refused', queue: 'ops_recovery', nextActionOwner: 'ops' };
+  }
+  // A held (expired, unparseable or future) claim is an operations matter with
+  // or without a published artifact: TTL never proves the owning work did not
+  // happen. A fresh, active claim escalates only over a published artifact;
+  // fresh no-artifact generation keeps its normal paid/grace semantics below.
+  const nowValue = options.now ?? new Date();
+  const nowMs = nowValue instanceof Date ? nowValue.getTime() : Date.parse(nowValue);
+  const claim = fulfillmentClaimState(order, nowMs);
+  if (claim === 'held') {
+    return { severity: 'blocked', reason: 'fulfillment_claim_held', queue: 'ops_recovery', nextActionOwner: 'ops' };
+  }
+  if (claim === 'active' && hasCustomerArtifact(order)) {
+    return { severity: 'warn', reason: 'fulfillment_claim_active', queue: 'ops_recovery', nextActionOwner: 'ops' };
   }
 
   if (order.fulfillmentStatus === 'delivery_email_failed') {

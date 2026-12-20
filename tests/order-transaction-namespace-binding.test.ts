@@ -1524,8 +1524,33 @@ function withoutPrintDeliveryContactType(source: string): string {
   assert.equal(source.split(placed).length - 1, 1, 'delivery contact type block in its exact place');
   return source.replace(placed, () => PHONE_TYPE_ANCHOR + PHONE_TYPE_END);
 }
+// Approval-immutability correction (SCOPE_ADMIT): exactly one runtime import of
+// the pure approval predicate and exactly one intrinsic guard inside the
+// exported admin-retry reset writer. Inverted first, so every pinned baseline
+// below still sees the exact pre-correction bytes.
+const APPROVAL_GUARD_IMPORT_ANCHOR = "import { classifyStoryAttachment } from './story-attachment.ts';\n";
+const APPROVAL_GUARD_IMPORT = "import { hasApprovalEvidence } from './approved-proof-policy.ts';\n";
+const APPROVAL_GUARD_BEFORE = '      // back into automatic fulfillment.\n';
+const APPROVAL_GUARD_LINES =
+  '      // Intrinsic and callback-independent: an order carrying approval evidence\n'
+  + '      // is never reset for automatic regeneration by this exported writer.\n'
+  + '      if (hasApprovalEvidence(current)) return { abort: null };\n';
+const APPROVAL_GUARD_AFTER = '      if (!eligible || !eligible(current)) return { abort: null };\n';
+function withoutApprovalRetryGuard(source: string): string {
+  const count = (needle: string) => source.split(needle).length - 1;
+  const importPlaced = APPROVAL_GUARD_IMPORT_ANCHOR + APPROVAL_GUARD_IMPORT;
+  const guardPlaced = APPROVAL_GUARD_BEFORE + APPROVAL_GUARD_LINES + APPROVAL_GUARD_AFTER;
+  assert.equal(count(APPROVAL_GUARD_IMPORT), 1, 'approval predicate import exactly once');
+  assert.equal(count(importPlaced), 1, 'approval predicate import in its exact place');
+  assert.equal(count('hasApprovalEvidence'), 2, 'approval predicate imported once and used exactly once');
+  assert.equal(count(APPROVAL_GUARD_LINES), 1, 'intrinsic approval guard exactly once');
+  assert.equal(count(guardPlaced), 1, 'intrinsic approval guard in its exact place');
+  return source
+    .replace(importPlaced, () => APPROVAL_GUARD_IMPORT_ANCHOR)
+    .replace(guardPlaced, () => APPROVAL_GUARD_BEFORE + APPROVAL_GUARD_AFTER);
+}
 function withoutInitialShippingProvenanceAddition(source: string): string {
-  source = withoutInitialShippingTypeAddition(withoutPrintDeliveryContactType(source));
+  source = withoutInitialShippingTypeAddition(withoutPrintDeliveryContactType(withoutApprovalRetryGuard(source)));
   const count = (needle: string) => source.split(needle).length - 1;
   assert.equal(count(IS_PROVENANCE_IMPORT), 1, 'provenance import exactly once');
   assert.equal(count(IS_PROVENANCE_IMPORT_ANCHOR + IS_PROVENANCE_IMPORT), 1, 'provenance import in its exact place');
@@ -1589,6 +1614,31 @@ test('initial shipping provenance addition has an exact inverse and rejects unau
     ['duplicate phone type block', ORDERS_SOURCE.replace(PHONE_TYPE_BLOCK, () => PHONE_TYPE_BLOCK + PHONE_TYPE_BLOCK)],
     ['relocated phone type block', ORDERS_SOURCE.replace(PHONE_TYPE_BLOCK, '').replace('export type PrintUpgradeStatus =', () => PHONE_TYPE_BLOCK + 'export type PrintUpgradeStatus =')],
     ['widened phone type block', ORDERS_SOURCE.replace(PHONE_TYPE_BLOCK, () => PHONE_TYPE_BLOCK.replace('  phone?: string | null;\n', '  phone?: string | null;\n  email?: string | null;\n'))],
+  ];
+  for (const [label, candidate] of cases) {
+    assert.notEqual(candidate, ORDERS_SOURCE, `${label}: mutation must actually change bytes`);
+    assert.throws(() => oracle(candidate), { code: 'ERR_ASSERTION' }, `${label}: unauthorized change must be rejected`);
+  }
+});
+
+test('approval retry guard addition has an exact inverse and rejects unauthorized mutations', () => {
+  const oracle = (source: string) => {
+    assert.equal(sha(withoutInitialShippingProvenanceAddition(source)), IS_PROVENANCE_PRE_ADDITION_SHA256);
+  };
+  oracle(ORDERS_SOURCE);
+  const without = (needle: string) => ORDERS_SOURCE.replace(needle, '');
+  const cases: Array<[string, string]> = [
+    ['missing guard', without(APPROVAL_GUARD_LINES)],
+    ['duplicated guard', ORDERS_SOURCE.replace(APPROVAL_GUARD_LINES, () => APPROVAL_GUARD_LINES + APPROVAL_GUARD_LINES)],
+    ['relocated guard', without(APPROVAL_GUARD_LINES) + APPROVAL_GUARD_LINES],
+    ['weakened guard', ORDERS_SOURCE.replace(
+      'if (hasApprovalEvidence(current)) return { abort: null };',
+      'if (hasApprovalEvidence(current) && false) return { abort: null };',
+    )],
+    ['missing import', without(APPROVAL_GUARD_IMPORT)],
+    ['duplicated import', ORDERS_SOURCE.replace(APPROVAL_GUARD_IMPORT, () => APPROVAL_GUARD_IMPORT + APPROVAL_GUARD_IMPORT)],
+    ['relocated import', APPROVAL_GUARD_IMPORT + without(APPROVAL_GUARD_IMPORT)],
+    ['extra predicate use', ORDERS_SOURCE + 'export const leakedApprovalPredicate = hasApprovalEvidence;\n'],
   ];
   for (const [label, candidate] of cases) {
     assert.notEqual(candidate, ORDERS_SOURCE, `${label}: mutation must actually change bytes`);
