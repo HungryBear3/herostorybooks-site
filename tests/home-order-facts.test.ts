@@ -107,7 +107,7 @@ test('no homepage copy guarantees dates or implies automatic print submission', 
   for (const [label, text] of corpus) assertPublicCopySafe(label, text);
 });
 
-test('refund and cancellation policy is unchanged except the removed print clause', async () => {
+test('printed refund rules stay literal and cancellation requests use the shared separated disclosure', async () => {
   assert.deepEqual(PUBLIC_HOME_FAQS.map(([q]) => q), QUESTIONS, 'FAQ questions must not be added, removed, or reordered');
   const printed = faqAnswer('What is the refund policy for printed books?');
   assert.ok(!printed.includes('goes to print'), 'the false goes-to-print clause must be removed');
@@ -116,26 +116,35 @@ test('refund and cancellation policy is unchanged except the removed print claus
     'Digital orders are fully refundable up until you approve the proof. Approving accepts the book, and the digital order is final from that point.',
   );
   const facts = await loadFacts();
-  // Owner-authorized procedural replacement for the removed approval-implies-
-  // cancellation-cutoff clause. Both Terms-backed sentences stay literal.
+  const TERMS_SENTENCE = 'Because each book is personalized, approved printed orders generally cannot be canceled once submitted to print fulfillment.';
+  // Owner-authorized redesign (Duet trust scope): refund rules and cancellation
+  // requests are separate. Both Terms refund sentences stay literal; the only
+  // cancellation limit is the exact Terms sentence; support may be asked, even
+  // after approval, whether a book can still be stopped, with no promise.
   assert.equal(
     printed,
-    `Printed books are refundable up until you approve the proof for print. After proof approval, we can only replace books with printing defects or fulfillment errors. ${facts.HOME_PRINT_MANUAL_HOLD} To request a cancellation, contact support@herostorybooks.com promptly. Requests are handled under our Terms of Service (https://herostorybooks.com/terms).`,
+    `Refunds: Printed books are refundable up until you approve the proof for print. After proof approval, we can only replace books with printing defects or fulfillment errors. Cancellation requests: ${facts.HOME_PRINT_MANUAL_HOLD} ${TERMS_SENTENCE} If you need to stop a printed order, contact support@herostorybooks.com promptly, even after approval, to ask whether it can still be stopped before it is actually submitted to print. Contacting support is a request, not a guaranteed cancellation, and it does not change the refund rules above. Requests are handled under our Terms of Service (https://herostorybooks.com/terms).`,
   );
   assert.ok(printed.includes('Printed books are refundable up until you approve the proof for print.'), 'printed pre-approval refund protection must stay literal');
   assert.ok(printed.includes('After proof approval, we can only replace books with printing defects or fulfillment errors.'), 'post-approval defect remedy must stay literal');
   assert.ok(printed.includes(facts.HOME_PRINT_MANUAL_HOLD), 'approval-is-not-submission must come from the shared fact');
-  assert.doesNotMatch(printed, /cannot be cancel/i, 'approval alone must not be stated to foreclose cancellation');
-  const cancelSentences = printed.split(/(?<=\.)\s+/).filter((s) => /cancel/i.test(s));
-  assert.deepEqual(cancelSentences, ['To request a cancellation, contact support@herostorybooks.com promptly.'], 'exactly one procedural cancellation-request sentence');
-  assert.doesNotMatch(printed, /\bwill\s+(?:be\s+)?cancel|\bguarantee|\bentitle|\bright\s+to\b|\bwithin\s+\d|\bhours?\b|\bexception/i, 'no cancellation assurance, entitlement, SLA, or exception');
+  assert.ok(printed.indexOf('After proof approval, we can only replace') < printed.indexOf('Cancellation requests:'), 'refund rules must precede, and stay separate from, cancellation requests');
+  assert.doesNotMatch(printed.replace(TERMS_SENTENCE, ''), /cannot be cancel/i, 'approval alone must not be stated to foreclose cancellation');
+  assert.match(printed, /even after approval/i);
+  assert.match(printed, /not a guaranteed cancellation/i);
+  for (const sentence of printed.split(/(?<=\.)\s+/).filter((s) => /refund/i.test(s))) {
+    assert.ok(sentence.endsWith('Printed books are refundable up until you approve the proof for print.') || /\bdoes not\b/i.test(sentence), `refund sentence must not grant anything new: ${sentence}`);
+  }
+  assert.doesNotMatch(printed, /\bwill\s+(?:be\s+)?cancel|\bwe\s+will\s+(?:stop|refund)|\bguarantee(?:s|d)?\s+(?:that|to|your)|\bentitle|\bright\s+to\b|\bwithin\s+\d|\bhours?\b|\bexception/i, 'no cancellation assurance, entitlement, SLA, or exception');
   const revision = faqAnswer('What if my child doesn’t like the proof?');
   assert.ok(revision.includes('One consolidated revision round is included.'));
   assert.ok(revision.includes('$19 restart fee'));
   const all = PUBLIC_HOME_FAQS.map(([, a]) => a).join('\n');
-  assert.equal((all.match(/cancel/gi) ?? []).length, 1, 'no new cancellation language may be added');
+  for (const [q, a] of PUBLIC_HOME_FAQS) {
+    if (q !== 'What is the refund policy for printed books?') assert.doesNotMatch(a, /cancel/i, `cancellation language belongs only to the shared printed disclosure: ${q}`);
+  }
   assert.doesNotMatch(all, /\b(?:can|may)\s+(?:still\s+)?(?:be\s+)?cancel/i, 'must not grant a cancellation right');
-  assert.doesNotMatch(all, /\b(?:before|until)\s+(?:it\s+is\s+|the\s+book\s+is\s+)?submitted\b/i, 'must not claim cancellation until submission');
+  assert.doesNotMatch(all, /\b(?:you\s+)?(?:can|may)\s+cancel\b|\bright\s+to\s+cancel/i, 'must not grant a cancellation right');
   assert.doesNotMatch(all, /\bfull refund\b|\b30 days\b/i);
   for (const [name, value] of Object.entries(facts)) {
     if (typeof value === 'string') assert.doesNotMatch(value, /refund|cancel/i, `${name} must not state policy`);

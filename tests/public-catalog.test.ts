@@ -252,7 +252,7 @@ test('the catalog import graph contains only static public fact modules', () => 
 
   assert.deepEqual(
     [...graph].sort(),
-    ['src/lib/gift-occasions.ts', 'src/lib/home-order-facts.ts', 'src/lib/proof-turnaround.ts', 'src/lib/site-url.ts'],
+    ['src/lib/gift-occasions.ts', 'src/lib/home-order-facts.ts', 'src/lib/proof-turnaround.ts', 'src/lib/public-order-policy.ts', 'src/lib/site-url.ts'],
     'the public catalog reached a module outside the approved static-fact set',
   );
 

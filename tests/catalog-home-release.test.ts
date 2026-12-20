@@ -76,18 +76,22 @@ test('catalog printed policy equals the homepage FAQ answer exactly and is proce
   assert.ok(printed.includes(SUPPORT), 'printed policy must name the support contact');
   assert.ok(printed.includes(TERMS_URL), 'printed policy must refer to the existing Terms');
   assert.equal(PUBLIC_CATALOG.brand.supportContact, SUPPORT);
-  assert.doesNotMatch(printed, /goes to print|cannot be cancel/i, 'approval alone must not foreclose cancellation');
-  const cancelSentences = printed.split(/(?<=\.)\s+/).filter((s) => /cancel/i.test(s));
-  assert.deepEqual(cancelSentences, [`To request a cancellation, contact ${SUPPORT} promptly.`]);
-  assert.doesNotMatch(printed, /\b(?:before|until)\s+(?:it\s+is\s+|the\s+book\s+is\s+)?submitted\b/i, 'no cancel-until-submission right');
+  const TERMS_SENTENCE = 'Because each book is personalized, approved printed orders generally cannot be canceled once submitted to print fulfillment.';
+  assert.doesNotMatch(printed, /goes to print/i);
+  assert.ok(printed.includes(TERMS_SENTENCE), 'the cancellation limit must be the exact Terms sentence');
+  assert.doesNotMatch(printed.replace(TERMS_SENTENCE, ''), /cannot be cancel/i, 'approval alone must not foreclose cancellation');
+  assert.ok(printed.indexOf(POST_APPROVAL_REMEDY) < printed.indexOf('Cancellation requests:'), 'refund rules and cancellation requests are separate');
+  assert.match(printed, /even after approval/i, 'support may be contacted even after approval');
+  assert.match(printed, /ask whether it can still be stopped before it is actually submitted to print/i);
+  assert.match(printed, /not a guaranteed cancellation/i);
   assert.doesNotMatch(printed, /\b(?:can|may)\s+(?:still\s+)?(?:be\s+)?cancel/i, 'no cancellation right');
-  assert.doesNotMatch(printed, /\bwill\s+(?:be\s+)?cancel|\bguarantee|\bentitle|\bright\s+to\b|\bwithin\s+\d|\bhours?\b|\bexception/i);
+  assert.doesNotMatch(printed, /\bwill\s+(?:be\s+)?cancel|\bwe\s+will\s+(?:stop|refund)|\bguarantee(?:s|d)?\s+(?:that|to|your)|\bentitle|\bright\s+to\b|\bwithin\s+\d|\bhours?\b|\bexception/i);
 });
 
-test('catalog cancellation language is limited to the single request sentence', () => {
-  const payload = JSON.stringify(PUBLIC_CATALOG);
-  assert.equal((payload.match(/cancel/gi) ?? []).length, 1);
-  assert.doesNotMatch(payload, /cannot be cancel|goes to print/i);
+test('catalog cancellation language lives only in the shared printed disclosure', () => {
+  const { refundPrinted: _printed, ...otherPolicies } = PUBLIC_CATALOG.policies;
+  const payload = JSON.stringify({ ...PUBLIC_CATALOG, policies: otherPolicies });
+  assert.doesNotMatch(payload, /cancel|goes to print/i);
 });
 
 test('digital refund finality and revision protection are unchanged', () => {

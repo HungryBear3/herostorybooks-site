@@ -34,6 +34,12 @@ import {
   buildProofReadyEmail,
   buildShippedEmail,
 } from '../src/lib/order-email.ts';
+import { PUBLIC_HOME_FAQS } from '../src/lib/public-faqs.ts';
+import {
+  PRINTED_ORDER_POLICY,
+  PRINTED_POST_APPROVAL_REMEDY,
+  PRINTED_PRE_APPROVAL_REFUND,
+} from '../src/lib/public-order-policy.ts';
 
 const read = (p: string) => readFileSync(p, 'utf8');
 
@@ -466,10 +472,23 @@ test('approval still gates printing, and that language is preserved', () => {
 });
 
 test('the digital refund boundary is unchanged — only its false rationale was removed', () => {
-  const editorial = homepageCopy();
-  assert.match(editorial, /Digital orders are fully refundable up until you approve the proof/i,
+  // Read the live FAQ answers the homepage and FAQPage JSON-LD render, not raw
+  // source: the printed answer is composed from shared constants at runtime.
+  const answerTo = (q: string): string => {
+    const hit = PUBLIC_HOME_FAQS.find(([question]) => question === q);
+    assert.ok(hit, `homepage FAQ must still answer "${q}"`);
+    return hit?.[1] ?? '';
+  };
+  const digital = answerTo('What is the refund policy for digital orders?');
+  const printed = answerTo('What is the refund policy for printed books?');
+  assert.match(digital, /Digital orders are fully refundable up until you approve the proof/i,
     'the refund rule itself must not be weakened');
-  assert.match(editorial, /Printed books are refundable up until you approve the proof for print/i);
+  assert.ok(digital.includes('Approving accepts the book, and the digital order is final from that point.'),
+    'digital finality statement must be preserved exactly');
+  assert.match(printed, /Printed books are refundable up until you approve the proof for print/i);
+  assert.equal(printed, PRINTED_ORDER_POLICY, 'printed FAQ answer must be the shared canonical policy');
+  assert.ok(printed.includes(PRINTED_PRE_APPROVAL_REFUND), 'printed pre-approval refund preserved exactly');
+  assert.ok(printed.includes(PRINTED_POST_APPROVAL_REMEDY), 'printed post-approval remedy preserved exactly');
 });
 
 // ── 4. The excluded files really are unreachable ────────────────────────────

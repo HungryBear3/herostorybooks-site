@@ -56,7 +56,6 @@ const tiers: Tier[] = [
     price: catalogPrice('digital'),
     sub: 'Proof first, then high-resolution PDF',
     blurb: `We email a digital proof first, ${HOME_PROOF_ESTIMATE}. The full high-resolution PDF comes with it, so you can print it at home, share it, or read it on any screen right away. No printing or shipping step.`,
-    badge: 'Most loved',
     featured: true,
   },
   {
@@ -343,7 +342,7 @@ const comparisonRows = [
   ['Digital proof before print', true, true, true],
   ['US shipping included', false, true, true],
   ['Keepsake hardcover finish', false, false, true],
-  ['PDF copy', true, false, false],
+  ['PDF copy', true, true, true],
 ];
 
 function cx(...classes: Array<string | false | undefined>) {
@@ -579,6 +578,11 @@ function HeroSection({ trip }: { trip: boolean }) {
             <Link href="/checkout?direction=custom" prefetch={false} className="block rounded-xl bg-[#873834] px-4 py-4 text-center font-semibold text-white hover:bg-[#692a27]">Start your Custom Story →</Link>
             <p style={{textAlign:'center',fontSize:'clamp(13px,4vw,14px)',letterSpacing:'-0.015em',margin:'8px 0 12px'}}>Digital $19 · Softcover $39 · Hardcover $64</p>
             <Link href="/checkout?format=premium" prefetch={false} data-home-gift-format className="mb-3 flex min-h-[44px] flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border-2 border-[#873834] px-4 py-3 text-[#873834] hover:bg-[#fff8ec] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#873834]"><span>Giving it as a gift?</span><span className="font-semibold">Choose Hardcover · $64 →</span></Link>
+            <div data-home-gift-value className="mb-3 rounded-xl border border-[#d8c6a2] bg-[#fff8ec] px-4 py-3 text-sm leading-6 text-[#51483f]">
+              <p><span className="font-semibold text-[#1f1a16]">What the $64 hardcover includes:</span> the Custom Story option, the PDF of your book, a full digital proof before anything prints, one consolidated revision round, and US shipping.</p>
+              <p data-home-no-photo className="mt-2"><span className="font-semibold text-[#1f1a16]">No photo needed.</span> Before payment, add either a photo or a written description of the hero. If you prefer not to upload a photo, describe them in words instead.</p>
+              <a href="#real-books" className="mt-2 inline-block font-semibold text-[#8f3f3f] underline underline-offset-4">Watch a real printed book being opened →</a>
+            </div>
             <details><summary className="cursor-pointer py-3 font-semibold">Need inspiration? Browse four story ideas</summary>
             <div className="grid grid-cols-2 gap-2">
               {[
