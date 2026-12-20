@@ -63,7 +63,31 @@ test('checkout direct-media consent explicitly covers uploaded documents', () =>
 });
 
 test('CD/Cowork checkout polish avoids contradictory or nervous copy', () => {
-  assert.match(checkoutFormSource, /Only a few things are required to start/);
+  const directionStart = checkoutFormSource.indexOf('id="checkout-story-direction-heading"');
+  const directionEnd = checkoutFormSource.indexOf('{customStoryTheme &&', directionStart);
+  assert.ok(directionStart > -1 && directionEnd > directionStart, 'story-direction intro section must render');
+  const directionSection = checkoutFormSource
+    .slice(directionStart, directionEnd)
+    .replace(/\{\s*\/\*[\s\S]*?\*\/\s*\}/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ');
+  const requiredParagraphs = [...directionSection.matchAll(/<p\b[^>]*>([^<{}]*)<\/p>/g)]
+    .map((m) => m[1].replace(/\s+/g, ' ').trim())
+    .filter((text) => text.startsWith('Required before payment:'));
+  assert.equal(requiredParagraphs.length, 1, 'exactly one rendered required-before-payment paragraph in the story-direction intro');
+  const [requiredCopy] = requiredParagraphs;
+  for (const pattern of [
+    /^Required before payment: book format, the hero&apos;s name, a story direction, your email, and either a hero photo or a written appearance description\./,
+    /Custom Story also needs a memory, voice recording, or document\./,
+    /Printed books need delivery details before completing payment\./,
+    /Any person or pet you add needs its required details, so save or cancel any open person draft before payment\./,
+    /Confirm the required permission for any photos, recordings, or documents you attach\./,
+    /A saved draft is not an order or payment/,
+    /photos, files, and file permissions need to be selected again after a reload/,
+  ]) assert.match(requiredCopy, pattern);
+  assert.doesNotMatch(requiredCopy, /Only a few things are required to start/);
+  assert.doesNotMatch(requiredCopy, /optional/i, 'remaining fields are not categorically optional');
+  assert.doesNotMatch(requiredCopy, /\bpayment step\b/i, 'delivery details are not promised at a fixed payment step');
+  assert.doesNotMatch(requiredCopy, /Custom Story also needs[^.]*permission/, 'permission must not read as Custom-Story-only');
   assert.match(checkoutFormSource, /story direction/);
   assert.match(checkoutFormSource, /5 quick angles, about a minute \(optional\)/);
   assert.match(checkoutFormSource, /PROMO_CODE_HELP/);
