@@ -205,6 +205,19 @@ async function claimFulfillmentKickoff(orderId: string): Promise<KickoffClaimRes
   );
 }
 
+/**
+ * Authoritative financial/policy holds. They always outrank approval: a leased
+ * or releasing worker must make no write onto a record that matches.
+ */
+function fulfillmentHeldByPaymentOrPolicy(current: OrderRecord): boolean {
+  return current.paymentStatus !== 'paid'
+    || Boolean(current.refundedAt)
+    || Boolean(current.stripeRefundId)
+    || Boolean(current.refundClaimId)
+    || current.fulfillmentMode !== 'auto'
+    || current.internalDisposition != null;
+}
+
 async function startClaimedFulfillment(
   orderId: string,
   claimId: string,
@@ -215,13 +228,15 @@ async function startClaimedFulfillment(
       if (current.fulfillmentKickoffId !== claimId) {
         return { abort: null };
       }
-      if (hasApprovalEvidence(current)) return { abort: APPROVED_PROOF_IMMUTABLE };
+      // Financial/policy holds are authoritative and outrank approval: a stale
+      // start makes no write onto a refunded, disputed or held record.
       if (current.paymentStatus !== 'paid' || current.refundedAt || current.stripeRefundId) {
         return { abort: null };
       }
       if (current.fulfillmentMode !== 'auto' || current.internalDisposition != null) {
         return { abort: null };
       }
+      if (hasApprovalEvidence(current)) return { abort: APPROVED_PROOF_IMMUTABLE };
       if (hasMediaBackedCustomStorySource(current)) return { abort: null };
       const cur = current.fulfillmentStatus;
       if (cur && cur !== 'not_started' && !RECOVERABLE_FULFILLMENT_STATUSES.has(cur)) {
@@ -258,17 +273,12 @@ async function claimedFulfillmentTransition(
     orderId,
     (current) => {
       if (current.fulfillmentKickoffId !== claimId) return { abort: null };
+      // Financial/policy holds are authoritative and outrank approval: a stale
+      // worker exits without writing onto a refunded, disputed or held record.
+      if (fulfillmentHeldByPaymentOrPolicy(current)) return { abort: null };
       // A leased writer may not advance, heartbeat or annotate an order whose
       // proof was approved while it ran; the approved record stays untouched.
       if (hasApprovalEvidence(current)) return { abort: APPROVED_PROOF_IMMUTABLE };
-      if (
-        current.paymentStatus !== 'paid'
-        || current.refundedAt
-        || current.stripeRefundId
-        || current.refundClaimId
-        || current.fulfillmentMode !== 'auto'
-        || current.internalDisposition != null
-      ) return { abort: null };
       const updated = applyFulfillmentPatchTo(current, {
         ...patch,
         // Heartbeat active claims, but allow the owning worker to close its
@@ -307,6 +317,10 @@ async function releaseApprovedFulfillmentClaim(orderId: string, claimId: string)
       orderId,
       (current) => {
         if (current.fulfillmentKickoffId !== claimId) return { abort: null };
+        // Recheck the same authoritative holds inside this CAS: a refund,
+        // dispute, refund claim, manual hold or disposition that landed after
+        // the refusal decision is never overwritten by this release.
+        if (fulfillmentHeldByPaymentOrPolicy(current)) return { abort: null };
         const status = current.fulfillmentStatus;
         const next: OrderRecord = {
           ...current,
@@ -569,13 +583,18 @@ async function runWithRetry(
       }
 
       if (attempt >= MAX_RETRIES) {
-        await updateClaimedFulfillmentState(orderId, claimId, {
+        const exhausted = await claimedFulfillmentTransition(orderId, claimId, {
           fulfillmentStatus: 'failed_manual_review',
           fulfillmentAttempts: attempt,
           fulfillmentLastError: errMsg,
           fulfillmentKickoffId: null,
           fulfillmentKickoffAt: null,
         });
+        // Approval landed during the final attempt: same fixed refusal, no alert.
+        if (exhausted === APPROVED_PROOF_IMMUTABLE) {
+          await releaseApprovedFulfillmentClaim(orderId, claimId);
+          return APPROVED_PROOF_IMMUTABLE;
+        }
         console.error(`[fulfillment] orderId=${orderId} moved to failed_manual_review after ${attempt} attempts`);
         const failedOrder = await getOrder(orderId);
         if (failedOrder) {
@@ -586,10 +605,16 @@ async function runWithRetry(
         return;
       }
 
-      await requireClaimedFulfillmentState(orderId, claimId, {
+      const between = await claimedFulfillmentTransition(orderId, claimId, {
         fulfillmentAttempts: attempt,
         fulfillmentLastError: errMsg,
       });
+      // Approval landed between attempts: stop without another expensive attempt.
+      if (between === APPROVED_PROOF_IMMUTABLE) {
+        await releaseApprovedFulfillmentClaim(orderId, claimId);
+        return APPROVED_PROOF_IMMUTABLE;
+      }
+      if (!between) throw new Error('fulfillment_claim_lost_or_policy_blocked');
       await _sleep(backoffMs(attempt));
     }
   }

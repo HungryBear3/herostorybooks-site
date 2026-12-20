@@ -101,9 +101,16 @@ export function isAutomaticRetryAvailable(order: OrderRecord): boolean {
   return order.fulfillmentStatus === 'failed_manual_review' && automaticRetryRefusal(order) === null;
 }
 
-/** A run stopped by approval evidence: lease released with the fixed code. */
+/**
+ * A run refused by approval evidence. Either the lease was released with the
+ * fixed code, or approval landed after retry preparation and before the kickoff
+ * claim, leaving the explicitly prepared auto/not_started state with no lease
+ * and no error. Pure and derived: no durable write is needed.
+ */
 export function isApprovedRetryRefusedHold(order: OrderRecord): boolean {
-  return hasApprovalEvidence(order)
-    && order.fulfillmentLastError === APPROVED_PROOF_IMMUTABLE
-    && !order.fulfillmentKickoffId;
+  if (!hasApprovalEvidence(order) || order.fulfillmentKickoffId) return false;
+  if (order.fulfillmentLastError === APPROVED_PROOF_IMMUTABLE) return true;
+  return order.fulfillmentStatus === 'not_started'
+    && order.fulfillmentMode === 'auto'
+    && !order.fulfillmentLastError;
 }

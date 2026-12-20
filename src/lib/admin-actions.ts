@@ -68,7 +68,7 @@ const APPROVED_AFTER_PUBLICATION_REFUSAL: ActionResult = {
 const RETRY_OUTCOME_UNCONFIRMED: ActionResult = {
   ok: false,
   status: 409,
-  error: 'Fulfillment retry outcome is not confirmed: the run did not reach a settled state or a fulfillment claim is still held. No automatic recovery was attempted and no evidence was cleared; operator reconciliation is required',
+  error: 'Fulfillment retry outcome is unconfirmed: a fulfillment run started but did not reach a settled state or its fulfillment claim is still held. Retry preparation had already reset the prior fulfillment status and cleared the prior failure diagnostic; operator reconciliation is required',
 };
 /** Statuses a run settles in. proof_approved is accepted so a later, unrelated approval cannot flip a settled run. */
 const RETRY_SETTLED_STATUSES = new Set(['complete', 'proof_ready', 'delivery_email_failed', 'proof_approved']);

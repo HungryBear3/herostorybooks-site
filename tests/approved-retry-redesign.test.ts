@@ -24,11 +24,12 @@ import {
   getOrder,
   persistOrder,
   prepareOrderForAdminFulfillmentRetry,
+  recordStripeTerminalPaymentState,
   withOrderTransaction,
   type OrderRecord,
   type OrderStoreAdapter,
 } from '../src/lib/orders.ts';
-import { rebuildProofFromPageArtifacts, triggerFulfillment, type FulfillmentDeps } from '../src/lib/fulfillment.ts';
+import { MAX_RETRIES, rebuildProofFromPageArtifacts, triggerFulfillment, type FulfillmentDeps } from '../src/lib/fulfillment.ts';
 import { publishProofGuarded, regeneratePage, type RegenerateDeps } from '../src/lib/page-review.ts';
 import { retryOrderFulfillment } from '../src/lib/admin-actions.ts';
 import { toAdminOrderDetail, toAdminOrderListItem } from '../src/lib/admin-order-dto.ts';
@@ -920,4 +921,301 @@ test('held generation claims without a published artifact are blocked ops_recove
   const unclaimed = noArtifact('ord_unclaimed_old', { updatedAt: '2026-11-01T09:00:00.000Z' });
   assert.deepEqual(deriveOrderAttention(unclaimed, { now }),
     { severity: 'blocked', reason: 'paid_no_artifact', queue: 'fulfillment_recovery', nextActionOwner: 'ops' });
+});
+
+// ── Second correction slice: financial/policy precedence, retry-boundary approval, wording, claim-boundary attention ──
+
+const STRIPE_IDS = { stripeSessionId: 'cs_synthetic_hold', stripePaymentIntentId: 'pi_synthetic_hold' };
+
+interface Hold { label: string; apply: (id: string) => Promise<void> }
+
+async function recordTerminal(id: string, eventType: 'charge.refunded' | 'charge.dispute.created'): Promise<void> {
+  const recorded = await recordStripeTerminalPaymentState(id, {
+    stripeEventId: `evt_${eventType}_${id}`,
+    eventType,
+    providerObjectId: eventType === 'charge.refunded' ? 'ch_synthetic_refund' : 'dp_synthetic_dispute',
+    paymentIntentId: STRIPE_IDS.stripePaymentIntentId,
+    refundKind: eventType === 'charge.refunded' ? 'full' : null,
+    refundedAmountCents: eventType === 'charge.refunded' ? 1900 : null,
+    occurredAt: T,
+  });
+  assert.equal(recorded?.outcome, 'converged', `${eventType}: recorded by the real terminal-payment writer`);
+}
+
+async function patchOrder(id: string, patch: Partial<OrderRecord>): Promise<void> {
+  await withOrderTransaction(id, (current) => ({ commit: { ...current, ...patch }, result: null }));
+}
+
+const HOLDS: Hold[] = [
+  { label: 'refund', apply: (id) => recordTerminal(id, 'charge.refunded') },
+  { label: 'dispute', apply: (id) => recordTerminal(id, 'charge.dispute.created') },
+  { label: 'refundClaim', apply: (id) => patchOrder(id, { refundClaimId: 'synthetic-refund-claim', refundClaimAt: T }) },
+  { label: 'manual_hold', apply: (id) => patchOrder(id, { fulfillmentMode: 'manual_hold' }) },
+  { label: 'internalDisposition', apply: (id) => patchOrder(id, { internalDisposition: 'abandoned_internal_test', internalDispositionAt: T }) },
+];
+
+/** File-backed CAS whose replace awaits a hook first, so a real concurrent writer can commit inside that CAS. */
+function asyncFileCasAdapter(dir: string, beforeReplace: (next: OrderRecord) => Promise<void>) {
+  const results: string[] = [];
+  const fileOf = (pathname: string) => path.join(dir, pathname.slice(pathname.lastIndexOf('/') + 1));
+  const versionOf = (body: string) => `sha256:${crypto.createHash('sha256').update(body).digest('hex')}`;
+  const adapter: OrderStoreAdapter = {
+    kind: 'synthetic-async-file-cas',
+    async readVersioned(pathname) {
+      const file = fileOf(pathname);
+      if (!existsSync(file)) return null;
+      const body = readFileSync(file, 'utf8');
+      return { body, version: versionOf(body) };
+    },
+    async createIfAbsent(pathname, body) {
+      const file = fileOf(pathname);
+      if (existsSync(file)) return { ok: false as const, reason: 'exists' as const };
+      writeFileSync(file, body, 'utf8');
+      return { ok: true as const, version: versionOf(body) };
+    },
+    async replaceIfVersion(pathname, body, expectedVersion) {
+      await beforeReplace(JSON.parse(body) as OrderRecord);
+      const file = fileOf(pathname);
+      const current = existsSync(file) ? readFileSync(file, 'utf8') : null;
+      if (current === null || versionOf(current) !== expectedVersion) {
+        results.push('conflict');
+        return { ok: false as const, reason: 'version_conflict' as const };
+      }
+      writeFileSync(file, body, 'utf8');
+      results.push('ok');
+      return { ok: true as const, version: versionOf(body) };
+    },
+  };
+  __setOrderStoreAdapterFactoryForTests(() => adapter);
+  return { results };
+}
+
+test('stale worker: a financial/policy hold landing with approval mid-run outranks approval; the record stays byte-identical', async () => {
+  const store = openStore();
+  try {
+    for (const hold of HOLDS) {
+      for (const sequence of ['approval_first', 'hold_first'] as const) {
+        const label = `${hold.label}/${sequence}`;
+        const id = `ord_stale_${hold.label}_${sequence}`;
+        await persistOrder(baseOrder(id, 'digital', { ...STRIPE_IDS, fulfillmentStatus: 'not_started', fulfillmentLastError: null }));
+        const seen: { raw?: string } = {};
+        const work = countingDeps({
+          story: async () => {
+            if (sequence === 'approval_first') {
+              await injectApproval(id, FORMS[0]);
+              await hold.apply(id);
+            } else {
+              await hold.apply(id);
+              await injectApproval(id, FORMS[0]);
+            }
+            seen.raw = store.raw(id);
+          },
+        });
+        const result = await triggerFulfillment(id, work.deps);
+        assert.notDeepEqual(result, APPROVED_SKIP, `${label}: the hold, not approval, decides the stale worker exit`);
+        assert.deepEqual(work.calls, { story: 1, images: 0, pdf: 0, interior: 0, upload: 0 }, label);
+        assert.ok(seen.raw);
+        assert.equal(store.raw(id), seen.raw, `${label}: no write after the hold landed`);
+        const after = await getOrder(id);
+        assert.ok(after && hasApprovalEvidence(after));
+        assert.ok(after.fulfillmentKickoffId, `${label}: original kickoff evidence retained`);
+        assert.notEqual(after.fulfillmentLastError, APPROVED_PROOF_IMMUTABLE, label);
+        if (hold.label === 'refund') assert.match(after.fulfillmentLastError ?? '', /^stripe_charge_refunded: ch_synthetic_refund$/);
+        if (hold.label === 'dispute') assert.match(after.fulfillmentLastError ?? '', /^stripe_dispute_created: dp_synthetic_dispute$/);
+      }
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('release CAS rechecks the authoritative holds: a terminal payment landing inside the approved release CAS is never overwritten', async () => {
+  const store = openStore();
+  try {
+    for (const hold of [HOLDS[0], HOLDS[1]]) {
+      for (const format of ['digital', 'classic'] as const) {
+        const id = `ord_release_race_${hold.label}_${format}`;
+        await persistOrder(baseOrder(id, format, { ...STRIPE_IDS, fulfillmentStatus: 'not_started', fulfillmentLastError: null }));
+        const seen: { raw?: string; fired?: boolean } = {};
+        const cas = asyncFileCasAdapter(store.dir, async (next) => {
+          if (seen.fired || next.fulfillmentLastError !== APPROVED_PROOF_IMMUTABLE || next.fulfillmentKickoffId) return;
+          seen.fired = true;
+          await hold.apply(id);
+          seen.raw = store.raw(id);
+        });
+        const work = countingDeps({ story: async () => { await injectApproval(id, FORMS[1]); } });
+        const result = await triggerFulfillment(id, work.deps);
+        __resetOrderStoreAdapterFactoryForTests();
+        assert.equal(seen.fired, true, `${hold.label}/${format}: the terminal payment landed inside the release CAS`);
+        assert.ok(cas.results.includes('conflict'), 'the release lost a genuine CAS to the terminal payment write');
+        assert.deepEqual(result, APPROVED_SKIP, 'the run still reports the fixed approval refusal');
+        assert.deepEqual(work.calls, { story: 1, images: 0, pdf: 0, interior: 0, upload: 0 });
+        assert.ok(seen.raw);
+        assert.equal(store.raw(id), seen.raw, `${hold.label}/${format}: terminal record byte-identical`);
+        const after = await getOrder(id);
+        assert.ok(after && hasApprovalEvidence(after));
+        assert.ok(after.fulfillmentKickoffId, 'kickoff evidence retained');
+        assert.match(after.fulfillmentLastError ?? '', /^stripe_/);
+      }
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('start boundary: a terminal payment or disposition committed together with approval outranks the approval refusal without a write', async () => {
+  const store = openStore();
+  try {
+    for (const hold of [HOLDS[0], HOLDS[1], HOLDS[4]]) {
+      const id = `ord_start_hold_${hold.label}`;
+      await persistOrder(baseOrder(id, 'digital', { ...STRIPE_IDS, fulfillmentStatus: 'not_started', fulfillmentLastError: null }));
+      const seen: { raw?: string; fired?: boolean } = {};
+      const cas = asyncFileCasAdapter(store.dir, async (next) => {
+        if (seen.fired || next.fulfillmentStatus !== 'generating_story') return;
+        seen.fired = true;
+        await injectApproval(id, FORMS[0]);
+        await hold.apply(id);
+        seen.raw = store.raw(id);
+      });
+      const work = countingDeps();
+      const result = await triggerFulfillment(id, work.deps);
+      __resetOrderStoreAdapterFactoryForTests();
+      assert.equal(seen.fired, true, `${hold.label}: approval and hold landed inside the start CAS`);
+      assert.ok(cas.results.includes('conflict'));
+      assert.deepEqual(result, { status: 'skipped_already_running', fulfillmentStatus: 'not_started' }, hold.label);
+      assert.equal(totalWork(work.calls), 0);
+      assert.ok(seen.raw);
+      assert.equal(store.raw(id), seen.raw, `${hold.label}: record byte-identical`);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('approval between retry attempts returns the explicit refusal: lease released, no further attempt, proof preserved', async () => {
+  const store = openStore();
+  try {
+    const cases: Array<[Format, Form]> = [...FORMS.map((form) => ['digital', form] as [Format, Form]), ['classic', FORMS[2]]];
+    for (const [format, form] of cases) {
+      const id = `ord_between_${format}_${form.label}`;
+      await persistOrder(baseOrder(id, format, { fulfillmentStatus: 'not_started', fulfillmentLastError: null }));
+      const seen: { order?: OrderRecord } = {};
+      const work = countingDeps({
+        story: async (call) => {
+          if (call === 1) seen.order = await injectApproval(id, form);
+          throw new Error('synthetic_provider_failure');
+        },
+      });
+      const result = await triggerFulfillment(id, work.deps);
+      assert.deepEqual(result, APPROVED_SKIP, `${format}/${form.label}`);
+      assert.deepEqual(work.calls, { story: 1, images: 0, pdf: 0, interior: 0, upload: 0 }, 'no further attempt');
+      const after = await getOrder(id);
+      assert.ok(after && seen.order);
+      assertRefusedRelease(after, seen.order, form, 'failed_manual_review');
+      assert.equal(after.storyArtifactUrl, `https://example.invalid/${id}/proofs/pv_old.pdf`);
+      assert.equal(after.proofVersion, 'pv_old');
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('approval at retry exhaustion returns the explicit refusal with zero further work and preserved proof', async () => {
+  const store = openStore();
+  try {
+    const cases: Array<[Format, Form]> = [['digital', FORMS[0]], ['digital', FORMS[3]], ['digital', FORMS[4]], ['classic', FORMS[1]]];
+    for (const [format, form] of cases) {
+      const id = `ord_exhaust_${format}_${form.label}`;
+      await persistOrder(baseOrder(id, format, { fulfillmentStatus: 'not_started', fulfillmentLastError: null }));
+      const seen: { order?: OrderRecord } = {};
+      const work = countingDeps({
+        story: async (call) => {
+          if (call === MAX_RETRIES) seen.order = await injectApproval(id, form);
+          throw new Error('synthetic_provider_failure');
+        },
+      });
+      const result = await triggerFulfillment(id, work.deps);
+      assert.deepEqual(result, APPROVED_SKIP, `${format}/${form.label}`);
+      assert.deepEqual(work.calls, { story: MAX_RETRIES, images: 0, pdf: 0, interior: 0, upload: 0 });
+      const after = await getOrder(id);
+      assert.ok(after && seen.order);
+      assertRefusedRelease(after, seen.order, form, 'failed_manual_review');
+      assert.equal(after.fulfillmentAttempts, MAX_RETRIES - 1, 'no terminal write onto the approved record');
+      assert.equal(after.storyArtifactUrl, `https://example.invalid/${id}/proofs/pv_old.pdf`);
+      assert.equal(after.proofVersion, 'pv_old');
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('RETRY_OUTCOME_UNCONFIRMED wording: a run started, its outcome is unconfirmed, and preparation reset status and error', async () => {
+  const store = openStore();
+  try {
+    const id = 'ord_unconfirmed_wording';
+    await persistOrder(baseOrder(id, 'digital'));
+    const work = countingDeps({ story: async () => { await patchOrder(id, { fulfillmentMode: 'manual_hold' }); } });
+    const result = await retryOrderFulfillment(id, work.deps);
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.status, 409);
+      assert.match(result.error, /a fulfillment run started/);
+      assert.match(result.error, /outcome is unconfirmed/);
+      assert.match(result.error, /reset the prior fulfillment status/);
+      assert.match(result.error, /cleared the prior failure diagnostic/);
+      assert.match(result.error, /operator reconciliation is required/);
+      assert.doesNotMatch(result.error, /no automatic recovery was attempted/i);
+      assert.doesNotMatch(result.error, /no evidence was cleared/i);
+    }
+    assert.equal(work.calls.images, 0);
+    const after = await getOrder(id);
+    assert.ok(after?.fulfillmentKickoffId, 'the stale claim is left for reconciliation');
+    assert.equal(after.fulfillmentMode, 'manual_hold');
+  } finally {
+    store.close();
+  }
+});
+
+test('admin claim-boundary approval race surfaces a blocked ops hold derived from approval plus the prepared state', async () => {
+  const store = openStore();
+  const OPS_HOLD = { severity: 'blocked', reason: 'approved_proof_retry_refused', queue: 'ops_recovery', nextActionOwner: 'ops' };
+  try {
+    for (const form of [FORMS[0], FORMS[1], FORMS[4]]) {
+      const id = `ord_claim_boundary_attention_${form.label}`;
+      await persistOrder(baseOrder(id, 'digital'));
+      // Replace 0 is the retry preparation; replace 1 is the kickoff claim.
+      fileCasAdapter(store.dir, (index, file) => { if (index === 1) approveFileSync(file, form); });
+      const work = countingDeps();
+      const result = await retryOrderFulfillment(id, work.deps);
+      __resetOrderStoreAdapterFactoryForTests();
+      assert.equal(result.ok, false, form.label);
+      if (!result.ok) {
+        assert.equal(result.status, 409);
+        assert.match(result.error, /approved_proof_immutable/);
+      }
+      assert.equal(totalWork(work.calls), 0);
+      const after = await getOrder(id);
+      assert.ok(after && hasApprovalEvidence(after));
+      assert.equal(after.fulfillmentStatus, 'not_started');
+      assert.equal(after.fulfillmentLastError ?? null, null, 'no durable write was added at the claim boundary');
+      assert.equal(after.fulfillmentKickoffId ?? null, null);
+      assert.deepEqual(deriveOrderAttention(after), OPS_HOLD, form.label);
+      assert.deepEqual(toAdminOrderListItem(after).attention, OPS_HOLD);
+      assert.equal(toAdminOrderListItem(after).automaticRetryAvailable, false);
+    }
+  } finally {
+    store.close();
+  }
+  const shipping = { line1: '1 Synthetic Way', city: 'Testville', state: 'CA', zip: '00000', country: 'US' };
+  const controls: OrderRecord[] = [
+    baseOrder('ord_ctrl_digital_complete', 'digital', { reviewStatus: 'approved', fulfillmentStatus: 'complete', fulfillmentLastError: null }),
+    baseOrder('ord_ctrl_print_ready', 'classic', { reviewStatus: 'approved', fulfillmentStatus: 'proof_ready', fulfillmentLastError: null, shippingAddress: shipping }),
+    baseOrder('ord_ctrl_print_approved', 'premium', { proofApprovedAt: T, fulfillmentStatus: 'proof_approved', fulfillmentLastError: null, shippingAddress: shipping }),
+    baseOrder('ord_ctrl_legacy_unset', 'digital', { reviewStatus: 'approved', fulfillmentStatus: undefined, fulfillmentLastError: null }),
+    baseOrder('ord_ctrl_manual_hold', 'digital', { reviewStatus: 'approved', fulfillmentStatus: 'not_started', fulfillmentMode: 'manual_hold', fulfillmentLastError: null }),
+    baseOrder('ord_ctrl_unapproved_prepared', 'digital', { fulfillmentStatus: 'not_started', fulfillmentLastError: null }),
+  ];
+  for (const order of controls) {
+    assert.notEqual(deriveOrderAttention(order).reason, 'approved_proof_retry_refused', order.id);
+  }
 });
