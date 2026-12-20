@@ -6,9 +6,14 @@ import { getFathersDayCountdown, type FathersDayCountdown } from '@/lib/fathers-
 import {
   PRINT_TIMING_AFTER_APPROVAL,
   PROOF_REVIEW_ASSURANCE,
-  PROOF_TURNAROUND_WINDOW,
   PROOF_VOLUME_NOTE,
 } from '@/lib/proof-turnaround';
+import {
+  HOME_PRINT_HOLD,
+  HOME_PROOF_ESTIMATE,
+  HOME_PROOF_ESTIMATE_SENTENCE,
+} from '@/lib/home-order-facts';
+import { AfterOrderBlock } from '@/components/after-order-block';
 import { PUBLIC_CATALOG, type PublicProductId } from '@/lib/public-catalog';
 import { PUBLIC_HOME_FAQS } from '@/lib/public-faqs';
 
@@ -50,8 +55,7 @@ const tiers: Tier[] = [
     name: 'Digital PDF',
     price: catalogPrice('digital'),
     sub: 'Proof first, then high-resolution PDF',
-    blurb: `We email a digital proof first, usually in ${PROOF_TURNAROUND_WINDOW}. The full high-resolution PDF comes with it, so you can print it at home, share it, or read it on any screen right away. No printing or shipping step.`,
-    badge: 'Most loved',
+    blurb: `We email a digital proof first, ${HOME_PROOF_ESTIMATE}. The full high-resolution PDF comes with it, so you can print it at home, share it, or read it on any screen right away. No printing or shipping step.`,
     featured: true,
   },
   {
@@ -338,7 +342,7 @@ const comparisonRows = [
   ['Digital proof before print', true, true, true],
   ['US shipping included', false, true, true],
   ['Keepsake hardcover finish', false, false, true],
-  ['PDF copy', true, false, false],
+  ['PDF copy', true, true, true],
 ];
 
 function cx(...classes: Array<string | false | undefined>) {
@@ -473,7 +477,7 @@ function EditorialFooter() {
             HeroStoryBooks
           </div>
           <p className="max-w-sm text-sm leading-6 text-[#695f54]">
-            Personalized children&apos;s books, made from your child&apos;s photo, interests, and family story. Approved by you before we print.
+            Personalized children&apos;s books, made from your child&apos;s photo or a written description, plus their interests and family story. Approved by you before we print.
           </p>
         </div>
         <FooterLinks title="Product" items={[["How it works", "/#how"], ["See a sample", "/samples"], ["Pricing", "/#pricing"], ["Gift ideas", "/gifts"], ["About", "/about"], ["Start your book", "/checkout"]]} />
@@ -536,6 +540,7 @@ export function EditorialHomePage({ trip = false }: { trip?: boolean } = {}) {
       <PrivacyBand />
       <PricingPreviewSection />
       <SeasonalCallout />
+      <AfterOrderBlock />
       <FaqSection />
       <FinalCta />
     </EditorialPageShell>
@@ -573,6 +578,11 @@ function HeroSection({ trip }: { trip: boolean }) {
             <Link href="/checkout?direction=custom" prefetch={false} className="block rounded-xl bg-[#873834] px-4 py-4 text-center font-semibold text-white hover:bg-[#692a27]">Start your Custom Story →</Link>
             <p style={{textAlign:'center',fontSize:'clamp(13px,4vw,14px)',letterSpacing:'-0.015em',margin:'8px 0 12px'}}>Digital $19 · Softcover $39 · Hardcover $64</p>
             <Link href="/checkout?format=premium" prefetch={false} data-home-gift-format className="mb-3 flex min-h-[44px] flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border-2 border-[#873834] px-4 py-3 text-[#873834] hover:bg-[#fff8ec] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#873834]"><span>Giving it as a gift?</span><span className="font-semibold">Choose Hardcover · $64 →</span></Link>
+            <div data-home-gift-value className="mb-3 rounded-xl border border-[#d8c6a2] bg-[#fff8ec] px-4 py-3 text-sm leading-6 text-[#51483f]">
+              <p><span className="font-semibold text-[#1f1a16]">What the $64 hardcover includes:</span> the Custom Story option, the PDF of your book, a full digital proof before anything prints, one consolidated revision round, and US shipping.</p>
+              <p data-home-no-photo className="mt-2"><span className="font-semibold text-[#1f1a16]">No photo needed.</span> Before payment, add either a photo or a written description of the hero. If you prefer not to upload a photo, describe them in words instead.</p>
+              <a href="#real-books" className="mt-2 inline-block font-semibold text-[#8f3f3f] underline underline-offset-4">Watch a real printed book being opened →</a>
+            </div>
             <details><summary className="cursor-pointer py-3 font-semibold">Need inspiration? Browse four story ideas</summary>
             <div className="grid grid-cols-2 gap-2">
               {[
@@ -600,7 +610,7 @@ function HeroSection({ trip }: { trip: boolean }) {
             <h2 id="holiday-gift-notice" className="font-semibold text-[#1f1a16]">Planning a holiday gift?</h2>
             <p className="mt-2">{trip ? 'Printed books ordered now are unlikely to arrive before Christmas. A Digital PDF is the faster option.' : 'Printed-book arrival before Christmas is not guaranteed.'} Printing begins only after you approve your proof, and production and shipping times vary.</p>
             <p className="mt-2">Digital PDF orders have no printing or shipping step; story creation and proof preparation still take time.</p>
-            <Link href="#faq" className="mt-3 inline-block font-semibold text-[#8f3f3f] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-4">See delivery details</Link>
+            <Link href="#after-order" className="mt-3 inline-block font-semibold text-[#8f3f3f] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-4">See delivery details</Link>
           </aside>
           {!trip && <>
           <div className="mt-8 flex flex-col gap-3 sm:flex-row">
@@ -716,9 +726,9 @@ function SectionHeader({ eyebrow, title, sub, centered = false }: { eyebrow: str
 
 function HowItWorksSection() {
   const steps = [
-    ['1', 'Tell us about your child', 'Their name, one photo, and a few details — age, interests, anything special. Voice note optional.'],
+    ['1', 'Tell us about your child', 'Their name, a photo or a written description, and a few details — age, interests, anything special. Voice note optional.'],
     ['2', 'We craft their illustrated story', 'Your child becomes the hero through a format-specific illustrated story, writing personalized to their details, and keepsake front and back matter.'],
-    ['3', 'You approve, then we print', 'We email a full digital proof. Nothing prints until you approve. One consolidated revision round is included before approval, and we correct genuine identity, anatomy, text, and continuity errors we introduced.'],
+    ['3', 'You approve before anything prints', `We email a full digital proof. ${HOME_PRINT_HOLD} One consolidated revision round is included before approval, and we correct genuine identity, anatomy, text, and continuity errors we introduced.`],
   ];
   return (
     <section id="how" className="mx-auto max-w-6xl px-5 pt-10 pb-4 md:px-8 md:pt-16 md:pb-6">
@@ -1045,8 +1055,8 @@ function SeasonalCallout() {
         <div>
           <div className="mb-3 text-[11px] font-bold uppercase tracking-[0.24em] text-[#a64c4c]">Gift-ready options</div>
           <h2 className="font-serif text-4xl font-medium leading-tight md:text-5xl">A personalized book with no blind print order.</h2>
-          <p className="mt-4 text-base leading-7 text-[#695f54]">We email your digital proof first, usually in {PROOF_TURNAROUND_WINDOW}. {PROOF_REVIEW_ASSURANCE} {PROOF_VOLUME_NOTE} The full Digital PDF comes with it — no printing or shipping step.</p>
-          <p className="mt-3 text-sm leading-6 text-[#695f54]">Want a printed keepsake too? Add a softcover or hardcover as an optional upgrade. Printed books ship after proof approval, and carrier timing can vary.</p>
+          <p className="mt-4 text-base leading-7 text-[#695f54]">We email your digital proof first, {HOME_PROOF_ESTIMATE}. {PROOF_REVIEW_ASSURANCE} {PROOF_VOLUME_NOTE} The full Digital PDF comes with it — no printing or shipping step.</p>
+          <p className="mt-3 text-sm leading-6 text-[#695f54]">Want a printed keepsake too? Add a softcover or hardcover as an optional upgrade. {HOME_PRINT_HOLD} Carrier timing can vary.</p>
           <p className="mt-3 text-sm font-medium leading-6 text-[#1f1a16]">Every order includes a full digital proof before anything prints, your own page-by-page review, and no blind hardcover order.</p>
           <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center">
             <PrimaryCta href="/checkout?format=digital" size="md">Start the digital book</PrimaryCta>
@@ -1061,7 +1071,7 @@ function SeasonalCallout() {
         <div className="rounded-2xl bg-[#f5ead2] p-6 text-center">
           <div className="mb-3 text-xs uppercase tracking-[0.2em] text-[#a64c4c]">Delivery timing</div>
           <h3 className="font-serif text-3xl">Digital is fastest. Print is optional.</h3>
-          <p className="mt-3 text-sm leading-6 text-[#695f54]">Your proof (usually in {PROOF_TURNAROUND_WINDOW}) arrives with the full Digital PDF — no shipping step at all. {PRINT_TIMING_AFTER_APPROVAL} Printed-book arrival dates are estimates and are not guaranteed.</p>
+          <p className="mt-3 text-sm leading-6 text-[#695f54]">Your proof arrives with the full Digital PDF — no shipping step at all. {PRINT_TIMING_AFTER_APPROVAL} Printed-book arrival dates are estimates and are not guaranteed.</p>
         </div>
       </div>
     </section>
@@ -1089,7 +1099,7 @@ function FinalCta() {
     <section className="px-5 py-20 md:px-8">
       <div className="mx-auto max-w-5xl rounded-[2rem] bg-[#1f1a16] px-6 py-14 text-center text-[#fff8ec] md:px-12">
         <div className="mb-3 text-[11px] font-bold uppercase tracking-[0.24em] text-[#e2c889]">Ready when you are</div>
-        <h2 className="font-serif text-4xl font-medium leading-tight md:text-6xl">Start with a name and a photo. We&apos;ll handle the story.</h2>
+        <h2 className="font-serif text-4xl font-medium leading-tight md:text-6xl">Start with a name and a photo or a written description. We&apos;ll handle the story.</h2>
         <p className="mx-auto mt-5 max-w-2xl text-base leading-7 text-[#e7dcc8]">Create the first version now, approve the proof later, and turn it into a digital book, softcover, or hardcover keepsake.</p>
         <div className="mt-8"><a href="/checkout" className="inline-flex rounded-full bg-[#fff8ec] px-8 py-4 text-sm font-semibold uppercase tracking-[0.14em] text-[#1f1a16]">Start your book</a></div>
       </div>
@@ -1101,7 +1111,7 @@ export function EditorialPricingPage() {
   return (
     <EditorialPageShell active="pricing">
       <section className="mx-auto max-w-6xl px-5 py-16 md:px-8 md:py-24">
-        <SectionHeader eyebrow="Pricing" title="One book. Three ways to hold it." sub={`Digital $19, Classic softcover $39, Premium hardcover $64. US shipping included for printed books. Digital proofs are usually ready in ${PROOF_TURNAROUND_WINDOW}. ${PRINT_TIMING_AFTER_APPROVAL}`} centered />
+        <SectionHeader eyebrow="Pricing" title="One book. Three ways to hold it." sub={`Digital $19, Classic softcover $39, Premium hardcover $64. US shipping included for printed books. ${HOME_PROOF_ESTIMATE_SENTENCE} ${PRINT_TIMING_AFTER_APPROVAL}`} centered />
         <TierCards />
         <div className="mt-12 overflow-x-auto rounded-2xl border border-[#d8c6a2] bg-[#fff8ec]">
           <div className="grid min-w-[560px] grid-cols-[1.3fr_repeat(3,0.8fr)] border-b border-[#d8c6a2] bg-[#f5ead2] text-sm font-semibold text-[#1f1a16]">

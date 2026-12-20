@@ -35,9 +35,9 @@
  * an owner decision):
  *   - Age suitability. No live public page states an age range. The "ages 0-10"
  *     copy lives only in src/components/faq-section.tsx, which nothing renders.
- *   - Whether printed tiers include the Digital PDF. The live homepage
- *     comparison table says they do not; the live checkout summary strings in
- *     src/app/checkout/checkout-form.tsx say they do. Silent until adjudicated.
+ *   - Whether printed tiers include the Digital PDF. The homepage gift value
+ *     copy and comparison table now state it, matching the checkout summary
+ *     strings. This contract stays silent until an owner decision adds it here.
  *   - Any "30 days / full refund" replacement promise. That copy exists only in
  *     the unrendered src/components/faq-section.tsx and contradicts the live
  *     homepage refund answers, which are the ones represented below.
@@ -49,7 +49,18 @@ import {
   PROOF_VOLUME_NOTE,
 } from './proof-turnaround.ts';
 import { GIFT_OCCASIONS } from './gift-occasions.ts';
+// Pure homepage fact strings (that module imports only the proof-turnaround
+// constants). Shared so the catalog states proof timing and the print hold
+// exactly as the homepage after-order block and FAQ do.
+import {
+  HOME_PRINT_APPROVAL_GATE,
+  HOME_PRINT_MANUAL_HOLD,
+  HOME_PROOF_ESTIMATE_SENTENCE,
+} from './home-order-facts.ts';
 import { PRODUCTION_ORIGIN } from './site-url.ts';
+// Pure shared printed refund rules + cancellation-request disclosure. The
+// homepage FAQ answer and policies.refundPrinted are this exact string.
+import { PRINTED_ORDER_POLICY } from './public-order-policy.ts';
 
 /** Semantic version of the contract shape. Bump on any breaking field change. */
 export const PUBLIC_CATALOG_SCHEMA_VERSION = '1.0.0';
@@ -93,6 +104,9 @@ const SOURCES = {
   terms: url('/terms'),
 } as const;
 
+const SUPPORT_EMAIL = 'support@herostorybooks.com';
+
+
 export const PUBLIC_CATALOG = deepFreeze({
   schemaVersion: PUBLIC_CATALOG_SCHEMA_VERSION,
   catalogId: PUBLIC_CATALOG_ID,
@@ -103,7 +117,7 @@ export const PUBLIC_CATALOG = deepFreeze({
     url: SOURCES.home,
     description:
       'Hero Story Books makes personalized illustrated children’s storybooks in which the child is the hero. Every order starts with a digital proof the buyer reviews and approves before anything is printed.',
-    supportContact: 'support@herostorybooks.com',
+    supportContact: SUPPORT_EMAIL,
   },
 
   products: [
@@ -178,14 +192,13 @@ export const PUBLIC_CATALOG = deepFreeze({
   })),
 
   policies: {
-    proofFirst:
-      'Every order starts with a digital proof. Printed books are not sent to print until the buyer approves that proof.',
+    proofFirst: `Every order starts with a digital proof. ${HOME_PRINT_APPROVAL_GATE}`,
     proofTurnaround: PROOF_TURNAROUND_WINDOW,
-    proofTurnaroundNote: `Digital proofs are usually ready in ${PROOF_TURNAROUND_WINDOW}.`,
+    proofTurnaroundNote: HOME_PROOF_ESTIMATE_SENTENCE,
     highVolumeNote: PROOF_VOLUME_NOTE,
     revisionsBeforeApproval:
       'One consolidated revision round is included before approval. We also correct genuine identity, anatomy, text, and continuity errors we introduced. Nothing is printed until the buyer approves.',
-    printDispatchAfterApproval: PRINT_TIMING_AFTER_APPROVAL,
+    printDispatchAfterApproval: `${HOME_PRINT_MANUAL_HOLD} ${PRINT_TIMING_AFTER_APPROVAL}`,
     usDeliveryAfterDispatch: PRINT_ARRIVAL_NOTE,
     shippingGeography:
       'For launch, printed books ship within the United States only. Buyers outside the US can order the Digital PDF from anywhere with a US-billed payment method.',
@@ -193,8 +206,7 @@ export const PUBLIC_CATALOG = deepFreeze({
       'US shipping is included in the Classic softcover and Premium hardcover prices.',
     refundDigital:
       'Digital orders are fully refundable up until the buyer approves the proof. Approving accepts the book, and the digital order is final from that point.',
-    refundPrinted:
-      'Printed books are refundable up until the buyer approves the proof for print. After proof approval the book goes to print and generally cannot be canceled; we replace books with printing defects or fulfillment errors.',
+    refundPrinted: PRINTED_ORDER_POLICY,
     multipleCopies:
       'Additional softcover or hardcover prints of an approved book are arranged at a reduced rate by emailing support after approval.',
     giftDeadlines:

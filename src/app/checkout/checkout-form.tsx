@@ -2186,7 +2186,7 @@ export function CheckoutForm({
                   Start with a fully custom story from your own memory, or use one of the ready adventure templates below.
                 </p>
                 <p className="mt-2 rounded-2xl border border-[#d8c6a2] bg-[#fffaf1] px-3 py-2 text-xs leading-5 text-[#695f54]">
-                  Only a few things are required to start — story direction, child name, format, email, and either a hero photo or a written description. Everything else helps us make the proof better.
+                  Required before payment: book format, the hero&apos;s name, a story direction, your email, and either a hero photo or a written appearance description. Custom Story also needs a memory, voice recording, or document. Printed books need delivery details before completing payment. Any person or pet you add needs its required details, so save or cancel any open person draft before payment. Confirm the required permission for any photos, recordings, or documents you attach. A saved draft is not an order or payment, and photos, files, and file permissions need to be selected again after a reload. Additional story details help us make the proof better.
                 </p>
               </div>
 
@@ -3481,10 +3481,10 @@ export function CheckoutForm({
                   </div>
                   <div>
                     <dt className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#8a7663]">
-                      Photos
+                      Hero appearance
                     </dt>
                     <dd className="mt-1 font-semibold text-[#241914]">
-                      {form.photoFile ? "Main photo added" : "Add before proof"}
+                      {form.photoFile ? "Photo added" : form.characterNotes.trim() ? "Written description added" : "Required before payment"}
                     </dd>
                   </div>
                   <div>
