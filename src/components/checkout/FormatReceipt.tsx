@@ -85,7 +85,13 @@ export function FormatReceipt({
       {view.kind === "neutral" && (
         <>
           <p className="font-semibold" aria-live="polite">{FORMAT_NOT_CHOSEN_TEXT}</p>
-          <PriceList lead="Formats:" options={view.options} />
+          <div role="group" aria-label="Choose a format" className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {view.options.map((option) => (
+              <button key={option.id} type="button" className={ACTION_CLASS} onClick={() => choose(option.id)}>
+                {formatReceiptLabel(option)}
+              </button>
+            ))}
+          </div>
         </>
       )}
       {view.kind === "conflict" && (
