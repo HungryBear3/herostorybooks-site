@@ -471,3 +471,8 @@ test('adversarial: fake PII in every free-form field never reaches any emitted s
     else Object.defineProperty(globalThis, 'document', { configurable: true, value: priorDocument });
   }
 });
+test('first-step and review format buttons share a single explicit choice event', () => {
+  assert.ok(CHECKOUT_FORM_SRC.includes('onSelect={chooseFormat}'));
+  assert.ok(CHECKOUT_FORM_SRC.includes('chooseFormat(fmt.id)'));
+  assert.ok(CHECKOUT_FORM_SRC.includes('track("format_selected", { format: formatId })'));
+});
