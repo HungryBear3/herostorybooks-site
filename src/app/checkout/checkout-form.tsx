@@ -1048,6 +1048,10 @@ export function CheckoutForm({
     requestedFormat: formatEntry.requestedFormat,
     savedStory: savedReceiptStory,
   });
+  const chooseFormat = (formatId: string) => {
+    set("bookFormat", formatId);
+    track("format_selected", { format: formatId });
+  };
   const keepSavedFormat = () => setFormatEntry((prev) => ({ ...prev, requestedFormat: "" }));
   const switchToRequestedFormat = (formatId: string) => {
     set("bookFormat", formatId);
@@ -2162,7 +2166,7 @@ export function CheckoutForm({
             {entryReady && currentStepId === "hero-details" && (
               <FormatReceipt
                 view={formatReceiptView}
-                onSelect={(formatId) => set("bookFormat", formatId)}
+                onSelect={chooseFormat}
                 onKeep={keepSavedFormat}
                 onSwitch={switchToRequestedFormat}
               />
@@ -3362,8 +3366,7 @@ export function CheckoutForm({
                     ref={fmt.id === FORMATS[0].id ? registerFieldRef("bookFormat") : undefined}
                     type="button"
                     onClick={() => {
-                      set("bookFormat", fmt.id);
-                      track("format_selected", { format: fmt.id });
+                      chooseFormat(fmt.id);
                     }}
                     className={`
                     w-full rounded-2xl border-2 p-4 text-left transition-all cursor-pointer
