@@ -83,7 +83,11 @@ for (const width of [390, 1440] as const) {
       await expect(receipt).toContainText(NOT_CHOSEN);
       for (const price of ['$19', '$39', '$64']) await expect(receipt).toContainText(price);
       await expect(receipt).not.toContainText('Your format');
-      await expect(receipt.getByRole('button')).toHaveCount(0);
+      const choices = receipt.getByRole('group', { name: 'Choose a format' });
+      await expect(choices.getByRole('button')).toHaveCount(3);
+      for (const name of ['Digital · $19', 'Softcover · $39', 'Hardcover · $64']) {
+        await expect(choices.getByRole('button', { name, exact: true })).toBeEnabled();
+      }
       await expectNoHorizontalOverflow(page, width);
       await captureState(page, `gift-fresh-neutral-${width}`);
       expect(await savedDraft(page)).toBeNull();
