@@ -61,7 +61,7 @@ function openBoundShippingStripe(secretKey: string) {
   };
 }
 
-async function createDirectCheckoutSession(request: DirectCheckoutSessionRequest, shippingStripe?: Stripe) {
+async function createDirectCheckoutSession(request: DirectCheckoutSessionRequest, shippingStripe?: InstanceType<typeof Stripe>) {
   const { order, stripeProductId, baseUrl, gaClientId, analytics, idempotencyKey } = request;
   // The success URL lands in browser history, referrer headers, and anything
   // that records page location. It carries opaque reconciliation ids only —
