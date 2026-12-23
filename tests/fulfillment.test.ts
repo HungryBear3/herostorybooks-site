@@ -13,7 +13,14 @@ import {
   rebuildProofFromPageArtifacts,
   type FulfillmentDeps,
 } from '../src/lib/fulfillment.ts';
-import { createOrderRecord, persistOrder, getOrder, updateFulfillmentState, withOrderTransaction } from '../src/lib/orders.ts';
+import {
+  createOrderRecord,
+  persistOrder,
+  getOrder,
+  recordStripeTerminalPaymentState,
+  updateFulfillmentState,
+  withOrderTransaction,
+} from '../src/lib/orders.ts';
 import type { OrderRecord } from '../src/lib/orders.ts';
 import type { StoryContent } from '../src/lib/fulfillment-types.ts';
 import { padPageSet } from './support/full-page-set.ts';
@@ -973,6 +980,205 @@ test('regression: stale-lease recovery still publishes print and digital proofs'
       assert.ok(after?.proofVersion);
       assert.ok(after?.storyArtifactUrl?.endsWith(`/proofs/${after.proofVersion}.pdf`));
       assert.equal(after?.fulfillmentKickoffId, null);
+    } finally { cleanupTmpDir(dir); }
+  }
+});
+
+// F2: a refund landing during submitPrint must not lose the provider job id
+
+const F2_PAYMENT: Partial<OrderRecord> = {
+  stripeSessionId: 'cs_test_f2',
+  stripePaymentIntentId: 'pi_test_f2',
+};
+
+/** Real webhook transition, not a hand-written record. */
+async function landStripeReversal(
+  orderId: string,
+  kind: 'full' | 'partial' | 'dispute' = 'full',
+): Promise<void> {
+  const recorded = await recordStripeTerminalPaymentState(orderId, {
+    stripeEventId: `evt_f2_${kind}`,
+    eventType: kind === 'dispute' ? 'charge.dispute.created' : 'charge.refunded',
+    providerObjectId: 'ch_test_f2',
+    paymentIntentId: 'pi_test_f2',
+    identitySource: 'payment_intent_index',
+    refundKind: kind === 'dispute' ? null : kind,
+    refundedAmountCents: kind === 'partial' ? 500 : 3900,
+    occurredAt: '2026-04-23T12:00:00.000Z',
+  });
+  assert.equal(recorded?.outcome, 'converged');
+}
+
+async function patchStoredOrder(orderId: string, patch: Partial<OrderRecord>): Promise<void> {
+  await withOrderTransaction(orderId, (current) => ({
+    commit: { ...current, ...patch },
+    result: undefined,
+  }));
+}
+
+/** Approve, running `interleave` while the provider submission is in flight. */
+async function approveWithInterleaving(
+  dir: string,
+  orderId: string,
+  interleave: () => Promise<void>,
+  jobId: unknown = 'lulu-job-f2',
+) {
+  let submits = 0;
+  let during = '';
+  const result = await approvePrintProof(orderId, 'valid-token-abc', {
+    ...PASS_DEPS,
+    submitPrint: async () => {
+      submits += 1;
+      await interleave();
+      during = storedBytes(dir, orderId);
+      return { jobId } as { jobId: string };
+    },
+  });
+  return { result, submits, during };
+}
+
+/** A later approval must neither submit again nor alter the held record. */
+async function assertNoResubmission(dir: string, orderId: string): Promise<void> {
+  const before = storedBytes(dir, orderId);
+  let submits = 0;
+  await approvePrintProof(orderId, 'valid-token-abc', {
+    ...PASS_DEPS,
+    submitPrint: async () => { submits += 1; return { jobId: 'lulu-job-duplicate' }; },
+  });
+  assert.equal(submits, 0, 'must not submit a second print job');
+  assert.equal(storedBytes(dir, orderId), before);
+}
+
+test('F2 control: ordinary submission binds the job and records no reconciliation evidence', async () => {
+  const dir = makeTmpDir();
+  try {
+    const order = await makeApprovedPrintOrder(dir, F2_PAYMENT);
+    const { result, submits } = await approveWithInterleaving(dir, order.id, async () => {});
+    assert.equal(result.ok, true, result.error);
+    assert.equal(submits, 1);
+    const after = await getOrder(order.id);
+    assert.equal(after?.printJobId, 'lulu-job-f2');
+    assert.equal(after?.status, 'print_in_production');
+    assert.equal(after?.fulfillmentStatus, 'complete');
+    assert.equal(after?.printJobReconciliation, undefined);
+  } finally { cleanupTmpDir(dir); }
+});
+
+test('F2 race: a Stripe reversal during submitPrint keeps the job id as reconciliation evidence only', async () => {
+  for (const kind of ['full', 'partial', 'dispute'] as const) {
+    const dir = makeTmpDir();
+    try {
+      const order = await makeApprovedPrintOrder(dir, F2_PAYMENT);
+      const { result, submits, during } = await approveWithInterleaving(
+        dir, order.id, () => landStripeReversal(order.id, kind),
+      );
+      assert.deepEqual(result, { ok: false, error: 'print_submission_ambiguous' }, kind);
+      assert.equal(submits, 1, kind);
+
+      const before = JSON.parse(during) as OrderRecord;
+      assert.ok(before.printSubmissionAttemptedAt, kind);
+      const after = await getOrder(order.id);
+      assert.ok(after, kind);
+      const { printJobReconciliation: evidence, ...rest } = after;
+      assert.ok(evidence, `${kind}: provider job evidence must be durable`);
+      const { recordedAt, ...identity } = evidence;
+      assert.ok(Number.isFinite(Date.parse(recordedAt)), kind);
+      assert.deepEqual(identity, {
+        version: 1,
+        reason: 'refund_during_submission',
+        orderId: order.id,
+        jobId: 'lulu-job-f2',
+        submissionAttemptedAt: before.printSubmissionAttemptedAt,
+        proofVersion: 'proof-v1',
+      }, kind);
+      assert.equal(after.printJobId ?? null, null, `${kind}: must not look like a bound job`);
+      // Refund, order, fulfillment and fence fields are exactly as the refund left them.
+      assert.deepEqual({ ...rest, updatedAt: before.updatedAt }, before, kind);
+      await assertNoResubmission(dir, order.id);
+    } finally { cleanupTmpDir(dir); }
+  }
+});
+
+test('F2 race: a refund claim during submitPrint keeps the claim, the fence and the job evidence', async () => {
+  const dir = makeTmpDir();
+  try {
+    const order = await makeApprovedPrintOrder(dir, F2_PAYMENT);
+    const { result, submits, during } = await approveWithInterleaving(dir, order.id, () =>
+      patchStoredOrder(order.id, {
+        refundClaimId: 'refund-claim-f2',
+        refundClaimAt: FENCE_AT,
+        refundPaymentIntent: 'pi_test_f2',
+      }));
+    assert.deepEqual(result, { ok: false, error: 'print_submission_ambiguous' });
+    assert.equal(submits, 1);
+    const before = JSON.parse(during) as OrderRecord;
+    const after = await getOrder(order.id);
+    assert.ok(after);
+    const { printJobReconciliation: evidence, ...rest } = after;
+    assert.equal(evidence?.jobId, 'lulu-job-f2');
+    assert.equal(evidence?.orderId, order.id);
+    assert.equal(evidence?.submissionAttemptedAt, before.printSubmissionAttemptedAt);
+    assert.equal(after.printJobId ?? null, null);
+    assert.equal(after.refundClaimId, 'refund-claim-f2');
+    assert.equal(after.fulfillmentStatus, 'submitting_to_print');
+    assert.deepEqual({ ...rest, updatedAt: before.updatedAt }, {
+      ...before,
+      fulfillmentLastError: 'print_submission_ambiguous: print_job_binding_requires_reconciliation',
+    });
+    await assertNoResubmission(dir, order.id);
+  } finally { cleanupTmpDir(dir); }
+});
+
+test('F2 conflict: existing job identity or a different submission attempt is never overwritten', async () => {
+  const cases: Array<[string, Partial<OrderRecord>]> = [
+    ['different bound job', { printJobId: 'lulu-job-other' }],
+    ['same bound job', { printJobId: 'lulu-job-f2' }],
+    ['existing evidence', {
+      printJobReconciliation: {
+        version: 1,
+        reason: 'refund_during_submission',
+        orderId: 'ord_prior',
+        jobId: 'lulu-job-other',
+        submissionAttemptedAt: FENCE_AT,
+        proofVersion: 'proof-v0',
+        recordedAt: FENCE_AT,
+      },
+    }],
+    ['attempt drift', { printSubmissionAttemptedAt: FENCE_AT }],
+    ['attempt cleared', { printSubmissionAttemptedAt: null }],
+    ['proof version drift', { printSubmissionProofVersion: 'proof-v2' }],
+  ];
+  for (const [label, patch] of cases) {
+    const dir = makeTmpDir();
+    try {
+      const order = await makeApprovedPrintOrder(dir, F2_PAYMENT);
+      const { result, submits, during } = await approveWithInterleaving(dir, order.id, async () => {
+        await landStripeReversal(order.id);
+        await patchStoredOrder(order.id, patch);
+      });
+      assert.equal(result.ok, false, label);
+      assert.equal(submits, 1, label);
+      assert.equal(storedBytes(dir, order.id), during, `${label}: record must be untouched`);
+    } finally { cleanupTmpDir(dir); }
+  }
+});
+
+test('F2 malformed: an unusable provider job id is never recorded as evidence', async () => {
+  for (const jobId of ['', ' lulu-job', 'lulu\njob', 'https://example.com/job', 'x'.repeat(129), 12345, null, undefined]) {
+    const dir = makeTmpDir();
+    try {
+      const order = await makeApprovedPrintOrder(dir, F2_PAYMENT);
+      let during = '';
+      const result = await approvePrintProof(order.id, 'valid-token-abc', {
+        ...PASS_DEPS,
+        submitPrint: async () => {
+          await landStripeReversal(order.id);
+          during = storedBytes(dir, order.id);
+          return { jobId } as unknown as { jobId: string };
+        },
+      });
+      assert.equal(result.ok, false);
+      assert.equal(storedBytes(dir, order.id), during, JSON.stringify(jobId) ?? 'undefined');
     } finally { cleanupTmpDir(dir); }
   }
 });

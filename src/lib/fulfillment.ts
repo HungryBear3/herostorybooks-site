@@ -982,6 +982,54 @@ function printReleaseRefusal(
   return null;
 }
 
+const PRINT_JOB_EVIDENCE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+/**
+ * When a refund or refund claim blocked normal binding, attach the provider job
+ * id as separate reconciliation evidence. Returns null unless the record still
+ * carries this exact submission attempt and holds no other job identity.
+ * Changes no refund, order, fulfillment or fence field.
+ */
+function withRefundRaceJobEvidence(
+  current: OrderRecord,
+  attempt: {
+    orderId: string;
+    submissionAttemptedAt: string | null | undefined;
+    proofVersion: string | null | undefined;
+    jobId: unknown;
+  },
+): OrderRecord | null {
+  const refundLanded = current.paymentStatus === 'refunded'
+    || current.paymentStatus === 'partially_refunded'
+    || Boolean(current.refundedAt || current.stripeRefundId || current.refundClaimId);
+  if (
+    !refundLanded
+    || current.id !== attempt.orderId
+    || !attempt.submissionAttemptedAt
+    || current.printSubmissionAttemptedAt !== attempt.submissionAttemptedAt
+    || !attempt.proofVersion
+    || current.printSubmissionProofVersion !== attempt.proofVersion
+    || current.printJobId != null
+    || current.printJobReconciliation != null
+    || typeof attempt.jobId !== 'string'
+    || !PRINT_JOB_EVIDENCE_ID.test(attempt.jobId)
+  ) return null;
+  const recordedAt = new Date().toISOString();
+  return {
+    ...current,
+    printJobReconciliation: {
+      version: 1,
+      reason: 'refund_during_submission',
+      orderId: attempt.orderId,
+      jobId: attempt.jobId,
+      submissionAttemptedAt: attempt.submissionAttemptedAt,
+      proofVersion: attempt.proofVersion,
+      recordedAt,
+    },
+    updatedAt: recordedAt,
+  };
+}
+
 async function runPrintProduction(order: OrderRecord, deps: FulfillmentDeps): Promise<void> {
   const _submitPrint = deps.submitPrint ?? submitPrintJob;
   const _upload = deps.uploadArtifact ?? defaultUploadArtifact;
@@ -1075,7 +1123,17 @@ async function runPrintProduction(order: OrderRecord, deps: FulfillmentDeps): Pr
         || current.printSubmissionAttemptedAt !== expectedSubmissionAt
         || current.printSubmissionProofVersion !== expectedProofVersion
         || (current.printJobId != null && current.printJobId !== result.jobId)
-      ) return { abort: null };
+      ) {
+        // Same CAS as the binding decision. The null result still raises the
+        // reconciliation error below, so evidence is never treated as success.
+        const held = withRefundRaceJobEvidence(current, {
+          orderId: order.id,
+          submissionAttemptedAt: expectedSubmissionAt,
+          proofVersion: expectedProofVersion,
+          jobId: result?.jobId,
+        });
+        return held ? { commit: held, result: null } : { abort: null };
+      }
       const next: OrderRecord = {
         ...current,
         fulfillmentStatus: 'complete',
