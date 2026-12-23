@@ -19,7 +19,8 @@ async function orderFixture(run: (s: any) => Promise<void>) {
     BLOB_READ_WRITE_TOKEN: 'vercel_blob_rw_orderSynthetic_synthetic', HSB_BLOB_ACCESS_MODE: 'private',
     HSB_REQUIRE_DURABLE_PERSISTENCE: 'true', STRIPE_PRODUCT_CLASSIC_ID: 'prod_syntheticBook',
     HSB_INITIAL_EXPEDITED_COMMERCIAL_POLICY: JSON.stringify(POLICY_RAW),
-    HSB_INITIAL_EXPEDITED_PROVIDER_QUALIFICATION: JSON.stringify({ ...PROVIDER, accountBinding: sha256('synthetic-client') }) });
+    HSB_INITIAL_EXPEDITED_PROVIDER_QUALIFICATION: JSON.stringify({ ...PROVIDER, accountBinding: sha256('synthetic-client'),
+      stripeAccountBinding: sha256('acct_synthetic') }), STRIPE_SECRET_KEY: 'sk_test_synthetic' });
   try {
     const owner = createIntakeRecord({ mediaAuthorizedAt: new Date().toISOString(), documentAuthorizedAt: null,
       childVoiceAuthorizedAt: null, voiceSource: null });
@@ -53,6 +54,9 @@ async function orderFixture(run: (s: any) => Promise<void>) {
       return Response.json(body, { status });
     },
       shippingBlob: sdk.io, shippingProvenanceTransport: sdk.io, createIntakeStore: () => intake,
+      openShippingStripe: () => ({ retrieveAccount: async () => ({ id: 'acct_synthetic' }),
+        createCheckoutSession: (input: any) => deps.createCheckoutSession(input),
+        retrieveCheckoutSession: (id: string) => deps.retrieveCheckoutSession(id) }),
       createCheckoutSession: async (input: any) => {
         creates.push(input);
         const durable = await getOrderAuthoritative(input.order.id);
@@ -65,13 +69,13 @@ async function orderFixture(run: (s: any) => Promise<void>) {
           assert.ok([...sdk.files.keys()].some(p => p.includes('order-provenance/initial-shipping/')));
         }
         const session = { id: 'cs_synthetic', url: 'https://checkout.stripe.test/synthetic', status: 'open',
-          payment_status: 'unpaid', payment_intent: null, expires_at: input.expeditedParams?.expires_at };
+          payment_status: 'unpaid', payment_intent: null, livemode: false, expires_at: input.expeditedParams?.expires_at };
         sessions.set(session.id, session); return session;
       }, retrieveCheckoutSession: async (id: string) => sessions.get(id),
       uploadOrderPhoto: unexpected, uploadOrderSupportingPhoto: unexpected, uploadOrderVoice: unexpected,
       uploadOrderDocument: unexpected, rollbackOrderMediaUploads: unexpected,
       markRecoveryLeadConverted: async () => null, logError: () => {} };
-    await run({ request, deps, creates, sessions, sdk, owner, orderBlob, quote: q.quote });
+    await run({ request, deps, creates, sessions, sdk, owner, orderBlob, quote: q.quote, send });
   } finally {
     orderBlob.close(); globalThis.fetch = originalFetch;
     for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old);
@@ -128,7 +132,7 @@ test('create boundary rejects context drift inside the final awaited owner read'
   } };
   const authority = await checkout.openInitialShippingCheckout({ intakeId: s.owner.record.intakeId,
     capability: s.owner.capability, quoteId: s.quote.quoteId, bookFormat: order.bookFormat,
-    bookCents: order.priceCents, blob, provenanceTransport: s.sdk.io });
+    bookCents: order.priceCents, blob, provenanceTransport: s.sdk.io, openStripe: s.deps.openShippingStripe } as any);
   await authority.confirm(order); armed = true;
   await assert.rejects(authority.createParams(order, 'prod_syntheticBook', 'https://example.test'));
   assert.equal(reads, 2); assert.equal(s.creates.length, 1);
@@ -208,6 +212,307 @@ test('order HTTP existing URL release rechecks expiry and provenance after retri
     finally { Date.now = clock; }
     assert.equal(s.creates.length, 1);
   });
+}));
+
+const REFRESH = 'shipping_quote_refresh_required';
+const post = async (s: any, edit?: (f: FormData) => void) => {
+  const response = await handleCheckoutOrderPost(s.request(edit), s.deps) as Response;
+  return { status: response.status, body: await response.json() };
+};
+const shippingOrders = (s: any) => [...s.orderBlob.files.values()].map((f: any) => JSON.parse(f.body)).filter((r: any) => r.initialShipping);
+const shippingDraft = (s: any) => JSON.parse(([...s.sdk.files.entries()].find(([p]: any) => p.includes('checkout-shipping-drafts/')) as any)[1].body);
+const withAccount = (s: any, retrieveAccount: () => Promise<any>) => {
+  const open = s.deps.openShippingStripe;
+  s.deps.openShippingStripe = (key: string) => ({ ...open(key), retrieveAccount });
+};
+const patchQualification = (patch: object) => {
+  process.env.HSB_INITIAL_EXPEDITED_PROVIDER_QUALIFICATION = JSON.stringify({
+    ...JSON.parse(process.env.HSB_INITIAL_EXPEDITED_PROVIDER_QUALIFICATION!), ...patch });
+};
+const cutoffOf = (s: any) => s.quote.expiresAtMs - POLICY_RAW.ttl.minimumQuoteRemainingMs;
+
+for (const mode of ['transport-missing', 'key-missing', 'key-live', 'livemode-mismatch', 'live-stripe-with-sandbox-lulu',
+  'account-wrong', 'account-missing', 'account-error', 'key-drift', 'qualification-drift']) {
+  test(`pre-pay Stripe qualification refuses with no lock, marker or create: ${mode}`, () => withLuluEnv(() => orderFixture(async s => {
+    if (mode === 'transport-missing') delete s.deps.openShippingStripe;
+    if (mode === 'key-missing') delete process.env.STRIPE_SECRET_KEY;
+    if (mode === 'key-live') process.env.STRIPE_SECRET_KEY = 'sk_live_synthetic';
+    if (mode === 'livemode-mismatch') patchQualification({ stripeLivemode: true });
+    if (mode === 'live-stripe-with-sandbox-lulu') { patchQualification({ stripeLivemode: true }); process.env.STRIPE_SECRET_KEY = 'sk_live_synthetic'; }
+    if (mode === 'account-wrong') withAccount(s, async () => ({ id: 'acct_other' }));
+    if (mode === 'account-missing') withAccount(s, async () => ({}));
+    if (mode === 'account-error') withAccount(s, async () => { throw new Error('synthetic account outage'); });
+    if (mode === 'key-drift') withAccount(s, async () => { process.env.STRIPE_SECRET_KEY = 'sk_test_rotated'; return { id: 'acct_synthetic' }; });
+    if (mode === 'qualification-drift') withAccount(s, async () => { patchQualification({ stripeAccountBinding: 'e'.repeat(64) }); return { id: 'acct_synthetic' }; });
+    const r = await post(s);
+    assert.notEqual(r.status, 200); assert.notEqual(r.body.code, REFRESH); assert.equal(s.creates.length, 0);
+    assert.equal(shippingOrders(s).length, 0, 'no order means no provisioning marker');
+    assert.equal(shippingDraft(s).state, 'selected'); assert.equal(shippingDraft(s).lock, null);
+  })));
+}
+
+test('Stripe key drift after the provisioning marker never reaches create and stays held', () => withLuluEnv(() => orderFixture(async s => {
+  const replace = s.orderBlob.adapter.replaceIfVersion;
+  s.orderBlob.adapter.replaceIfVersion = async (path: string, body: string, version: string) => {
+    const result = await replace(path, body, version);
+    if (JSON.parse(body).checkoutSessionProvisioning) process.env.STRIPE_SECRET_KEY = 'sk_test_rotated';
+    return result;
+  };
+  assert.notEqual((await post(s)).status, 200); assert.equal(s.creates.length, 0);
+  assert.ok(shippingOrders(s)[0].checkoutSessionProvisioning, 'unknown-outcome evidence is preserved');
+  s.orderBlob.adapter.replaceIfVersion = replace; process.env.STRIPE_SECRET_KEY = 'sk_test_synthetic';
+  assert.notEqual((await post(s)).status, 200); assert.equal(s.creates.length, 0);
+})));
+
+test('Stripe key drift during create prevents URL release and never creates twice', () => withLuluEnv(() => orderFixture(async s => {
+  const create = s.deps.createCheckoutSession;
+  s.deps.createCheckoutSession = async (input: any) => { const r = await create(input); process.env.STRIPE_SECRET_KEY = 'sk_test_rotated'; return r; };
+  const retrieved: string[] = []; const retrieve = s.deps.retrieveCheckoutSession;
+  s.deps.retrieveCheckoutSession = async (id: string) => { retrieved.push(id); return retrieve(id); };
+  const first = await post(s); assert.notEqual(first.status, 200); assert.equal(first.body.redirectTo, undefined);
+  assert.equal(s.creates.length, 1); assert.equal(shippingOrders(s)[0].stripeSessionId, 'cs_synthetic');
+  // A rotated key for another account may not even look at the existing Session.
+  const open = s.deps.openShippingStripe;
+  withAccount(s, async () => ({ id: 'acct_other' }));
+  const wrong = await post(s); assert.notEqual(wrong.status, 200); assert.equal(wrong.body.redirectTo, undefined);
+  assert.deepEqual(retrieved, []); assert.equal(s.creates.length, 1);
+  // The outcome is known and durable, so a rotated key verified for the SAME account recovers that exact Session.
+  s.deps.openShippingStripe = open;
+  const recovered = await post(s); assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+  assert.equal(recovered.body.redirectTo, 'https://checkout.stripe.test/synthetic');
+  assert.ok(retrieved.length > 0 && retrieved.every(id => id === 'cs_synthetic')); assert.equal(s.creates.length, 1);
+})));
+
+test('unknown create outcome stays held even after a verified same-account key rotation', () => withLuluEnv(() => orderFixture(async s => {
+  const create = s.deps.createCheckoutSession;
+  s.deps.createCheckoutSession = async (input: any) => {
+    await create(input); process.env.STRIPE_SECRET_KEY = 'sk_test_rotated'; throw new Error('response lost');
+  };
+  for (let i = 0; i < 2; i++) {
+    const r = await post(s); assert.notEqual(r.status, 200); assert.equal(r.body.redirectTo, undefined);
+    assert.equal(s.creates.length, 1);
+    assert.ok(shippingOrders(s)[0].checkoutSessionProvisioning); assert.ok(!shippingOrders(s)[0].checkoutSessionCandidate);
+  }
+})));
+
+for (const value of [true, undefined]) {
+  test(`created Session livemode ${value} is recorded but never bound or released`, () => withLuluEnv(() => orderFixture(async s => {
+    const create = s.deps.createCheckoutSession;
+    s.deps.createCheckoutSession = async (input: any) => { const session = await create(input); session.livemode = value; return session; };
+    const first = await post(s); assert.notEqual(first.status, 200); assert.equal(first.body.redirectTo, undefined);
+    const order = shippingOrders(s)[0];
+    assert.equal(order.checkoutSessionCandidate.stripeSessionId, 'cs_synthetic'); assert.ok(!order.stripeSessionId);
+    assert.notEqual((await post(s)).status, 200); assert.equal(s.creates.length, 1);
+  })));
+  test(`retrieved Session livemode ${value} is not released, retired or replaced`, () => withLuluEnv(() => orderFixture(async s => {
+    assert.equal((await post(s)).status, 200);
+    s.sessions.get('cs_synthetic').livemode = value;
+    assert.notEqual((await post(s)).status, 200);
+    s.sessions.get('cs_synthetic').status = 'expired';
+    assert.notEqual((await post(s)).status, 200);
+    assert.equal(s.creates.length, 1); assert.equal(shippingOrders(s)[0].stripeSessionId, 'cs_synthetic');
+  })));
+}
+
+test('standard checkout never opens the shipping Stripe transport or needs its configuration', () => withLuluEnv(() => orderFixture(async s => {
+  delete process.env.STRIPE_SECRET_KEY; delete process.env.HSB_INITIAL_EXPEDITED_PROVIDER_QUALIFICATION;
+  s.deps.openShippingStripe = () => { throw new Error('standard must not open shipping Stripe'); };
+  const r = await post(s, f => f.delete('expeditedQuoteId'));
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(s.creates.length, 1);
+})));
+
+for (const [name, offset] of [['before', -60_000], ['one millisecond before', -1]] as const) {
+  test(`server accepts an unlocked submission ${name} the cutoff`, () => withLuluEnv(() => orderFixture(async s => {
+    const clock = Date.now; const at = cutoffOf(s) + offset;
+    try { Date.now = () => at; const r = await post(s); assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(s.creates.length, 1); }
+    finally { Date.now = clock; }
+  })));
+}
+
+for (const mode of ['at', 'after', 'after-expiry', 'at-during-account-read', 'during-account-read']) {
+  test(`late unlocked submission asks for a refresh and the same attempt can then buy: ${mode}`, () => withLuluEnv(() => orderFixture(async s => {
+    const clock = Date.now; const open = s.deps.openShippingStripe;
+    const at = mode === 'after-expiry' ? s.quote.expiresAtMs + 1 : cutoffOf(s) + (mode.startsWith('at') ? 0 : 1);
+    try {
+      if (mode.endsWith('during-account-read')) withAccount(s, async () => { Date.now = () => at; return { id: 'acct_synthetic' }; });
+      else Date.now = () => at;
+      const late = await post(s);
+      assert.equal(late.status, 409); assert.equal(late.body.code, REFRESH);
+      assert.match(late.body.error, /new shipping quote/i); assert.doesNotMatch(late.body.error, /do not pay again|no charge/i);
+      assert.equal(s.creates.length, 0); assert.equal(shippingOrders(s).length, 0); assert.equal(shippingDraft(s).lock, null);
+      assert.equal(shippingDraft(s).quote, null, 'the late quote is durably unlockable, not merely observed unlocked');
+    } finally { Date.now = clock; s.deps.openShippingStripe = open; }
+    const fresh = await (await s.send('quote')).json(); assert.notEqual(fresh.quote.quoteId, s.quote.quoteId);
+    assert.equal((await s.send('select', { quoteId: fresh.quote.quoteId })).status, 200);
+    const bought = await post(s, f => f.set('expeditedQuoteId', fresh.quote.quoteId));
+    assert.equal(bought.status, 200, JSON.stringify(bought.body)); assert.equal(s.creates.length, 1);
+  })));
+}
+
+for (const mode of ['locked', 'unknown-create', 'earlier-order', 'store-unknown']) {
+  test(`late submission keeps reconciliation when an earlier payable attempt is not excluded: ${mode}`, () => withLuluEnv(() => orderFixture(async s => {
+    const clock = Date.now;
+    if (mode === 'locked') {
+      const store = s.deps.createIntakeStore(); const cas = store.compareAndSwap;
+      store.compareAndSwap = async (id: string, etag: string, record: any) => {
+        if (record.finalizedOrderId) throw new Error('synthetic ack failure');
+        return cas(id, etag, record);
+      };
+      assert.notEqual((await post(s)).status, 200); store.compareAndSwap = cas;
+      assert.ok(shippingDraft(s).lock);
+    }
+    if (mode === 'unknown-create') {
+      const create = s.deps.createCheckoutSession;
+      s.deps.createCheckoutSession = async (input: any) => { await create(input); throw new Error('response lost'); };
+      assert.notEqual((await post(s)).status, 200);
+    }
+    if (mode === 'earlier-order') {
+      const earlier = await post(s, f => { for (const k of ['expeditedQuoteId', 'checkoutIntake', 'checkoutIntakeCapability']) f.delete(k); });
+      assert.equal(earlier.status, 200, JSON.stringify(earlier.body)); assert.equal(shippingDraft(s).lock, null);
+    }
+    if (mode === 'store-unknown') {
+      s.orderBlob.adapter.readVersioned = async () => { throw new Error('synthetic unknown'); };
+      s.orderBlob.adapter.createIfAbsent = async () => { throw new Error('synthetic unknown'); };
+    }
+    const before = s.creates.length;
+    try {
+      const at = cutoffOf(s) + 1; Date.now = () => at;
+      const late = await post(s);
+      assert.notEqual(late.status, 200); assert.notEqual(late.body.code, REFRESH);
+      assert.match(late.body.error, /do not pay again/i); assert.equal(s.creates.length, before);
+    } finally { Date.now = clock; }
+  })));
+}
+
+const requote = async (s: any) => {
+  const q = await (await s.send('quote')).json(); assert.ok(q.quote, JSON.stringify(q));
+  assert.equal((await s.send('select', { quoteId: q.quote.quoteId })).status, 200);
+  return q.quote;
+};
+
+test('a second late quote on the same clean attempt can be refreshed again and then bought', () => withLuluEnv(() => orderFixture(async s => {
+  const clock = Date.now; let quote = s.quote;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const at = quote.expiresAtMs - POLICY_RAW.ttl.minimumQuoteRemainingMs; Date.now = () => at;
+      const late = await post(s, f => f.set('expeditedQuoteId', quote.quoteId));
+      assert.equal(late.status, 409); assert.equal(late.body.code, REFRESH); assert.equal(s.creates.length, 0);
+    } finally { Date.now = clock; }
+    quote = await requote(s);
+  }
+  const bought = await post(s, f => f.set('expeditedQuoteId', quote.quoteId));
+  assert.equal(bought.status, 200, JSON.stringify(bought.body)); assert.equal(s.creates.length, 1);
+})));
+
+for (const phase of ['before-claim', 'after-claim']) {
+  test(`an admitted request parked ${phase} cannot create after a concurrent refresh, even on a slow clock`, () => withLuluEnv(() => orderFixture(async s => {
+    const clock = Date.now; const adapter = s.orderBlob.adapter;
+    const method = phase === 'before-claim' ? 'readVersioned' : 'createIfAbsent';
+    const target = phase === 'before-claim' ? 'checkout-intent-claims/' : 'checkout-attempt-index/';
+    const original = adapter[method]; let parked = false;
+    let entered!: () => void; let release!: () => void;
+    const arrived = new Promise<void>(r => { entered = r; }); const gate = new Promise<void>(r => { release = r; });
+    adapter[method] = async (path: string, ...rest: any[]) => {
+      if (!parked && path.includes(target)) { parked = true; entered(); await gate; }
+      return original(path, ...rest);
+    };
+    const admitted = post(s);
+    try {
+      await Promise.race([arrived, admitted]); assert.equal(parked, true);
+      const at = cutoffOf(s); Date.now = () => at;
+      const late = await post(s); assert.equal(late.status, 409); assert.equal(late.body.code, REFRESH);
+      // From here the parked request sees a clock before the cutoff: only the durable draft change can stop it.
+      Date.now = clock;
+      const quote = await requote(s);
+      const refreshed = await post(s, f => f.set('expeditedQuoteId', quote.quoteId));
+      if (phase === 'before-claim') assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+      else {
+        // The parked request already owns this attempt's order id. Fail closed; never a second purchase.
+        assert.notEqual(refreshed.status, 200); assert.notEqual(refreshed.body.code, REFRESH);
+        assert.match(refreshed.body.error, /do not pay again/i);
+      }
+    } finally { Date.now = clock; release(); }
+    const old = await admitted; assert.notEqual(old.status, 200); assert.equal(old.body.redirectTo, undefined);
+    assert.equal(s.creates.length, phase === 'before-claim' ? 1 : 0);
+    assert.equal(shippingOrders(s).length, phase === 'before-claim' ? 1 : 0);
+  })));
+}
+
+for (const mode of ['concurrent-lock', 'unknown-write']) {
+  test(`late submission stays ambiguous when the stale quote cannot be durably cleared: ${mode}`, () => withLuluEnv(() => orderFixture(async s => {
+    const clock = Date.now; const put = s.sdk.io.put; let reached = false;
+    s.sdk.io.put = async (path: string, body: string, options: any) => {
+      if (path.includes('checkout-shipping-drafts/') && JSON.parse(body).state === 'editing') {
+        reached = true;
+        if (mode === 'unknown-write') throw new Error('synthetic unknown');
+        const d = JSON.parse(s.sdk.files.get(path).body);
+        s.sdk.files.set(path, { etag: 'concurrent', body: JSON.stringify({ ...d, state: 'locked', lock: {
+          canonicalOrderId: 'ord_' + 'e'.repeat(16), checkoutIntentFingerprint: 'a'.repeat(64), quoteId: d.selectedQuoteId,
+          binding: d.quote.binding, lockedRevision: d.revision } }) });
+      }
+      return put(path, body, options);
+    };
+    try {
+      const at = cutoffOf(s); Date.now = () => at;
+      const late = await post(s); assert.equal(reached, true);
+      assert.notEqual(late.status, 200); assert.notEqual(late.body.code, REFRESH);
+      assert.match(late.body.error, /do not pay again/i); assert.equal(s.creates.length, 0);
+      assert.equal(Boolean(shippingDraft(s).lock), mode === 'concurrent-lock');
+    } finally { Date.now = clock; }
+  })));
+}
+
+test('reaching the exact cutoff after the semantic claim reconciles, and so does the later retry', () => withLuluEnv(() => orderFixture(async s => {
+  const clock = Date.now; const create = s.orderBlob.adapter.createIfAbsent; const at = cutoffOf(s);
+  s.orderBlob.adapter.createIfAbsent = async (path: string, body: string) => {
+    const result = await create(path, body);
+    if (path.includes('checkout-attempt-index/')) Date.now = () => at;
+    return result;
+  };
+  try {
+    for (let i = 0; i < 2; i++) {
+      const r = await post(s); assert.equal(Date.now(), at);
+      assert.notEqual(r.status, 200); assert.notEqual(r.body.code, REFRESH); assert.match(r.body.error, /do not pay again/i);
+      assert.equal(s.creates.length, 0); assert.equal(shippingOrders(s).length, 0); assert.equal(shippingDraft(s).lock, null);
+    }
+  } finally { Date.now = clock; }
+})));
+
+test('reaching the exact cutoff after the lock refuses before any provisioning marker or create', () => withLuluEnv(() => orderFixture(async s => {
+  const clock = Date.now; const put = s.sdk.io.put; const at = cutoffOf(s);
+  s.sdk.io.put = async (path: string, body: string, options: any) => {
+    const result = await put(path, body, options);
+    if (path.includes('checkout-shipping-drafts/') && JSON.parse(body).lock) Date.now = () => at;
+    return result;
+  };
+  try {
+    const r = await post(s); assert.equal(Date.now(), at);
+    assert.notEqual(r.status, 200); assert.notEqual(r.body.code, REFRESH); assert.equal(s.creates.length, 0);
+    assert.ok(shippingDraft(s).lock); assert.equal(shippingOrders(s).length, 1);
+    assert.equal(shippingOrders(s)[0].checkoutSessionProvisioning ?? null, null);
+  } finally { Date.now = clock; }
+})));
+
+test('an existing Session stays reusable after the cutoff but not after its own expiry', () => withLuluEnv(() => orderFixture(async s => {
+  const first = await post(s); assert.equal(first.status, 200);
+  const clock = Date.now;
+  try {
+    const at = cutoffOf(s) + 60_000; Date.now = () => at;
+    assert.deepEqual(await post(s), first);
+    const expired = s.sessions.get('cs_synthetic').expires_at * 1000; Date.now = () => expired;
+    const late = await post(s); assert.notEqual(late.status, 200); assert.notEqual(late.body.code, REFRESH);
+    assert.equal(s.creates.length, 1);
+  } finally { Date.now = clock; }
+})));
+
+test('shipping route projects the authoritative cutoff, or null when policy cannot establish one', () => withLuluEnv(async () => {
+  const valid = JSON.stringify(POLICY_RAW);
+  for (const policy of [valid, '', '{', JSON.stringify({ ...POLICY_RAW, ttl: { sessionTtlMs: 1, minimumQuoteRemainingMs: 1 } })]) {
+    const s = await fixture(); s.env.HSB_INITIAL_EXPEDITED_COMMERCIAL_POLICY = policy;
+    assert.equal((await s.send('put_contact', { contact, bookFormat: 'classic' })).status, 200);
+    const q = await (await s.send('quote')).json();
+    assert.equal(q.quote.submitByMs, policy === valid ? q.quote.expiresAtMs - POLICY_RAW.ttl.minimumQuoteRemainingMs : null);
+  }
 }));
 
 test('order HTTP unselected standard has no shipping fields or parameter override', () => withLuluEnv(() => orderFixture(async s => {

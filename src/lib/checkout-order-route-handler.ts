@@ -115,6 +115,8 @@ export interface CheckoutOrderRouteDeps<TResponse> {
   /** SDK transport seam only; admission and private ownership are not injectable. */
   shippingBlob?: import('./checkout-intake.ts').IntakeStoreIo;
   shippingProvenanceTransport?: import('./orders.ts').InitialShippingProvenanceTransport;
+  /** Key-bound Stripe SDK transport for expedited only. Absent means expedited is refused. */
+  openShippingStripe?: import('./initial-shipping-stripe.ts').OpenShippingStripe;
   /** Build the route's response object. Wired to NextResponse.json. */
   json(body: Record<string, unknown>, httpStatus: number): TResponse;
   /** The provider adapters. Wired to the Stripe SDK in the route. */
@@ -196,6 +198,36 @@ function attemptSafeError(error: unknown): string {
 }
 
 import { openInitialShippingCheckout, initialSettlement } from './initial-shipping-checkout.ts';
+import { InitialShippingError } from './initial-shipping-contract.ts';
+import { SHIPPING_REFRESH_CODE, SHIPPING_REFRESH_MESSAGE, SHIPPING_REFRESH_STATUS } from './initial-shipping-refresh.ts';
+import { getOrderAuthoritative, requiresDurablePersistence, resolveCheckoutOrderIdForAttempt } from './orders.ts';
+
+/**
+ * May this late expedited submission be answered with "refresh the quote"?
+ *
+ * The refusal code proves the stale quote was durably cleared while unlocked, so
+ * no request holding it, however early it was admitted, can lock, persist or
+ * create any more. This adds the attempt itself. An existing index entry means
+ * an earlier request already passed the semantic claim, and an existing order
+ * may be payable; either keeps reconciliation. Nothing is written here, so a
+ * repeated late quote can be refreshed again.
+ *
+ * These two reads are point-in-time. A request of this same attempt that has
+ * claimed but not yet indexed is not visible, and the refreshed submission is
+ * then refused by order-id ownership. That costs the buyer a reconciliation, not
+ * a second purchase: the attempt index and the order-id owner are both
+ * create-only, so one attempt can only ever reach one order and one intent.
+ * Any doubt is a "no".
+ */
+async function shippingRefreshIsProvablySafe(error: unknown, checkoutAttemptId: string, proposedOrderId: string): Promise<boolean> {
+  if (!(error instanceof InitialShippingError) || error.code !== 'submit_cutoff_passed' || !requiresDurablePersistence()) return false;
+  try {
+    if (await resolveCheckoutOrderIdForAttempt(checkoutAttemptId) !== null) return false;
+    return !(await getOrderAuthoritative(proposedOrderId));
+  } catch {
+    return false;
+  }
+}
 
 export async function handleCheckoutOrderPost<TResponse>(
   request: Request,
@@ -667,10 +699,22 @@ export async function handleCheckoutOrderPost<TResponse>(
         }, 409);
       }
     }
+    let shippingRefreshRequired = false;
     const shippingAuthority = directRequest.kind === 'direct' && directRequest.request.expeditedQuoteId
       ? await openInitialShippingCheckout({ intakeId: directRequest.request.intakeId,
         capability: directRequest.request.capability, quoteId: directRequest.request.expeditedQuoteId,
-        bookFormat: draftOrder.bookFormat, bookCents: draftOrder.priceCents, blob: deps.shippingBlob, provenanceTransport: deps.shippingProvenanceTransport }) : undefined;
+        bookFormat: draftOrder.bookFormat, bookCents: draftOrder.priceCents, blob: deps.shippingBlob, provenanceTransport: deps.shippingProvenanceTransport,
+        openStripe: deps.openShippingStripe }).catch(async (error: unknown) => {
+        if (!await shippingRefreshIsProvablySafe(error, checkoutAttemptId, draftOrder.id)) throw error;
+        shippingRefreshRequired = true;
+        return undefined;
+      }) : undefined;
+    if (shippingRefreshRequired) {
+      // Deliberately not the attempt-ambiguous wrapper: this is the one refusal
+      // for which an earlier payable attempt has been excluded. It makes no
+      // claim about charges and retries nothing.
+      return deps.json({ error: SHIPPING_REFRESH_MESSAGE, code: SHIPPING_REFRESH_CODE }, SHIPPING_REFRESH_STATUS);
+    }
     if (shippingAuthority) {
       draftOrder.initialShipping = shippingAuthority.metadata;
       // Immutable accepted quote time: exact pre-provider retries must reproduce
@@ -740,6 +784,11 @@ export async function handleCheckoutOrderPost<TResponse>(
       bindCheckoutSession: (orderId, stripeSessionId, checkout) =>
         bindOrderCheckoutSession(orderId, stripeSessionId, checkout),
       logError,
+      // Expedited Sessions go only through the client whose account was qualified.
+      ...(shippingAuthority ? {
+        createCheckoutSession: shippingAuthority.createCheckoutSession,
+        retrieveCheckoutSession: shippingAuthority.retrieveCheckoutSession,
+      } : {}),
     };
 
     // One shared losing-lease recovery boundary, before either transport can

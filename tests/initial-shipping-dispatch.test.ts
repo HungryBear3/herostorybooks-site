@@ -24,7 +24,9 @@ const { PROVIDER, POLICY_RAW, CONTACT, FP, ORDER, fakePrivateSdk, fakeLuluFetch,
 const { padPageSet } = await import('./support/full-page-set.ts');
 const pdf = Buffer.from('%PDF-1.4\nsynthetic immutable bytes\n%%EOF');
 const md5 = createHash('md5').update(pdf).digest('hex');
-const artifact = (name: string) => `https://syntheticorders.public.blob.vercel-storage.com/orders/${ORDER}/${name}.pdf`;
+// Real producer paths: versioned proof/interior directories and the flat child-slug cover.
+const PRODUCER_PATHS: Record<string, string> = { proof: 'proofs/proof-v1', interior: 'interiors/proof-v1', cover: 'synthetic-child-cover' };
+const artifact = (name: string) => `https://syntheticorders.public.blob.vercel-storage.com/orders/${ORDER}/${PRODUCER_PATHS[name] ?? name}.pdf`;
 async function journey(run: (j: any) => Promise<void>) {
   const env = { ...process.env }; const orders = syntheticOrderBlob(); files = orders.files; sdk = fakePrivateSdk();
   const privateGet = sdk.io.get;
@@ -247,5 +249,54 @@ test('lost canonical job-binding write preserves attempt fence and cannot resubm
   };
   assert.equal((await j.approve()).ok, false); await j.approve(); assert.equal(j.posts.length, 1);
   assert.ok((await j.read()).printSubmissionAttemptedAt); assert.ok(!(await j.read()).printJobId);
+}));
+test('real producer version, proof path and default cover uploader reach the print POST', () => journey(async j => {
+  const { newProofVersion, proofArtifactPath } = await import('../src/lib/fulfillment.ts');
+  const base = `https://syntheticorders.public.blob.vercel-storage.com/orders/${ORDER}/`;
+  const version = newProofVersion();
+  const proofUrl = base + proofArtifactPath(version); const interiorUrl = `${base}interiors/${version}.pdf`;
+  j.edit({ proofVersion: version, proofReviewedVersion: version, printInteriorProofVersion: version,
+    storyArtifactUrl: proofUrl, printInteriorArtifactUrl: interiorUrl, printCoverArtifactUrl: null, printCoverMd5: null });
+  const put = j.sdk.io.put;
+  j.sdk.io.put = async (path: string, body: any, options: any) => path.startsWith('orders/') && path.endsWith('.pdf')
+    ? { pathname: path, url: 'https://syntheticorders.public.blob.vercel-storage.com/' + path } : put(path, body, options);
+  const result = await j.approve({ calculateCoverDimensions: async () => ({ widthPt: 1200, heightPt: 600 }), buildPrintCoverPdf: () => pdf });
+  assert.equal(result.ok, true, (await j.read())?.fulfillmentLastError);
+  assert.deepEqual(j.reads, [interiorUrl, proofUrl]); assert.equal(j.posts.length, 1);
+  assert.equal(j.posts[0].line_items[0].interior.source_url, interiorUrl);
+  assert.equal(j.posts[0].line_items[0].cover.source_url, base + 'synthetic-child-cover.pdf');
+}));
+for (const [name, field, path] of [
+  ['flat proof', 'storyArtifactUrl', 'proof.pdf'],
+  ['flat interior', 'printInteriorArtifactUrl', 'interior.pdf'],
+  ['other proof version', 'storyArtifactUrl', 'proofs/proof-v2.pdf'],
+  ['other interior version', 'printInteriorArtifactUrl', 'interiors/proof-v2.pdf'],
+  ['interior used as proof', 'storyArtifactUrl', 'interiors/proof-v1.pdf'],
+  ['proof used as interior', 'printInteriorArtifactUrl', 'proofs/proof-v1.pdf'],
+  ['proof used as cover', 'printCoverArtifactUrl', 'proofs/proof-v1.pdf'],
+  ['nested cover', 'printCoverArtifactUrl', 'covers/synthetic-child-cover.pdf'],
+  ['deeper nesting', 'storyArtifactUrl', 'proofs/extra/proof-v1.pdf'],
+  ['dot traversal', 'storyArtifactUrl', 'interiors/../proofs/proof-v1.pdf'],
+  ['encoded slash', 'storyArtifactUrl', 'proofs%2Fproof-v1.pdf'],
+  ['encoded traversal', 'storyArtifactUrl', 'proofs/%2e%2e/proofs/proof-v1.pdf'],
+  ['query', 'storyArtifactUrl', 'proofs/proof-v1.pdf?x=1'],
+] as const) test(`producer path refusal: ${name}`, () => journey(async j => {
+  const bad = `https://syntheticorders.public.blob.vercel-storage.com/orders/${ORDER}/${path}`;
+  j.edit({ [field]: bad });
+  assert.equal((await j.approve()).ok, false); assert.equal(j.posts.length, 0);
+  // Roles are read in the order interior, cover, proof. A swapped URL may equal another role's legitimate
+  // artifact, so assert exactly the reads completed before the refused role rather than URL absence.
+  const readsBeforeRefusal = { printInteriorArtifactUrl: [], printCoverArtifactUrl: [artifact('interior')],
+    storyArtifactUrl: [artifact('interior'), artifact('cover')] }[field];
+  assert.deepEqual(j.reads, readsBeforeRefusal);
+  const o = await j.read(); assert.match(o.fulfillmentLastError, /dispatch_artifact_drift/); assert.ok(!o.printSubmissionAttemptedAt);
+}));
+for (const mode of ['other-order', 'namespaced', 'unsafe-version']) test(`producer path refusal: ${mode}`, () => journey(async j => {
+  if (mode === 'other-order') j.edit({ storyArtifactUrl: artifact('proof').replace(ORDER, 'ord_' + 'b'.repeat(16)) });
+  if (mode === 'namespaced') j.edit({ storyArtifactUrl: artifact('proof').replace('/orders/', '/preview/orders/') });
+  if (mode === 'unsafe-version') j.edit({ proofVersion: 'a/b', proofReviewedVersion: 'a/b', printInteriorProofVersion: 'a/b',
+    storyArtifactUrl: artifact('proofs/a/b'), printInteriorArtifactUrl: artifact('interiors/a/b') });
+  assert.equal((await j.approve()).ok, false); assert.equal(j.posts.length, 0);
+  assert.match((await j.read()).fulfillmentLastError, /dispatch_artifact_drift/);
 }));
 test.after(() => { globalThis.fetch = originalFetch; });

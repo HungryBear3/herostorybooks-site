@@ -51,6 +51,8 @@ import {
 
 export interface ProviderCheckoutSession {
   expires_at?: number;
+  /** Provider-reported mode; required to match the qualification for expedited shipping. */
+  livemode?: boolean;
   id: string;
   url: string | null;
   status: 'open' | 'complete' | 'expired' | null;
@@ -488,6 +490,15 @@ export async function provisionCheckoutSession(
     }
 
     // ── What did the provider actually say? ───────────────────────────────
+    // Expedited only: a Session from the wrong mode may not be bound, retired or
+    // released. A created one is already recorded as the candidate, so the
+    // evidence survives and no later request can mint a replacement for it.
+    if (deps.shippingAuthority && (typeof session.livemode !== 'boolean'
+      || session.livemode !== deps.shippingAuthority.stripeLivemode)) {
+      log(`[checkout] Session ${session.id} for ${orderId} does not match the qualified Stripe mode`);
+      return refused(409, 'checkout_shipping_session_mode_mismatch', CHECKOUT_RECONCILIATION_SUPPORT, 'may_be_charged');
+    }
+
     if (session.status === 'complete') {
       // Money may already have moved. Never retire, never replace, never deny.
       log(`[checkout] Session ${session.id} for ${orderId} is complete; refusing to replace it`);

@@ -104,16 +104,25 @@ function artifactIdentity(order: OrderRecord): string {
     order.checkoutIntake, order.checkoutIntentFingerprint, order.stripeSessionId, order.stripePaymentIntentId]);
 }
 
-async function artifactDigest(order: OrderRecord, value: string | null | undefined, md5: string | null | undefined,
+type ArtifactRole = 'interior' | 'cover' | 'proof';
+/** The one path fulfillment.ts publishes for each role, relative to the order directory. */
+function producerArtifactPath(order: OrderRecord, role: ArtifactRole): string {
+  if (role === 'cover') return `${order.childName.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 40)}-cover.pdf`;
+  const version = role === 'proof' ? order.proofVersion : order.printInteriorProofVersion;
+  if (typeof version !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(version)) throw new Error();
+  return `${role === 'proof' ? 'proofs' : 'interiors'}/${version}.pdf`;
+}
+
+async function artifactDigest(order: OrderRecord, role: ArtifactRole, value: string | null | undefined, md5: string | null | undefined,
   token: string, namespace: string, generated?: Buffer): Promise<string> {
   let url: URL;
   try {
     const { storeId } = parseBlobToken(token, 'dispatch');
     url = new URL(value!);
     const prefix = '/' + applyBlobNamespace(`orders/${order.id}/`, namespace);
-    const leaf = url.pathname.slice(prefix.length);
+    const expectedPath = prefix + producerArtifactPath(order, role);
     if (url.origin !== `https://${storeId.toLowerCase()}.public.blob.vercel-storage.com` || url.username || url.password ||
-      url.search || url.hash || !url.pathname.startsWith(prefix) || !/^[a-zA-Z0-9._-]+\.pdf$/.test(leaf) ||
+      url.search || url.hash || url.pathname !== expectedPath ||
       url.href !== value || (md5 != null && !/^[a-f0-9]{32}$/.test(md5))) throw new Error();
   } catch { return hold('dispatch_artifact_drift'); }
   const hash = createHash('sha256'); const legacy = createHash('md5'); let size = 0; let signature = Buffer.alloc(0);
@@ -207,9 +216,9 @@ export async function prepareProductionDispatch(order: OrderRecord, generatedCov
       order.proofVersion !== order.proofReviewedVersion) hold('dispatch_artifact_drift');
     const token = process.env.BLOB_READ_WRITE_TOKEN!;
     const artifact: FinalArtifactFacts = { interiorPageCount: order.printInteriorPageCount, podPackageId: product.podPackageId, layoutVersion: product.layoutVersion,
-      interiorSha256: await artifactDigest(order, order.printInteriorArtifactUrl, order.printInteriorMd5, token, namespace),
-      coverSha256: await artifactDigest(order, order.printCoverArtifactUrl, order.printCoverMd5, token, namespace, generatedCover),
-      proofSha256: await artifactDigest(order, order.storyArtifactUrl, null, token, namespace) };
+      interiorSha256: await artifactDigest(order, 'interior', order.printInteriorArtifactUrl, order.printInteriorMd5, token, namespace),
+      coverSha256: await artifactDigest(order, 'cover', order.printCoverArtifactUrl, order.printCoverMd5, token, namespace, generatedCover),
+      proofSha256: await artifactDigest(order, 'proof', order.storyArtifactUrl, null, token, namespace) };
     // Resolve authentication before the canonical attempt fence, never await it after the fence.
     const transport = await prepareExpeditedPrintTransport(provider!);
     const result = await preflightExpeditedDispatch({ order, artifact, draftStore: access.store, intakeId: intakeId!, provider, now: Date.now,
