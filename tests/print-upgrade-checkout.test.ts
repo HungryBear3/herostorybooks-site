@@ -11,6 +11,7 @@
  * - Settlement never starts fulfillment and never submits a print job.
  */
 import assert from 'node:assert/strict';
+import { recordPrintUpgradePaymentResult } from '../src/lib/print-upgrades.ts';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -362,6 +363,30 @@ test('open: a stale recent commit never releases a URL or retries the provider a
       }
     }
   }
+}));
+
+const legacyPayment = {stripeSessionId: LATE_LEGACY_SESSION, targetFormat: 'premium', amountCents: 4500, paymentIntentId: 'pi_legacy_other'} as const;
+
+test('legacy settlement rereads a newer remote checkout before refusing a payment', withLocalStore(async () => {
+  await quotedOffer();
+  await commitFromAnotherInstance(() => ({ printUpgradeStatus: 'checkout_open', printUpgradeStripeSessionId: LATE_LEGACY_SESSION,
+    printUpgradeTargetFormat: 'premium', printUpgradeAmountCents: 4500 }));
+  assert.equal((await recordPrintUpgradePaymentResult(ORDER_ID, legacyPayment))?.outcome, 'paid');
+  assert.equal((await recordPrintUpgradePaymentResult(ORDER_ID, legacyPayment))?.outcome, 'replay');
+}));
+
+test('an already open at-cost upgrade cannot settle again after a legacy payment', withLocalStore(async () => {
+  const {token, premium} = await quotedOffer();
+  await openPrintUpgradeCheckout(ORDER_ID, {token, quoteId: premium.quoteId}, {createCheckoutSession: fakeStripe([]), baseUrl: BASE_URL, now: NOW});
+  assert.equal((await landLegacyCheckout()).printUpgradeLock?.status, 'open');
+  const first = await recordPrintUpgradePaymentResult(ORDER_ID, legacyPayment);
+  assert.equal(first?.outcome, 'paid');
+  const session = paidSession({metadata: {kind: PRINT_UPGRADE_STRIPE_KIND, orderId: ORDER_ID, targetFormat: 'premium', quoteId: premium.quoteId}});
+  for (let i=0; i<2; i++) assert.deepEqual(await settlePrintUpgradeAtCostSession(session, {now: NOW}), {outcome:'conflict_recorded', reason:'print_upgrade_already_paid'});
+  const stored = (await getOrder(ORDER_ID))!;
+  assert.equal(stored.printUpgradeStripeSessionId, LATE_LEGACY_SESSION);
+  assert.equal(stored.printCopyPurchases?.length ?? 0, 0);
+  assert.equal(stored.auditEvents?.filter(e=>e.type==='print_upgrade_settlement_conflict').length, 1);
 }));
 
 for (const event of ['paid', 'expired'] as const) {

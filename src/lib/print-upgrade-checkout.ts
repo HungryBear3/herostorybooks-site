@@ -16,12 +16,7 @@
  * print-upgrades.ts is not consulted anywhere here.
  */
 import {
-  ORDER_TRANSACTION_MAX_ATTEMPTS,
-  OrderVersionConflictError,
-  commitOrderConditional,
-  readOrderVersioned,
   type OrderRecord,
-  type OrderTransactionOutcome,
   type PrintCopyPurchaseV1,
   type PrintUpgradeLockV1,
   type PrintUpgradeOfferV1,
@@ -38,7 +33,7 @@ import {
 } from './print-upgrade-offer.ts';
 import { isPrintUpgradeLockLive } from './print-upgrade-lock.ts';
 import { isQuoteLive } from './print-upgrade-quote.ts';
-import { recordPrintUpgradeSettlementConflict } from './print-upgrades.ts';
+import { hasSettledPrintUpgrade, recordPrintUpgradeSettlementConflict, withAuthoritativeAborts } from './print-upgrades.ts';
 
 export const PRINT_UPGRADE_STRIPE_KIND = 'print_upgrade_at_cost';
 /** Stripe allows 30 minutes to 24 hours. */
@@ -186,35 +181,7 @@ type ClaimOutcome =
   | { kind: 'proceed'; lock: PrintUpgradeLockV1; quote: PrintUpgradeQuoteV1; order: OrderRecord }
   | { kind: 'done'; result: OpenPrintUpgradeCheckoutResult };
 
-/**
- * Guarded transaction whose ABORTS are always decided on an authoritative read.
- *
- * `withOrderTransaction` may serve its first attempt from this process's
- * recent-commit cache. That is safe for a commit, because the store's CAS
- * rejects a superseded version, but an abort never reaches the CAS: a stale
- * entry could release a URL or authorize a provider retry after another
- * instance changed the order. So a first-attempt abort is discarded and the
- * whole decision is recomputed from the store. Aborts still write nothing.
- */
-async function withAuthoritativeAborts<T>(
-  orderId: string,
-  decide: (order: OrderRecord) => OrderTransactionOutcome<T>,
-  opts: { notFound: () => T },
-): Promise<T> {
-  for (let attempt = 1; attempt <= ORDER_TRANSACTION_MAX_ATTEMPTS; attempt += 1) {
-    const mayBeCached = attempt === 1;
-    const current = await readOrderVersioned(orderId, { preferRecentCommit: mayBeCached });
-    if (!current) return opts.notFound();
-    const outcome = decide(current.order);
-    if ('abort' in outcome) {
-      if (mayBeCached) continue;
-      return outcome.abort;
-    }
-    const committed = await commitOrderConditional(outcome.commit, current.version);
-    if (committed.ok) return outcome.result;
-  }
-  throw new OrderVersionConflictError(orderId, ORDER_TRANSACTION_MAX_ATTEMPTS);
-}
+
 
 /** Does this lock carry exactly the terms of this offer and this quote? */
 function lockMatchesQuote(orderId: string, lock: PrintUpgradeLockV1, offer: PrintUpgradeOfferV1, quote: PrintUpgradeQuoteV1): boolean {
@@ -574,6 +541,9 @@ function settlementMismatch(
   if (current.refundedAt || current.stripeRefundId || current.refundClaimId) return { reason: 'order_refunded' };
   if (lock.purchaseKind === 'upgrade' && current.bookFormat !== 'digital') return { reason: 'not_digital_order' };
   if (lock.purchaseKind === 'upgrade' && current.printJobId) return { reason: 'print_job_exists' };
+  if (lock.purchaseKind === 'upgrade' && (current.printUpgradeStatus === 'paid' || hasSettledPrintUpgrade(current))) {
+    return { reason: 'print_upgrade_already_paid' };
+  }
   const quote = (current.printUpgradeQuotes ?? []).find((q) => q.quoteId === quoteId && q.offerId === lock.offerId) ?? null;
   if (!quote) return { reason: 'quote_missing' };
   if (quote.totalCents !== lock.totalCents || quote.targetFormat !== lock.targetFormat) return { reason: 'quote_lock_mismatch' };

@@ -1,12 +1,46 @@
 import {
   getBookFormatMeta,
   isPrintFormat,
+  ORDER_TRANSACTION_MAX_ATTEMPTS,
+  OrderVersionConflictError,
+  commitOrderConditional,
+  readOrderVersioned,
+  type OrderTransactionOutcome,
   withOrderTransaction,
   type BookFormat,
   type OrderRecord,
   type ShippingAddress,
 } from './orders.ts';
 
+/**
+ * Guarded transaction whose ABORTS are always decided on an authoritative read.
+ *
+ * `withOrderTransaction` may serve its first attempt from this process's
+ * recent-commit cache. That is safe for a commit, because the store's CAS
+ * rejects a superseded version, but an abort never reaches the CAS: a stale
+ * entry could release a URL or authorize a provider retry after another
+ * instance changed the order. So a first-attempt abort is discarded and the
+ * whole decision is recomputed from the store. Aborts still write nothing.
+ */
+export async function withAuthoritativeAborts<T>(
+  orderId: string,
+  decide: (order: OrderRecord) => OrderTransactionOutcome<T>,
+  opts: { notFound: () => T },
+): Promise<T> {
+  for (let attempt = 1; attempt <= ORDER_TRANSACTION_MAX_ATTEMPTS; attempt += 1) {
+    const mayBeCached = attempt === 1;
+    const current = await readOrderVersioned(orderId, { preferRecentCommit: mayBeCached });
+    if (!current) return opts.notFound();
+    const outcome = decide(current.order);
+    if ('abort' in outcome) {
+      if (mayBeCached) continue;
+      return outcome.abort;
+    }
+    const committed = await commitOrderConditional(outcome.commit, current.version);
+    if (committed.ok) return outcome.result;
+  }
+  throw new OrderVersionConflictError(orderId, ORDER_TRANSACTION_MAX_ATTEMPTS);
+}
 export type PrintUpgradeProvider = 'rpi' | 'lulu' | string;
 
 export type CalculatePrintUpgradeResult =
@@ -265,7 +299,7 @@ export async function recordPrintUpgradePaymentResult(
   const printProvider = input.printProvider ?? 'rpi';
   const refuse = (reason: string) => ({ abort: { outcome: 'refused' as const, reason } });
 
-  return withOrderTransaction<RecordPrintUpgradePaymentResult | null>(
+  return withAuthoritativeAborts<RecordPrintUpgradePaymentResult | null>(
     orderId,
     (current) => {
       const prior = settledSessionState(current, {
