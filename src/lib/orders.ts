@@ -615,6 +615,23 @@ export interface PageArtifact {
  */
 export type FulfillmentMode = 'auto' | 'manual_hold';
 
+/**
+ * Internal evidence that the print provider returned a job id for one exact
+ * submission attempt after a refund or refund claim had blocked normal binding.
+ * It is NOT a bound print job: it implies no success, production or cancellation,
+ * and must never be copied to `printJobId` or a customer surface automatically.
+ */
+export interface PrintJobReconciliationEvidence {
+  version: 1;
+  reason: 'refund_during_submission';
+  orderId: string;
+  jobId: string;
+  /** Exact `printSubmissionAttemptedAt` fence this response belongs to. */
+  submissionAttemptedAt: string;
+  proofVersion: string;
+  recordedAt: string;
+}
+
 export interface OrderRecord extends OrderInput {
   initialShipping?: InitialShippingOrderMetadataV1;
   initialShippingSettlement?: InitialShippingSettlementV1;
@@ -751,6 +768,8 @@ export interface OrderRecord extends OrderInput {
    * provider is reconciled because the first response may have been lost. */
   printSubmissionAttemptedAt?: string | null;
   printSubmissionProofVersion?: string | null;
+  /** Internal only, written once. See PrintJobReconciliationEvidence. */
+  printJobReconciliation?: PrintJobReconciliationEvidence | null;
   trackingNumber?: string | null;
   trackingUrl?: string | null;
   shippedAt?: string | null;

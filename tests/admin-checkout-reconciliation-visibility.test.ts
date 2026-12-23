@@ -14,6 +14,14 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { HISTORICAL_ORDERS_BRIDGE_SPANS_V2, type HistoricalOrdersBridgeHunk } from './support/initial-shipping-historical-orders-bridge.ts';
+import {
+  invertPrintFenceHunk,
+  isPrintFencePath,
+  PRINT_FENCE_LAYERS,
+  PRINT_FENCE_PATHS,
+  withoutPrintFenceLayer,
+  type PrintFenceRule,
+} from './helpers/print-fence-inverse.ts';
 
 import {
   CHECKOUT_RECONCILIATION_LABEL,
@@ -22,8 +30,15 @@ import {
 
 const BASE_SHA = '6aef22c36e9f9b897ce7d7fae51660af46e45c8a';
 
+/**
+ * Source text for the proofs below. The two files changed by the approved
+ * print-fence release are first taken back, through a whole-file-pinned exact
+ * inverse, to the bytes these proofs were written against. Every historical
+ * guard and mutation therefore still runs on its own original input.
+ */
 function src(path: string): string {
-  return readFileSync(path, 'utf8');
+  const source = readFileSync(path, 'utf8');
+  return isPrintFencePath(path) ? withoutPrintFenceLayer(path, source) : source;
 }
 
 const LIST_PAGE = 'src/app/admin/orders/page.tsx';
@@ -733,6 +748,61 @@ const FREEZE_NORMALIZERS: Readonly<Record<string, (source: string) => string>> =
   'vercel.json': withoutConfirmationEmailSweepSchedule,
   'src/lib/fulfillment.ts': withoutInitialShippingFulfillment,
 };
+
+for (const path of PRINT_FENCE_PATHS) {
+  test(`print fence layer ${path}: full identity and exact inverse, rejecting every unapproved change`, () => {
+    const current = readFileSync(path, 'utf8');
+    const { acceptedSha256, priorSha256, rules } = PRINT_FENCE_LAYERS[path];
+    assert.equal(sha256(current), acceptedSha256, 'complete approved bytes');
+    const prior = withoutPrintFenceLayer(path, current);
+    assert.equal(sha256(prior), priorSha256, 'complete prior bytes');
+    assert.notEqual(prior, current, 'inverse must actually transform bytes');
+
+    const rejectsSource = (label: string, mutant: string, table: readonly PrintFenceRule[] = rules) => {
+      assert.notEqual(mutant, current, `${label}: mutation must actually change bytes`);
+      assert.throws(() => withoutPrintFenceLayer(path, mutant, table),
+        { code: 'ERR_ASSERTION', message: /print fence accepted whole bytes/ }, `${label}: must be rejected`);
+    };
+    const rejectsTable = (label: string, table: readonly PrintFenceRule[], guard: RegExp) => {
+      assert.throws(() => withoutPrintFenceLayer(path, current, table),
+        { code: 'ERR_ASSERTION', message: guard }, `${label}: must be rejected`);
+    };
+
+    rejectsSource('unrelated edit', current + '// unrelated edit\n');
+    rejectsSource('whole layer absent', prior);
+
+    for (const [index, rule] of rules.entries()) {
+      const missing = current.replace(rule.candidate, '');
+      const duplicate = current.replace(rule.candidate, () => rule.candidate + rule.candidate);
+      const mutated = current.replace(rule.candidate, () => '!' + rule.candidate.slice(1));
+
+      // The hunk guard is entered directly, so the whole-file pin cannot stand
+      // in for an occurrence rejection.
+      assert.notEqual(invertPrintFenceHunk(current, rule), current, `${rule.id}: positive hunk inverse first`);
+      for (const [label, mutant] of [['missing', missing], ['duplicate', duplicate], ['mutated', mutated]]) {
+        assert.notEqual(mutant, current, `${rule.id} ${label}: mutation must actually change bytes`);
+        assert.throws(() => invertPrintFenceHunk(mutant, rule),
+          { code: 'ERR_ASSERTION', message: new RegExp(`print fence ${rule.id}: exact occurrence`) },
+          `${rule.id} ${label}: intended guard`);
+        rejectsSource(`${rule.id} ${label}`, mutant);
+      }
+      rejectsSource(`${rule.id} reverted`, current.replace(rule.candidate, () => rule.base));
+      rejectsSource(`${rule.id} relocated`, missing + rule.candidate);
+
+      // Source and rule changed together still lose to the fixed accepted pin.
+      const changed = rule.candidate + '/* coordinated drift */';
+      const rebound = rules.map((entry, i) => (i === index ? { ...entry, candidate: changed } : entry));
+      rejectsSource(`${rule.id} coordinated drift`, current.replace(rule.candidate, () => changed), rebound);
+
+      rejectsTable(`${rule.id} rule candidate altered`, rebound, /exact occurrence/);
+      rejectsTable(`${rule.id} rule repeated`, [...rules, rule], /exact occurrence/);
+      rejectsTable(`${rule.id} rule omitted`, rules.filter((_, i) => i !== index), /print fence prior whole bytes/);
+      rejectsTable(`${rule.id} rule base altered`,
+        rules.map((entry, i) => (i === index ? { ...entry, base: entry.base + '!' } : entry)),
+        /print fence prior whole bytes/);
+    }
+  });
+}
 
 test('the operator copy says what the state is and forbids automatic retry', () => {
   assert.equal(CHECKOUT_RECONCILIATION_LABEL, 'Checkout reconciliation required');

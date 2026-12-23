@@ -35,6 +35,7 @@ import test from 'node:test';
 import { applyBlobNamespace } from '../src/lib/blob-namespace.ts';
 import { finalizationFingerprint, intakeAssetPath, type FinalizedSelectionEntry } from '../src/lib/checkout-intake.ts';
 import * as orders from '../src/lib/orders.ts';
+import { PRINT_FENCE_LAYERS, withoutPrintFenceLayer } from './helpers/print-fence-inverse.ts';
 import type {
   BoundOrderTransactionResult,
   OrderNamespaceBinding,
@@ -1539,7 +1540,32 @@ function withoutInitialShippingProvenanceAddition(source: string): string {
   return withoutBlock.replace(IS_PROVENANCE_IMPORT_ANCHOR + IS_PROVENANCE_IMPORT, () => IS_PROVENANCE_IMPORT_ANCHOR);
 }
 
+test('print fence order additions have a full-identity inverse and reject unauthorized mutations', () => {
+  const { acceptedSha256, priorSha256, rules } = PRINT_FENCE_LAYERS['src/lib/orders.ts'];
+  assert.equal(sha(ORDERS_SOURCE), acceptedSha256, 'complete approved bytes');
+  assert.equal(sha(withoutPrintFenceLayer('src/lib/orders.ts', ORDERS_SOURCE)), priorSha256, 'complete prior bytes');
+  const cases: Array<[string, string]> = [
+    ['unrelated edit', ORDERS_SOURCE + '// unrelated edit\n'],
+    ...rules.flatMap((rule): Array<[string, string]> => [
+      [`${rule.id} missing`, ORDERS_SOURCE.replace(rule.candidate, '')],
+      [`${rule.id} duplicate`, ORDERS_SOURCE.replace(rule.candidate, () => rule.candidate + rule.candidate)],
+      [`${rule.id} mutated`, ORDERS_SOURCE.replace(rule.candidate, () => '!' + rule.candidate.slice(1))],
+    ]),
+  ];
+  for (const [label, mutant] of cases) {
+    assert.notEqual(mutant, ORDERS_SOURCE, `${label}: mutation must actually change bytes`);
+    assert.throws(() => withoutPrintFenceLayer('src/lib/orders.ts', mutant),
+      { code: 'ERR_ASSERTION', message: /print fence accepted whole bytes/ }, `${label}: must be rejected`);
+  }
+});
+
 test('initial shipping provenance addition has an exact inverse and rejects unauthorized mutations', () => {
+  // Shadows the file-level current source: this proof and all its mutations run
+  // on the exact bytes that preceded the approved print-fence release.
+  const ORDERS_SOURCE = withoutPrintFenceLayer(
+    'src/lib/orders.ts',
+    readFileSync(path.join(REPO_ROOT, 'src/lib/orders.ts'), 'utf8'),
+  );
   const oracle = (source: string) => {
     assert.equal(sha(withoutInitialShippingProvenanceAddition(source)), IS_PROVENANCE_PRE_ADDITION_SHA256);
   };
@@ -1598,7 +1624,8 @@ test('initial shipping provenance addition has an exact inverse and rejects unau
 
 test('NT-20: every existing declaration is source-identical to base; the four bound helpers differ only by the permitted hunks', () => {
   const actual: Record<string, string> = {};
-  const normalized = withoutPrintCommerceAdditions(withoutInitialShippingProvenanceAddition(ORDERS_SOURCE));
+  const prior = withoutPrintFenceLayer('src/lib/orders.ts', ORDERS_SOURCE);
+  const normalized = withoutPrintCommerceAdditions(withoutInitialShippingProvenanceAddition(prior));
   for (const head of UNCHANGED_DECLARATIONS) actual[head] = sha(declarationText(normalized, head));
   for (const [head, hunks] of BOUND_HELPERS) actual[head] = sha(revertHunks(declarationText(normalized, head), hunks));
   assert.deepEqual(actual, NT20_BASE_HASHES);
