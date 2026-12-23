@@ -500,7 +500,8 @@ const VERCEL_SANCTIONED_TRANSFORMS: ReadonlyArray<{
       "rex/hsb-safeoff-20261019-jrm7sg1b": false,
       "rex/hsb-expedited-shipping-20261109": false,
       "feat/reader-feedback-1216": false,
-      "feat/hsb-custom-story-release1217": false
+      "feat/hsb-custom-story-release1217": false,
+      "rex/hsb-ship-ci-1222": false
     }
   },
 `,
@@ -573,6 +574,7 @@ function withoutConfirmationEmailSweepSchedule(candidate: string): string {
       'rex/hsb-expedited-shipping-20261109': false,
       'feat/reader-feedback-1216': false,
       'feat/hsb-custom-story-release1217': false,
+      'rex/hsb-ship-ci-1222': false,
     },
   }, 'the exact suppression must be the top-level Git configuration');
   let normalized = candidate;

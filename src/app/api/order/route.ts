@@ -33,6 +33,7 @@ export async function POST(request: Request) {
     json: (body, httpStatus) => NextResponse.json(body, { status: httpStatus }),
     createCheckoutSession: createDirectCheckoutSession,
     retrieveCheckoutSession: retrieveDirectCheckoutSession,
+    openShippingStripe: openBoundShippingStripe,
     createIntakeStore: () => createVercelIntakeStore(),
     uploadOrderPhoto: (orderId, file, leaseId) => uploadOrderPhoto(orderId, file, leaseId),
     uploadOrderSupportingPhoto: (orderId, index, file, leaseId) =>
@@ -50,13 +51,24 @@ async function retrieveDirectCheckoutSession(sessionId: string) {
   return getStripe().checkout.sessions.retrieve(sessionId);
 }
 
-async function createDirectCheckoutSession(request: DirectCheckoutSessionRequest) {
+/** One client for one captured key: the account read and every expedited Session call share it. */
+function openBoundShippingStripe(secretKey: string) {
+  const stripe = new Stripe(secretKey);
+  return {
+    retrieveAccount: () => stripe.accounts.retrieveCurrent(),
+    createCheckoutSession: (request: DirectCheckoutSessionRequest) => createDirectCheckoutSession(request, stripe),
+    retrieveCheckoutSession: (sessionId: string) => stripe.checkout.sessions.retrieve(sessionId),
+  };
+}
+
+async function createDirectCheckoutSession(request: DirectCheckoutSessionRequest, shippingStripe?: InstanceType<typeof Stripe>) {
   const { order, stripeProductId, baseUrl, gaClientId, analytics, idempotencyKey } = request;
   // The success URL lands in browser history, referrer headers, and anything
   // that records page location. It carries opaque reconciliation ids only —
   // the thank-you page reads the name, format, and email off the order record.
   if (request.expeditedParams) {
-    return getStripe().checkout.sessions.create({
+    if (!shippingStripe) throw new Error('shipping_stripe_unqualified');
+    return shippingStripe.checkout.sessions.create({
       ...request.expeditedParams,
       metadata: {
         ...(gaClientId ? { gaClientId } : {}),

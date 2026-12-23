@@ -1,5 +1,11 @@
 "use client";
-import { InitialShippingClient, shippingMoney, type ShippingContact, type ShippingView } from "@/lib/initial-shipping-client";
+import {
+  InitialShippingClient,
+  isShippingRefreshRefusal,
+  shippingMoney,
+  type ShippingContact,
+  type ShippingView,
+} from "@/lib/initial-shipping-client";
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import Link from "next/link";
 import { motion, AnimatePresence } from "framer-motion";
@@ -1877,6 +1883,20 @@ export function CheckoutForm({
           serverCode = refusal?.code;
         } catch {
           /* non-JSON response — the shared fallback is the safe default */
+        }
+        if (isShippingRefreshRefusal(response.status, serverCode)) {
+          // This attempt stays SENT, durably and in memory. The refusal is a
+          // point-in-time answer: a copied tab may be sending the same attempt,
+          // so nothing here may support later no-charge copy. After a new quote
+          // or a confirmed Standard choice, the buyer's next Continue takes the
+          // ordinary sent-attempt path, which re-checks this identity and reuses
+          // it unless the server proves it expired unpaid or already paid.
+          //
+          // The shipping section shows the exact refusal. The submit banner is
+          // skipped because its sent-attempt copy would tell the buyer to stop.
+          shipping.requireRefresh();
+          submitLockRef.current?.release();
+          return;
         }
         throw new CheckoutSubmitDiagnosticError(
           "order_request_refused",

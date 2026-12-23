@@ -12,21 +12,23 @@ const FEEDBACK = 'feat/reader-feedback-1216';
 const feedbackRow = `      "${FEEDBACK}": false`;
 const RELEASE = 'feat/hsb-custom-story-release1217';
 const releaseRow = `      "${RELEASE}": false`;
-const approvedRows = `${oldRow},\n${newRow},\n${feedbackRow},\n${releaseRow}`;
+const CI_BRANCH = 'rex/hsb-ship-ci-1222';
+const ciRow = `      "${CI_BRANCH}": false`;
+const approvedRows = `${oldRow},\n${newRow},\n${feedbackRow},\n${releaseRow},\n${ciRow}`;
 const actual = readFileSync(new URL('../vercel.json', import.meta.url), 'utf8');
 
 // Exact inverse protects the entire JSON text, not JSON.parse's last-key view.
 // No whitespace normalization: duplicate keys, relocation and reordering fail.
 function requireApprovedSuppression(source: string): void {
   const config = JSON.parse(source);
-  assert.deepEqual(config.git, { deploymentEnabled: { [OLD]: false, [SHIPPING]: false, [FEEDBACK]: false, [RELEASE]: false } });
+  assert.deepEqual(config.git, { deploymentEnabled: { [OLD]: false, [SHIPPING]: false, [FEEDBACK]: false, [RELEASE]: false, [CI_BRANCH]: false } });
   assert.equal(source.split(approvedRows).length - 1, 1, 'exact approved rows occur once');
   const predecessor = source.replace(approvedRows, () => oldRow);
   assert.equal(createHash('sha256').update(predecessor).digest('hex'), PREDECESSOR_SHA256,
     'inverse must reconstruct every predecessor config byte');
 }
 
-test('actual root config suppresses only the exact feedback, shipping and preserved safeoff branches', () => {
+test('actual root config suppresses only the five named branches', () => {
   requireApprovedSuppression(actual);
   const map = JSON.parse(actual).git.deploymentEnabled;
   for (const branch of ['main', 'master', 'unrelated', `${SHIPPING}-other`, `${SHIPPING}/child`, SHIPPING.slice(0, -1)]) {
@@ -35,9 +37,13 @@ test('actual root config suppresses only the exact feedback, shipping and preser
 });
 
 // Positive canonical control remains available during predecessor RED.
-const canonical = actual.includes(approvedRows) ? actual : actual.replace(oldRow, approvedRows);
+const canonical = actual.includes(approvedRows) ? actual : actual.replace(releaseRow, `${releaseRow},\n${ciRow}`);
 const gitBlock = `  "git": {\n    "deploymentEnabled": {\n${approvedRows}\n    }\n  },\n`;
 const variants: Array<[string, string]> = [
+  ['ship CI enabled',canonical.replace(ciRow,ciRow.replace('false','true'))],
+  ['ship CI missing',canonical.replace(`,\n${ciRow}`,'')],
+  ['ship CI wildcard',canonical.replace(CI_BRANCH,'rex/hsb-ship-*')],
+  ['ship CI duplicate',canonical.replace(ciRow,`${ciRow},\n${ciRow}`)],
   ['release enabled',canonical.replace(releaseRow,releaseRow.replace('false','true'))],
   ['release missing',canonical.replace(`,\n${releaseRow}`,'')],
   ['release wildcard',canonical.replace(RELEASE,'feat/hsb-custom-story-*')],

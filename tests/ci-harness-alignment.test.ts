@@ -366,6 +366,26 @@ test('default browser config keeps feature-off, credential-blank, loopback postu
   assert.equal(env.HSB_ORDER_STORE_DIR, path.join(ROOT, '.e2e-store'));
 });
 
+// Expedited shipping additions, pinned separately from the original partitions.
+const SHIPPING_BROWSER_FILE = path.join('tests', 'initial-shipping-browser.spec.ts');
+const SHIPPING_REGRESSION_FILE = path.join('tests', 'e2e', 'shipping-regressions.spec.ts');
+const SHIPPING_FEATURE_ON_TITLES = [
+  'mounted contact quote select exact direct payment 390',
+  'mounted contact quote select exact direct payment 1280',
+  'digital and untouched standard preserve no shipping calls',
+  'print standard defaults to included, no new contact or intake',
+  'format edit invalidates receipt immediately and digital payment awaits clear',
+  'unavailable quote retries; uncertain clear blocks until verified clear',
+  'editing during select cannot restore stale selection; clear waits behind old server write',
+  'expired quote refuses payment and keyboard choice is operable',
+  'submission cutoff blocks payment before quote expiry and a refreshed quote restores it',
+  'server cutoff refusal requires a refreshed quote and never resubmits by itself',
+];
+const SHIPPING_REGRESSION_TITLES = [
+  'default-off print exposes no expedited option or requests',
+  'shipping presentation node:test file passes in full',
+];
+
 const GIFT_SPEC = 'gift-release.spec.ts';
 const GIFT_WIDTH_TITLES = [
   'fresh gift entry is neutral; an explicit premium link names Hardcover',
@@ -391,8 +411,10 @@ const EXPECTED_GIFT_TITLES = [
 ];
 
 test('default browser config collects exactly the 176 ordinary tests (152 preexisting + 24 gift-release) and no layout test', { timeout: 180_000 }, () => {
-  const listed = listWith('playwright.config.ts');
-  const layoutHere = listed.tests.filter((t) => path.basename(t.file) === LAYOUT_SPEC);
+  const collected = listWith('playwright.config.ts');
+  // The original 176 stay an exact subset; the shipping additions are pinned in their own test below.
+  const listed = { ...collected, tests: collected.tests.filter((t) => t.file !== SHIPPING_REGRESSION_FILE) };
+  const layoutHere = collected.tests.filter((t) => path.basename(t.file) === LAYOUT_SPEC);
   assert.deepEqual(layoutHere.map((t) => t.title), [], 'layout cases still run feature-off in the default config');
 
   // All 24 gift-release cases, by exact title and collection order.
@@ -415,7 +437,9 @@ test('default browser config collects exactly the 176 ordinary tests (152 preexi
 });
 
 test('layout config is one feature-on project collecting exactly the 9 layout tests', { timeout: 180_000 }, () => {
-  const listed = listWith('playwright.layout.config.ts');
+  const collected = listWith('playwright.layout.config.ts');
+  // The original 9 stay an exact subset; the shipping additions are pinned in their own test below.
+  const listed = { ...collected, tests: collected.tests.filter((t) => t.file !== SHIPPING_BROWSER_FILE) };
   assert.deepEqual(listed.projects.map((p) => p.name), ['layout-chromium']);
   assert.equal(listed.projects[0].outputDir, path.join(ROOT, 'test-results-layout'));
   assert.equal(listed.workers, 1);
@@ -438,9 +462,44 @@ test('default and layout partitions are disjoint and together cover every spec o
   const key = (t: { file: string; title: string }) => `${t.file}::${t.title}`;
   const ordinaryKeys = new Set(ordinary.tests.map(key));
   assert.deepEqual(layout.tests.map(key).filter((k) => ordinaryKeys.has(k)), [], 'a test runs in both partitions');
-  const covered = [...new Set([...ordinary.tests, ...layout.tests].map((t) => path.basename(t.file)))].sort();
+  const all = [...ordinary.tests, ...layout.tests];
+  // Only the feature-on shipping spec lives outside tests/e2e.
+  const covered = [...new Set(all.filter((t) => t.file !== SHIPPING_BROWSER_FILE).map((t) => path.basename(t.file)))].sort();
   assert.deepEqual(covered, specFiles);
-  assert.equal(ordinary.tests.length + layout.tests.length, 185);
+  const original = all.filter((t) => t.file !== SHIPPING_BROWSER_FILE && t.file !== SHIPPING_REGRESSION_FILE);
+  assert.equal(original.length, 185);
+  assert.equal(all.length, 185 + SHIPPING_FEATURE_ON_TITLES.length + SHIPPING_REGRESSION_TITLES.length);
+});
+
+test('every expedited shipping case collects exactly once, in its own feature posture', { timeout: 180_000 }, () => {
+  const ordinary = listWith('playwright.config.ts');
+  const layout = listWith('playwright.layout.config.ts');
+  const collectedFrom = (listed: Listed, file: string) =>
+    listed.tests.filter((t) => t.file === file).map((t) => [t.project, t.title]);
+
+  assert.equal(SHIPPING_FEATURE_ON_TITLES.length, 10);
+  assert.equal(SHIPPING_REGRESSION_TITLES.length, 2);
+  assert.deepEqual(collectedFrom(layout, SHIPPING_BROWSER_FILE), SHIPPING_FEATURE_ON_TITLES.map((title) => ['layout-chromium', title]));
+  assert.deepEqual(collectedFrom(ordinary, SHIPPING_REGRESSION_FILE), SHIPPING_REGRESSION_TITLES.map((title) => ['desktop-chromium', title]));
+
+  // Neither file may leak into the partition with the opposite flags.
+  assert.deepEqual(collectedFrom(ordinary, SHIPPING_BROWSER_FILE), []);
+  assert.deepEqual(collectedFrom(layout, SHIPPING_REGRESSION_FILE), []);
+  const all = [...ordinary.tests, ...layout.tests];
+  for (const title of [...SHIPPING_FEATURE_ON_TITLES, ...SHIPPING_REGRESSION_TITLES]) {
+    assert.equal(all.filter((t) => t.title === title).length, 1, `${title} is not collected exactly once`);
+  }
+  assert.equal(ordinary.tests.length, 178);
+  assert.equal(layout.tests.length, 19);
+
+  // Listing alone would not reveal a filtered or skipped case.
+  for (const file of ['playwright.layout.config.ts', SHIPPING_BROWSER_FILE, SHIPPING_REGRESSION_FILE]) {
+    assert.doesNotMatch(
+      readFileSync(path.join(ROOT, file), 'utf8'),
+      /\bgrep(?:Invert)?\b|\b(?:test|describe)\.(?:skip|fixme|only)\b/,
+      `${file} filters or skips cases`,
+    );
+  }
 });
 
 test('layout HTML report folder is distinct from the default report', () => {

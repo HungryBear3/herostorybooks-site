@@ -1,12 +1,19 @@
 /** Browser-only shipping state. Closed analytics callback; no private fields leave this module. */
 import { shippingMetricParams, SHIPPING_PRICING_RULES, type ShippingBrowserEvent, type ShippingMetricParams } from './analytics-event-contract.ts';
 import type { CheckoutIntakeSession } from './checkout-intake-client-flow.ts';
+import { SHIPPING_REFRESH_CODE, SHIPPING_REFRESH_MESSAGE, SHIPPING_REFRESH_STATUS } from './initial-shipping-refresh.ts';
+export { SHIPPING_REFRESH_MESSAGE };
+export const isShippingRefreshRefusal = (status: number, code: unknown): boolean =>
+  status === SHIPPING_REFRESH_STATUS && code === SHIPPING_REFRESH_CODE;
+/** The server cutoff governs submission; quote expiry is only an outer bound. */
+const submittable = (quote: { submitByMs: number | null; expiresAtMs: number } | null | undefined, now: number): boolean =>
+  Boolean(quote) && Number.isSafeInteger(quote!.submitByMs) && now < quote!.submitByMs! && now < quote!.expiresAtMs;
 export type ShippingContact = { name: string; phone: string; line1: string; line2: string; city: string; state: string; postalCode: string; country: 'US' };
 export interface ShippingReceipt {
   pricingRuleVersion?: 'landed-delta-v1' | null;
   bookFormat: 'classic' | 'premium'; revision: number; bookCents: number; deltaCents: number;
   deltaTaxIncludedCents: number; totalCents: number; selectedQuoteId: string | null; estimate: string;
-  quote: { quoteId: string; service: string; label: string; deltaCents: number; expiresAtMs: number; transitDays: number | null } | null;
+  quote: { quoteId: string; service: string; label: string; deltaCents: number; expiresAtMs: number; submitByMs: number | null; transitDays: number | null } | null;
 }
 export const shippingMoney = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 export function parseShippingReceipt(value: unknown): ShippingReceipt {
@@ -15,13 +22,14 @@ export function parseShippingReceipt(value: unknown): ShippingReceipt {
     !['revision','bookCents','deltaCents','deltaTaxIncludedCents','totalCents'].every(k => Number.isSafeInteger(r[k as keyof ShippingReceipt]) && Number(r[k as keyof ShippingReceipt]) >= 0) ||
     r.totalCents !== r.bookCents + r.deltaCents || r.deltaTaxIncludedCents > r.deltaCents ||
     (r.selectedQuoteId !== null && typeof r.selectedQuoteId !== 'string') ||
-    (r.quote !== null && (!r.quote || typeof r.quote.quoteId !== 'string' || !Number.isSafeInteger(r.quote.expiresAtMs) || r.quote.deltaCents !== r.deltaCents)) ||
+    (r.quote !== null && (!r.quote || typeof r.quote.quoteId !== 'string' || !Number.isSafeInteger(r.quote.expiresAtMs) ||
+      !Number.isSafeInteger(r.quote.submitByMs) || r.quote.submitByMs! <= 0 || r.quote.submitByMs! >= r.quote.expiresAtMs || r.quote.deltaCents !== r.deltaCents)) ||
     (r.selectedQuoteId !== null && r.selectedQuoteId !== r.quote?.quoteId)) throw new Error('Shipping response unavailable');
   // Do not retain owner-contact echoes or any unexpected response fields.
   return { pricingRuleVersion: SHIPPING_PRICING_RULES.includes(r.pricingRuleVersion as 'landed-delta-v1') ? r.pricingRuleVersion : null, bookFormat: r.bookFormat, revision: r.revision, bookCents: r.bookCents, deltaCents: r.deltaCents,
     deltaTaxIncludedCents: r.deltaTaxIncludedCents, totalCents: r.totalCents, selectedQuoteId: r.selectedQuoteId, estimate: r.estimate,
     quote: r.quote ? { quoteId: r.quote.quoteId, service: r.quote.service, label: r.quote.label,
-      deltaCents: r.quote.deltaCents, expiresAtMs: r.quote.expiresAtMs, transitDays: r.quote.transitDays } : null };
+      deltaCents: r.quote.deltaCents, expiresAtMs: r.quote.expiresAtMs, submitByMs: r.quote.submitByMs, transitDays: r.quote.transitDays } : null };
 }
 export interface ShippingView { mode: 'standard' | 'expedited'; status: 'idle' | 'loading' | 'quoted' | 'selected' | 'error'; receipt: ShippingReceipt | null; message: string }
 export class InitialShippingClient {
@@ -86,7 +94,7 @@ export class InitialShippingClient {
         if (epoch !== this.epoch) return;
         const receipt = await this.request('quote');
         if (epoch !== this.epoch) return;
-        if (receipt.bookFormat !== format || !receipt.quote || receipt.quote.expiresAtMs <= this.now()) throw new Error('Expired');
+        if (receipt.bookFormat !== format || !submittable(receipt.quote, this.now())) throw new Error('Expired');
         this.publish({ status: 'quoted', receipt, message: '' });
         this.emit('shipping_options_view', format, receipt.pricingRuleVersion, 'shown');
       } catch { if (epoch === this.epoch) {
@@ -98,7 +106,7 @@ export class InitialShippingClient {
   async select() {
     if (this.view.status === 'loading' || this.view.status === 'selected') return;
     const receipt = this.view.receipt;
-    if (this.view.status !== 'quoted' || !receipt?.quote || receipt.quote.expiresAtMs <= this.now()) { this.invalidate(); return; }
+    if (this.view.status !== 'quoted' || !receipt?.quote || !submittable(receipt.quote, this.now())) { this.invalidate(); return; }
     const epoch = ++this.epoch;
     this.publish({ status: 'loading', message: 'Confirming shipping…' });
     return this.enqueue(async () => {
@@ -108,7 +116,7 @@ export class InitialShippingClient {
         if (epoch !== this.epoch) return;
         if (selected.selectedQuoteId !== receipt.quote!.quoteId || selected.bookFormat !== receipt.bookFormat ||
           selected.totalCents !== receipt.totalCents || selected.deltaTaxIncludedCents !== receipt.deltaTaxIncludedCents ||
-          !selected.quote || selected.quote.expiresAtMs <= this.now()) throw new Error('Selection changed');
+          !submittable(selected.quote, this.now())) throw new Error('Selection changed');
         this.publish({ status: 'selected', receipt: selected, message: '' });
         this.emit('shipping_option_selected', selected.bookFormat, selected.pricingRuleVersion, 'selected');
       } catch { if (epoch === this.epoch) this.publish({ status: 'error', receipt: null, message: 'Shipping selection could not be confirmed. Retry or confirm Standard shipping.' }); }
@@ -136,12 +144,17 @@ export class InitialShippingClient {
       } catch { if (epoch === this.epoch) this.publish({ status: 'error', message: 'Standard shipping is not confirmed. Retry clearing shipping before payment.' }); }
     });
   }
-  expire() { if (this.view.receipt?.quote && this.view.receipt.quote.expiresAtMs <= this.now()) { this.invalidate(); this.publish({ message: 'Shipping quote expired. Get a new quote or confirm Standard shipping.' }); } }
+  /** The server refused a late quote. Local only: sends and retries nothing, and says nothing about the attempt. */
+  requireRefresh() {
+    if (this.view.mode !== 'expedited') return;
+    this.invalidate(); this.publish({ message: SHIPPING_REFRESH_MESSAGE });
+  }
+  expire() { if (this.view.receipt?.quote && !submittable(this.view.receipt.quote, this.now())) { this.invalidate(); this.publish({ message: 'Shipping quote expired. Get a new quote or confirm Standard shipping.' }); } }
   ready(format: string) {
     if (this.disposed) return false;
     if (this.view.mode === 'standard') return !this.dirty && this.view.status === 'idle';
     const r = this.view.receipt;
-    return this.view.status === 'selected' && r?.bookFormat === format && r.selectedQuoteId === r.quote?.quoteId && (r.quote?.expiresAtMs ?? 0) > this.now();
+    return this.view.status === 'selected' && r?.bookFormat === format && r.selectedQuoteId === r.quote?.quoteId && submittable(r.quote, this.now());
   }
   bind(payload: FormData, epoch: number, format: string) {
     if (epoch !== this.epoch || !this.ready(format)) throw new Error('Shipping changed. Review shipping before payment.');

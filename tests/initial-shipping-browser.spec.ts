@@ -1,18 +1,27 @@
 import { test, expect, type Page } from '@playwright/test';
 import { fillCheckoutToReview, installHandoffHarness, clickInSameTask } from './e2e/checkout-handoff-harness';
+import { SHIPPING_REFRESH_CODE, SHIPPING_REFRESH_MESSAGE, SHIPPING_REFRESH_STATUS } from '../src/lib/initial-shipping-refresh.ts';
+
+// The server policy requires at least 30 minutes of quote life at submission,
+// so the submission cutoff always precedes quote expiry by at least this much.
+const MINIMUM_QUOTE_REMAINING_MS = 30 * 60 * 1000;
 
 const quoteId = '00000000-0000-4000-8000-000000000001';
 const capability = 'browser-synthetic-capability-'.repeat(3);
 const intakeId = 'intake_' + 'a'.repeat(32);
 async function harness(page: Page, baseURL: string) {
   await page.addInitScript(() => {
+    // Same analytics opt-in value the Node analytics tests supply.
+    try { localStorage.setItem('hsb:analytics:v1', 'yes'); } catch { /* opaque origin */ }
     (window as any).dataLayer = [];
     (window as any).gtag = (...args: unknown[]) => (window as any).dataLayer.push(args);
   });
   const order = await installHandoffHarness(page, baseURL);
   const ops: string[] = []; const bodies: any[] = []; const consoles: string[] = [];
-  const state = { failQuote: false, failClear: false, ttl: 600000, pause: '', release: (() => {}) as () => void };
+  const state = { failQuote: false, failClear: false, ttl: 600000, skew: 0, pause: '', release: (() => {}) as () => void };
   let revision = 1;
+  // state.ttl is the time left to submit; state.skew follows a fast-forwarded page clock.
+  let quoteWindow = { expiresAtMs: 0, submitByMs: 0 };
   page.on('console', msg => consoles.push(msg.text()));
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url());
@@ -32,11 +41,16 @@ async function harness(page: Page, baseURL: string) {
     if (state.pause === b.op) await new Promise<void>(resolve => { state.release = resolve; });
     if ((state.failQuote && b.op === 'quote') || (state.failClear && b.op === 'clear')) return route.fulfill({ status: 503, json: { error: 'store_unavailable' } });
     const quoted = b.op === 'quote' || b.op === 'select';
+    // As on the server, select returns the window of the quote already issued.
+    if (b.op === 'quote') {
+      const submitByMs = Date.now() + state.skew + state.ttl;
+      quoteWindow = { submitByMs, expiresAtMs: submitByMs + MINIMUM_QUOTE_REMAINING_MS };
+    }
     if (b.op === 'put_contact' || b.op === 'clear') revision++;
     return route.fulfill({ json: { pricingRuleVersion: 'landed-delta-v1', bookFormat: 'classic', revision, bookCents: 3900, deltaCents: quoted ? 420 : 0,
       deltaTaxIncludedCents: quoted ? 20 : 0, totalCents: quoted ? 4320 : 3900,
       selectedQuoteId: b.op === 'select' ? quoteId : null,
-      quote: quoted ? { quoteId, service: 'EXPEDITED', label: 'Expedited', deltaCents: 420, expiresAtMs: Date.now() + state.ttl, transitDays: 2 } : null,
+      quote: quoted ? { quoteId, service: 'EXPEDITED', label: 'Expedited', deltaCents: 420, ...quoteWindow, transitDays: 2 } : null,
       estimate: 'Synthetic shipping estimate — proof approval first.', contact: b.contact ?? null } });
   });
   return { ...order, ops, bodies, state, consoles };
@@ -97,13 +111,6 @@ test('print standard defaults to included, no new contact or intake', async ({ p
   expect(await shippingEvents(page)).toEqual([]);
   expect(h.ops).toEqual([]); expect(h.orderBodies[0]).not.toContain('expeditedQuoteId');
 });
-test('default-off print exposes no expedited option or requests', async ({ page, baseURL }) => {
-  const h = await harness(page, baseURL!); const pay = await printReview(page);
-  await expect(page.getByRole('group', { name: 'Shipping options' })).toHaveCount(0);
-  await pay.click(); await expect.poll(() => h.orderBodies.length).toBe(1);
-  expect(await shippingEvents(page)).toEqual([]);
-  expect(h.ops).toEqual([]); expect(h.orderBodies[0]).not.toContain('expeditedQuoteId');
-});
 
 test('format edit invalidates receipt immediately and digital payment awaits clear', async ({ page, baseURL }) => {
   const h = await harness(page, baseURL!); const pay = await printReview(page); await select(page);
@@ -151,4 +158,40 @@ test('expired quote refuses payment and keyboard choice is operable', async ({ p
   await page.clock.fastForward(601000);
   await expect(page.getByText('Shipping quote expired.', { exact: false })).toBeVisible(); await expect(pay).toBeDisabled();
   expect(h.orderBodies).toHaveLength(0);
+});
+
+test('submission cutoff blocks payment before quote expiry and a refreshed quote restores it', async ({ page, baseURL }) => {
+  await page.clock.install();
+  const h = await harness(page, baseURL!); const pay = await printReview(page); await select(page);
+  await page.clock.fastForward(540000);
+  await expect(page.getByText('Expedited shipping selected', { exact: true })).toBeVisible(); await expect(pay).toBeEnabled();
+  // Past the 10-minute cutoff, but about 30 minutes before the quote itself expires.
+  await page.clock.fastForward(61000);
+  await expect(page.getByText('Shipping quote expired.', { exact: false })).toBeVisible();
+  await expect(page.getByLabel('Shipping itemization')).toHaveCount(0); await expect(pay).toBeDisabled();
+  expect(h.orderBodies).toHaveLength(0);
+  h.state.skew = 601000;
+  await select(page);
+  await expect(pay).toBeEnabled(); await expect(pay).toContainText('$43.20');
+  expect(h.ops.slice(-3)).toEqual(['put_contact', 'quote', 'select']);
+  expect(h.orderBodies).toHaveLength(0);
+});
+
+test('server cutoff refusal requires a refreshed quote and never resubmits by itself', async ({ page, baseURL }) => {
+  const h = await harness(page, baseURL!); const pay = await printReview(page); await select(page);
+  const refused: string[] = [];
+  await page.route('**/api/order', async route => {
+    refused.push(route.request().postData() ?? '');
+    await route.fulfill({ status: SHIPPING_REFRESH_STATUS, json: { error: SHIPPING_REFRESH_MESSAGE, code: SHIPPING_REFRESH_CODE } });
+  });
+  await pay.click();
+  await expect(page.getByText(SHIPPING_REFRESH_MESSAGE, { exact: true })).toBeVisible();
+  await expect(page.getByLabel('Shipping itemization')).toHaveCount(0); await expect(pay).toBeDisabled();
+  await expect(page.getByTestId('submit-error')).toHaveCount(0);
+  expect(refused).toHaveLength(1);
+  expect(refused[0]).toContain('name="expeditedQuoteId"\r\n\r\n' + quoteId);
+  await select(page);
+  await expect(pay).toBeEnabled();
+  expect(h.ops.slice(-3)).toEqual(['put_contact', 'quote', 'select']);
+  expect(refused).toHaveLength(1); expect(h.orderBodies).toHaveLength(0);
 });

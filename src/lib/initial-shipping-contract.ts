@@ -13,7 +13,8 @@ export type InitialShippingRefusal =
   | 'draft_locked' | 'draft_expired' | 'store_unavailable' | 'quote_unavailable' | 'quote_expired'
   | 'quote_stale' | 'selection_invalid' | 'lock_conflict' | 'product_drift' | 'format_unsupported'
   | 'promotion_policy_unqualified' | 'ttl_policy_unqualified' | 'provider_unqualified'
-  | 'provenance_unavailable' | 'provenance_conflict' | 'metadata_malformed' | 'session_expired';
+  | 'provenance_unavailable' | 'provenance_conflict' | 'metadata_malformed' | 'session_expired'
+  | 'submit_cutoff_passed'; // late, and the unlocked quote was durably cleared so nothing can lock it later
 
 export class InitialShippingError extends Error {
   readonly code: InitialShippingRefusal;

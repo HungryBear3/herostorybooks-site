@@ -46,7 +46,7 @@ export function buildInitialShippingMetadata(args: {
     try { return validateShippingSelection(draft.quote, quoteInputFor(draft, ctx.provider!), args.now); }
     catch (e) { return refuse(e instanceof Error && e.message === 'SHIPPING_QUOTE_EXPIRED' ? 'quote_expired' : 'selection_invalid'); }
   })();
-  if (quote.expiresAtMs - args.now < ctx.commercial.policy.ttl.minimumQuoteRemainingMs) refuse('session_expired');
+  if (args.now >= shippingSubmitByMs(quote.expiresAtMs, ctx.commercial.policy.ttl.minimumQuoteRemainingMs)) refuse('session_expired');
   if (!Number.isSafeInteger(args.bookCents) || args.bookCents <= 0) refuse('input_invalid');
   const deltaTaxIncludedCents = Math.max(0, Math.min(quote.deltaCents, quote.selected.taxCents - quote.baseline.taxCents));
   const metadata = parseInitialShippingMetadata({
@@ -156,6 +156,10 @@ import { getPrintInteriorPageCount } from './pdf-builder.ts';
 import type { StoryContent } from './fulfillment-types.ts';
 import { SHIPPING_PRICING_RULES } from './analytics-event-contract.ts';
 import { produceShippingQuote } from './shipping-quote.ts';
+import { qualifyShippingStripe, type OpenShippingStripe } from './initial-shipping-stripe.ts';
+
+/** Exclusive cutoff shared by server and browser: allowed strictly before it, refused at and after it. */
+const shippingSubmitByMs = (expiresAtMs: number, minimumQuoteRemainingMs: number): number => expiresAtMs - minimumQuoteRemainingMs;
 
 /** Only transport/clock seams: tests do not replace ownership, normalization or quote decisions. */
 export interface ShippingRouteOptions {
@@ -278,8 +282,11 @@ export function createShippingRouteHandler(options: ShippingRouteOptions = {}): 
         ? Math.max(0, Math.min(deltaCents, pricedQuote.selected.taxCents - pricedQuote.baseline.taxCents)) : 0;
       // Projection only: missing/unrecognized analytics labels never change sale authority.
       let pricingRuleVersion: 'landed-delta-v1' | null = null;
+      // Unlike the label, an absent cutoff is not cosmetic: the browser refuses a quote without one.
+      let minimumQuoteRemainingMs: number | null = null;
       try {
         const policy = parseInitialShippingCommercialPolicy(JSON.parse(env.HSB_INITIAL_EXPEDITED_COMMERCIAL_POLICY ?? 'null'));
+        if (policy.qualified) minimumQuoteRemainingMs = policy.policy.ttl.minimumQuoteRemainingMs;
         if (policy.qualified && SHIPPING_PRICING_RULES.some(rule => rule === policy.policy.pricingRuleVersion)) pricingRuleVersion = 'landed-delta-v1';
       } catch { /* no label when policy is unavailable */ }
       return reply({ ...(pricingRuleVersion ? { pricingRuleVersion } : {}), bookFormat: result.product.bookFormat, revision: result.revision,
@@ -287,6 +294,7 @@ export function createShippingRouteHandler(options: ShippingRouteOptions = {}): 
         contact: result.contact, selectedQuoteId: result.selectedQuoteId,
         quote: result.quote ? { quoteId: result.quote.quoteId, service: result.quote.input.selectedService,
           label: 'Expedited', deltaCents: result.quote.deltaCents, expiresAtMs: result.quote.expiresAtMs,
+          submitByMs: minimumQuoteRemainingMs === null ? null : shippingSubmitByMs(result.quote.expiresAtMs, minimumQuoteRemainingMs),
           transitDays: result.quote.transitDays } : null, estimate: INITIAL_SHIPPING_OWNER_COPY } satisfies ShippingReceipt & { contact: typeof result.contact });
     } catch (error) {
       return reply({ error: error instanceof InitialShippingError ? error.code : 'shipping_request_rejected' },
@@ -301,6 +309,8 @@ export function createShippingRouteHandler(options: ShippingRouteOptions = {}): 
 export async function openInitialShippingCheckout(args: {
   intakeId: string; capability: string; quoteId: string; bookFormat: string; bookCents: number; blob?: IntakeStoreIo;
   provenanceTransport?: import('./orders.ts').InitialShippingProvenanceTransport;
+  /** SDK transport seam only; absent means unqualified. */
+  openStripe?: OpenShippingStripe;
 }) {
   const env = process.env;
   const context = (): ExpeditedGateContext => {
@@ -324,11 +334,37 @@ export async function openInitialShippingCheckout(args: {
   await owner(selected?.record.lock?.canonicalOrderId);
   if (!selected || selected.record.ownerHash !== sha256(args.capability)) return refuse('owner_invalid');
   const metadata = buildInitialShippingMetadata({ draft: selected.record, selectedQuoteId: args.quoteId,
-    product: currentShippingProduct(args.bookFormat), bookCents: args.bookCents, ctx: context(), now: selected.record.lock ? selected.record.quote!.issuedAtMs : Date.now() });
+    product: currentShippingProduct(args.bookFormat), bookCents: args.bookCents, ctx: context(), now: selected.record.quote?.issuedAtMs ?? Date.now() });
+  // Terms are validated at issue time above; the submission clock is enforced separately here so a late
+  // unlocked quote is distinguishable from every other refusal.
+  const commercial = context().commercial;
+  if ('reason' in commercial) return refuse(commercial.reason);
+  const submitByMs = shippingSubmitByMs(metadata.quoteWindow.expiresAtMs, commercial.policy.ttl.minimumQuoteRemainingMs);
+  const initiallyUnlocked = !selected.record.lock;
+  const assertSubmittable = async () => {
+    if (!initiallyUnlocked) return;
+    if (Date.now() < metadata.quoteWindow.issuedAtMs) refuse('selection_invalid');
+    if (Date.now() < submitByMs) return;
+    await owner(); // also refuses an intake already reserved or finalized for any order
+    // Observing an unlocked draft proves nothing about a request admitted before the cutoff that has not
+    // locked yet. Clear the stale quote with one CAS on the exact version read above: either that request's
+    // lock already won and this fails, or its lock can never succeed. Every expedited order and create
+    // requires the lock, so no clock agreement between instances is assumed. Never retried or rebased.
+    const cleared: InitialShippingDraftV1 = { ...selected.record, revision: selected.record.revision + 1,
+      quote: null, selectedQuoteId: null, state: 'editing' };
+    if (await access.store.updateIfMatch(cleared, selected.etag) !== 'written') refuse('session_expired');
+    refuse('submit_cutoff_passed');
+  };
+  await assertSubmittable();
   if (Date.now() >= metadata.quoteWindow.expiresAtMs) refuse('session_expired');
+  // Actual account, key mode and environment pairing, before any lock, order, marker or create.
+  const stripe = await qualifyShippingStripe(qualifiedShippingProvider(env), args.openStripe);
+  if (JSON.stringify(context()) !== captured) refuse('owner_invalid');
+  await assertSubmittable();
   let canonical: string | undefined;
   let fingerprint: string | undefined;
   const check = async (order: OrderRecord, sessionExpiresAtMs?: number) => {
+    stripe.assertCurrent();
     const terms = readOrderInitialShipping(order);
     if (!canonical || order.id !== canonical || order.checkoutIntentFingerprint !== fingerprint ||
       terms.kind !== 'present' || JSON.stringify(terms.metadata) !== JSON.stringify(metadata)) refuse('metadata_malformed');
@@ -342,13 +378,20 @@ export async function openInitialShippingCheckout(args: {
     await assertExpeditedProviderRelease({ provenanceTransport: args.provenanceTransport, orderId: order.id, metadata, draft: current!.record, ctx: context(),
       now: Date.now(), sessionExpiresAtMs });
     await owner(order.id);
+    stripe.assertCurrent();
     if (Date.now() >= metadata.quoteWindow.expiresAtMs || (sessionExpiresAtMs != null && Date.now() >= sessionExpiresAtMs)) refuse('session_expired');
   };
   return {
     metadata,
+    stripeLivemode: stripe.livemode,
+    createCheckoutSession: stripe.createCheckoutSession,
+    retrieveCheckoutSession: stripe.retrieveCheckoutSession,
     async confirm(order: OrderRecord) {
       canonical = order.id; fingerprint = order.checkoutIntentFingerprint!;
       await owner(order.id);
+      stripe.assertCurrent();
+      // The semantic claim already exists here, so a cutoff crossed since admission reconciles instead of refreshing.
+      if (initiallyUnlocked && Date.now() >= submitByMs) refuse('session_expired');
       await confirmExpeditedPreProvider({ provenanceTransport: args.provenanceTransport, draftStore: access.store, intakeId: args.intakeId, capability: args.capability,
         canonicalOrderId: order.id, checkoutIntentFingerprint: fingerprint, metadata, now: Date.now() });
       await check(order);
@@ -358,7 +401,7 @@ export async function openInitialShippingCheckout(args: {
       await check(order);
       const ctx = context();
       if ('reason' in ctx.commercial) return refuse(ctx.commercial.reason);
-      if (metadata.quoteWindow.expiresAtMs - Date.now() < ctx.commercial.policy.ttl.minimumQuoteRemainingMs) refuse('session_expired');
+      if (Date.now() >= shippingSubmitByMs(metadata.quoteWindow.expiresAtMs, ctx.commercial.policy.ttl.minimumQuoteRemainingMs)) refuse('session_expired');
       return buildExpeditedStripeSessionParams({ orderId: order.id, metadata, bookProductName: order.formatLabel,
         bookProductId: productId, ctx, now: Date.now(), customerEmail: order.email,
         successUrl: `${baseUrl}/thank-you?orderId=${order.id}&sessionId={CHECKOUT_SESSION_ID}`, cancelUrl: `${baseUrl}/checkout` });

@@ -29,7 +29,7 @@ const session = { intakeId: 'intake_' + 'a'.repeat(32), capability: 'c'.repeat(6
 const quoteId = '00000000-0000-4000-8000-000000000001';
 const receipt = (op: string) => ({ pricingRuleVersion: 'landed-delta-v1', bookFormat: 'classic', revision: 1, bookCents: 3900, deltaCents: op === 'clear' || op === 'put_contact' ? 0 : 420,
   deltaTaxIncludedCents: op === 'clear' || op === 'put_contact' ? 0 : 20, totalCents: op === 'clear' || op === 'put_contact' ? 3900 : 4320,
-  selectedQuoteId: op === 'select' ? quoteId : null, estimate: 'Proof first', quote: op === 'clear' || op === 'put_contact' ? null : { quoteId, deltaCents: 420, expiresAtMs: 10000, service: 'EXPEDITED', label: 'Expedited', transitDays: 2 } });
+  selectedQuoteId: op === 'select' ? quoteId : null, estimate: 'Proof first', quote: op === 'clear' || op === 'put_contact' ? null : { quoteId, deltaCents: 420, expiresAtMs: 10000, submitByMs: 9000, service: 'EXPEDITED', label: 'Expedited', transitDays: 2 } });
 async function browser(run: (events: any[]) => Promise<void>) {
   const prior = { window: globalThis.window, document: globalThis.document };
   const dataLayer: any[] = [];
