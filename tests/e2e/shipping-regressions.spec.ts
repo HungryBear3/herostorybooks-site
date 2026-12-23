@@ -1,7 +1,7 @@
 /**
  * Expedited shipping regressions that belong to the ordinary feature-off run.
  *
- * 1. The default-off browser case, moved unchanged from
+ * 1. The default-off browser case, adapted from
  *    tests/initial-shipping-browser.spec.ts. The feature-on cases stay there and
  *    run through playwright.layout.config.ts.
  * 2. tests/initial-shipping-presentation.spec.ts. It is a node:test file, so
@@ -20,7 +20,7 @@ import { fillCheckoutToReview, installHandoffHarness } from './checkout-handoff-
 const PRESENTATION_FILE = 'tests/initial-shipping-presentation.spec.ts';
 const PRESENTATION_EXPECTED = 2;
 
-/** Records every checkout API call except order and attempt handling, and answers it locally. */
+/** Stub diagnostics locally: the synthetic order response has no Stripe redirect. */
 async function harness(page: Page, baseURL: string) {
   await page.addInitScript(() => {
     // Opted in, so an empty shipping event list is not just missing consent.
@@ -33,7 +33,7 @@ async function harness(page: Page, baseURL: string) {
   await page.route('**/api/**', async route => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/order' || pathname.includes('attempt')) return route.fallback();
-    if (pathname.startsWith('/api/checkout/')) ops.push(pathname);
+    if (pathname.startsWith('/api/checkout/') && pathname !== '/api/checkout/diagnostics') ops.push(pathname);
     return route.fulfill({ json: {} });
   });
   return { ...order, ops };
