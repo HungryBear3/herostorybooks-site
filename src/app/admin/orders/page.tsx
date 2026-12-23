@@ -2,6 +2,7 @@ import { getConfiguredAdminKey } from '@/lib/admin-auth';
 import { isAdminAuthedFromCookie } from '@/lib/admin-auth-server';
 import { toAdminOrderListItem } from '@/lib/admin-order-dto';
 import { listOrders } from '@/lib/orders';
+import { printReviewHolds } from '@/lib/print-review-hold';
 import type { OrderRecord } from '@/lib/orders';
 import { deriveOrderAttention } from '@/lib/order-stage';
 import {
@@ -42,6 +43,7 @@ export default async function AdminOrdersPage({ searchParams }: PageProps) {
   orders.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
 
   const stats = summarize(orders);
+  const printHolds = orders.flatMap(order => printReviewHolds(order).map(label => ({ id: order.id, label })));
 
   // Orders whose checkout entered a provider create that never resolved. These
   // are typically unpaid, so no paid-order taxonomy or attention filter lists
@@ -66,6 +68,16 @@ export default async function AdminOrdersPage({ searchParams }: PageProps) {
             <Stat label="Failed" value={stats.failed} tone="failure" />
           </div>
         </header>
+
+        {printHolds.length > 0 && (
+          <section className="bg-white border border-amber-300 rounded-xl p-5">
+            <h2 className="font-semibold">Print purchases requiring manual review · {printHolds.length}</h2>
+            <p className="text-sm">Payment history only. Do not submit or retry from this list. Reconcile refunds and existing printer jobs first. Verify the purchase receipt, quantity, shipping, exact approved proof, print files and owner approval separately.</p>
+            <ul>{printHolds.map((hold, index) => (
+              <li key={`${hold.id}-${index}`}><a className="underline" href={`/admin/orders/${encodeURIComponent(hold.id)}`}>{hold.id}</a> · {hold.label}</li>
+            ))}</ul>
+          </section>
+        )}
 
         {reconciliation.length > 0 && (
           <section className="bg-white border border-amber-300 rounded-xl p-5">

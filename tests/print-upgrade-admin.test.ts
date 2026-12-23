@@ -33,6 +33,32 @@ function makeDigitalOrder(overrides: Partial<OrderRecord> = {}): OrderRecord {
   };
 }
 
+function legacyReceiptOf(order: OrderRecord | null | undefined): Record<string, unknown> | null {
+  return ((order as unknown as Record<string, unknown> | null)?.legacyPrintUpgradeSettlement ?? null) as Record<string, unknown> | null;
+}
+
+async function withUpgradeStore(run: () => Promise<void>): Promise<void> {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'hsb-upgrade-legacy-'));
+  process.env.HSB_ORDER_STORE_DIR = dir;
+  delete process.env.BLOB_READ_WRITE_TOKEN;
+  try {
+    await run();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    delete process.env.HSB_ORDER_STORE_DIR;
+  }
+}
+
+const LEGACY_PAYMENT = {
+  stripeSessionId: 'cs_upgrade_premium',
+  amountCents: 4500,
+  targetFormat: 'premium' as const,
+  paidAt: '2026-07-07T13:00:00Z',
+};
+
 test('calculatePrintUpgrade: paid digital to premium charges only hardcover delta', () => {
   const order = makeDigitalOrder();
   const result = calculatePrintUpgrade(order, 'premium');
@@ -103,16 +129,37 @@ test('recordPrintUpgradePayment: records upgrade payment without starting fulfil
     });
 
     assert.ok(updated);
-    assert.equal(updated!.bookFormat, 'premium');
-    assert.equal(updated!.formatLabel, 'Premium hardcover');
-    assert.equal(updated!.priceCents, 6400);
+    // A print purchase is a receipt beside the order, never a rewrite of it.
+    const original = makeDigitalOrder();
+    for (const field of [
+      'bookFormat', 'formatLabel', 'priceCents', 'deliveryExpectation', 'settledAmountCents', 'stripeSessionId',
+      'shippingAddress', 'storyArtifactUrl', 'paymentStatus',
+    ] as const) assert.deepEqual(updated![field], original[field], field);
+    for (const field of ['proofVersion', 'proofApprovedAt', 'proofReviewedVersion', 'proofSourceFingerprint'] as const) {
+      assert.equal(updated![field] ?? null, null, field);
+    }
+    const receipt = legacyReceiptOf(updated)!;
+    assert.ok(receipt, 'separate settlement receipt');
+    assert.equal(receipt.model, 'retail_delta');
+    assert.equal(receipt.stripeSessionId, 'cs_upgrade_premium');
+    assert.equal(receipt.sourceFormat, 'digital');
+    assert.equal(receipt.targetFormat, 'premium');
+    assert.equal(receipt.targetListPriceCents, 6400);
+    assert.equal(receipt.originalSettledAmountCents, 1900);
+    assert.equal(receipt.deltaCents, 4500);
+    assert.equal(receipt.shippingCents, 0);
+    assert.equal(receipt.taxCents, 0);
+    assert.equal(receipt.totalCents, 4500);
+    assert.equal(receipt.printStatus, 'awaiting_files');
+    assert.equal(receipt.printJobId, null);
     assert.equal(updated!.printUpgradeStatus, 'paid');
     assert.equal(updated!.printUpgradeSourceFormat, 'digital');
     assert.equal(updated!.printUpgradeTargetFormat, 'premium');
     assert.equal(updated!.printUpgradeAmountCents, 4500);
     assert.equal(updated!.printUpgradeStripeSessionId, 'cs_upgrade_premium');
     assert.equal(updated!.printUpgradePrintProvider, 'rpi');
-    assert.equal(updated!.shippingAddress?.line1, '123 Dog City Ave');
+    assert.equal((receipt.shippingAddress as { line1: string }).line1, '123 Dog City Ave');
+    assert.equal(JSON.stringify(updated!.auditEvents).includes('Dog City Ave'), false, 'no address in the audit trail');
     assert.equal(updated!.fulfillmentStatus, 'proof_ready');
     assert.equal(updated!.printJobId ?? null, null);
     assert.equal(updated!.printJobStatus ?? null, null);
@@ -123,6 +170,81 @@ test('recordPrintUpgradePayment: records upgrade payment without starting fulfil
     rmSync(dir, { recursive: true, force: true });
     delete process.env.HSB_ORDER_STORE_DIR;
   }
+});
+
+test('recordPrintUpgradePayment: the same session is a no-op replay even after the upgrade status moved on', async () => {
+  await withUpgradeStore(async () => {
+    await persistOrder(makeDigitalOrder());
+    await recordPrintUpgradePayment('ord_dog_city_upgrade', LEGACY_PAYMENT);
+    const settled = (await getOrder('ord_dog_city_upgrade'))!;
+    await persistOrder({
+      ...settled,
+      printUpgradeStatus: 'offered',
+      printUpgradeStripeSessionId: null,
+      printUpgradeTargetFormat: null,
+      printUpgradeAmountCents: null,
+    });
+    const moved = (await getOrder('ord_dog_city_upgrade'))!;
+    const replay = await recordPrintUpgradePayment('ord_dog_city_upgrade', { ...LEGACY_PAYMENT, paidAt: '2026-07-08T13:00:00Z' });
+    assert.ok(replay);
+    const after = (await getOrder('ord_dog_city_upgrade'))!;
+    assert.deepEqual(after, moved, 'replay writes nothing');
+    assert.equal(legacyReceiptOf(after)?.paidAt, LEGACY_PAYMENT.paidAt);
+    assert.equal((after.auditEvents ?? []).filter((event) => event.type === 'print_upgrade_paid').length, 1);
+    // The durable receipt, not the mutable status, blocks a second upgrade.
+    assert.deepEqual(calculatePrintUpgrade(after, 'premium'), { ok: false, status: 409, error: 'print_upgrade_already_paid' });
+    assert.deepEqual(calculatePrintUpgrade({ ...after, auditEvents: [] }, 'premium'), { ok: false, status: 409, error: 'print_upgrade_already_paid' });
+    // Same session with different money is not a replay.
+    await assert.rejects(
+      recordPrintUpgradePayment('ord_dog_city_upgrade', { ...LEGACY_PAYMENT, amountCents: 4400 }),
+      /settled_session_facts_contradiction/,
+    );
+    assert.deepEqual(await getOrder('ord_dog_city_upgrade'), moved);
+  });
+});
+
+test('recordPrintUpgradePayment: separately itemized shipping and tax are stored beside the delta', async () => {
+  await withUpgradeStore(async () => {
+    await persistOrder(makeDigitalOrder());
+    const input = { ...LEGACY_PAYMENT, shippingCents: 500, taxCents: 300, totalCents: 5300, paymentIntentId: 'pi_upgrade' };
+    await recordPrintUpgradePayment('ord_dog_city_upgrade', input);
+    const stored = (await getOrder('ord_dog_city_upgrade'))!;
+    const receipt = legacyReceiptOf(stored);
+    assert.ok(receipt);
+    assert.deepEqual(
+      [receipt.deltaCents, receipt.shippingCents, receipt.taxCents, receipt.totalCents, receipt.paymentIntentId],
+      [4500, 500, 300, 5300, 'pi_upgrade'],
+    );
+    assert.equal(stored.settledAmountCents, 1900);
+    assert.equal(stored.priceCents, 1900);
+  });
+});
+
+test('recordPrintUpgradePayment: refunded, disposed, unknown-settlement and non-adding facts are refused with nothing written', async () => {
+  await withUpgradeStore(async () => {
+    const cases: Array<[string, Partial<OrderRecord>, Record<string, number>]> = [
+      ['refund claim', { refundClaimId: 'claim_1' }, {}],
+      ['refunded at', { refundedAt: '2026-07-07T12:30:00Z' }, {}],
+      ['refund id', { stripeRefundId: 're_1' }, {}],
+      ['disposition', { internalDisposition: 'abandoned_internal_test' }, {}],
+      ['unknown original settlement', { settledAmountCents: null }, {}],
+      ['stored amount is not the current delta', { settledAmountCents: 1800 }, {}],
+      ['discounted total', {}, { totalCents: 4000 }],
+      ['total does not add up', {}, { shippingCents: 500, taxCents: 300, totalCents: 5301 }],
+      ['negative tax', {}, { shippingCents: 100, taxCents: -100, totalCents: 4500 }],
+      ['fractional shipping', {}, { shippingCents: 0.5, totalCents: 4500.5 }],
+    ];
+    for (const [label, overrides, facts] of cases) {
+      await persistOrder(makeDigitalOrder(overrides));
+      const before = await getOrder('ord_dog_city_upgrade');
+      await assert.rejects(
+        recordPrintUpgradePayment('ord_dog_city_upgrade', { ...LEGACY_PAYMENT, ...facts }),
+        /print upgrade refused/,
+        label,
+      );
+      assert.deepEqual(await getOrder('ord_dog_city_upgrade'), before, label);
+    }
+  });
 });
 
 test('recordPrintUpgradePayment refuses a different session inside the transaction', async () => {

@@ -11,12 +11,13 @@
  * - Settlement never starts fulfillment and never submits a print job.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { recordPrintUpgradePaymentResult } from '../src/lib/print-upgrades.ts';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { checkoutIntakeOrderContractDigest, createOrderRecord, getOrder, persistOrder, type OrderRecord } from '../src/lib/orders.ts';
+import { checkoutIntakeOrderContractDigest, createOrderRecord, getOrder, persistOrder, readOrderVersioned, type OrderRecord } from '../src/lib/orders.ts';
 import { finalizationFingerprint } from '../src/lib/checkout-intake.ts';
 import { prepareCustomerPrintUpgradeOffer } from '../src/lib/print-upgrade-offer.ts';
 import { quotePrintUpgradeAtCost, type PrintCostQuoteProvider } from '../src/lib/print-upgrade-quote.ts';
@@ -227,6 +228,253 @@ test('open: a duplicate click reuses the open Session without a second provider 
   assert.equal(other.open.targetFormat, 'premium');
   assert.equal(other.open.url, first.url);
   assert.equal(created.length, 1);
+}));
+
+const LATE_LEGACY_SESSION = 'cs_test_legacy_late';
+
+async function quotedOfferOfKind(purchaseKind: 'upgrade' | 'extra_copy') {
+  await persistOrder(makePaidDigitalOrder());
+  const prepared = await prepareCustomerPrintUpgradeOffer(ORDER_ID, { purchaseKind, approvedSourceSha256: APPROVED_SHA, approvedSourcePageCount: 25, now: NOW });
+  assert.ok(prepared.ok);
+  const quoted = await quotePrintUpgradeAtCost(ORDER_ID, { token: prepared.token, shippingAddress: ADDRESS }, { provider, now: NOW });
+  assert.ok(quoted.ok);
+  const premium = quoted.quotes.find((q) => q.targetFormat === 'premium')!;
+  const classic = quoted.quotes.find((q) => q.targetFormat === 'classic')!;
+  return { token: prepared.token, premium, classic };
+}
+
+/** An unresolved legacy retail-delta Session lands on the summary after the offer was prepared. */
+async function landLegacyCheckout(): Promise<OrderRecord> {
+  const current = (await getOrder(ORDER_ID))!;
+  await persistOrder({
+    ...current,
+    printUpgradeStatus: 'checkout_open',
+    printUpgradeStripeSessionId: LATE_LEGACY_SESSION,
+    printUpgradeTargetFormat: 'premium',
+    printUpgradeAmountCents: 4500,
+  });
+  return (await getOrder(ORDER_ID))!;
+}
+
+test('open: a legacy checkout appearing after preparation blocks opening, reuse and same-key retry for both purchase kinds, with zero provider calls and no mutation', withLocalStore(async () => {
+  for (const purchaseKind of ['upgrade', 'extra_copy'] as const) {
+    for (const priorLock of ['none', 'open', 'provisioning', 'expired'] as const) {
+      const label = `${purchaseKind}, prior lock ${priorLock}`;
+      const { token, premium, classic } = await quotedOfferOfKind(purchaseKind);
+      if (priorLock !== 'none') {
+        const createCheckoutSession = priorLock === 'expired'
+          ? async () => { throw stripeRejection(); }
+          : fakeStripe([], { fail: priorLock === 'provisioning' });
+        await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, { createCheckoutSession, baseUrl: BASE_URL, now: NOW });
+      }
+      const before = await landLegacyCheckout();
+      assert.equal(before.printUpgradeLock?.status ?? 'none', priorLock, label);
+
+      const created: { params: PrintUpgradeCheckoutSessionCreate; idempotencyKey: string }[] = [];
+      for (const quote of [premium, classic]) {
+        const result = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: quote.quoteId }, { createCheckoutSession: fakeStripe(created), baseUrl: BASE_URL, now: minutesAfter(NOW, 1) });
+        assert.deepEqual(result, { ok: false, reason: 'checkout_busy' }, `${label}, ${quote.targetFormat}`);
+        assert.equal(created.length, 0, `${label}: no provider call`);
+        assert.deepEqual(await getOrder(ORDER_ID), before, `${label}: the order is untouched`);
+      }
+    }
+  }
+}));
+
+test('open: a legacy checkout landing during the provider call is not overwritten and the new URL is withheld; the same key binds once it is resolved', withLocalStore(async () => {
+  for (const purchaseKind of ['upgrade', 'extra_copy'] as const) {
+    const { token, premium } = await quotedOfferOfKind(purchaseKind);
+    const created: { params: PrintUpgradeCheckoutSessionCreate; idempotencyKey: string }[] = [];
+    const stripe = fakeStripe(created);
+    let landed: OrderRecord | null = null;
+    const raced = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, {
+      createCheckoutSession: async (params, idempotencyKey) => {
+        landed = await landLegacyCheckout();
+        return stripe(params, idempotencyKey);
+      },
+      baseUrl: BASE_URL, now: NOW,
+    });
+    assert.deepEqual(raced, { ok: false, reason: 'checkout_busy' }, purchaseKind);
+    assert.equal(created.length, 1, purchaseKind);
+    const stored = (await getOrder(ORDER_ID))!;
+    assert.deepEqual(stored, landed, `${purchaseKind}: the legacy marker and the pending lock are untouched`);
+    assert.equal(stored.printUpgradeStripeSessionId, LATE_LEGACY_SESSION, purchaseKind);
+    assert.equal(stored.printUpgradeLock?.status, 'provisioning', purchaseKind);
+
+    await persistOrder({ ...stored, printUpgradeStatus: 'offered', printUpgradeStripeSessionId: null, printUpgradeTargetFormat: null, printUpgradeAmountCents: null });
+    const retry = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, { createCheckoutSession: stripe, baseUrl: BASE_URL, now: minutesAfter(NOW, 1) });
+    assert.ok(retry.ok);
+    assert.equal(retry.stripeSessionId, 'cs_test_upgrade_1', purchaseKind);
+    assert.equal(created[1].idempotencyKey, created[0].idempotencyKey, purchaseKind);
+  }
+}));
+
+function orderFile(): string {
+  return path.join(process.env.HSB_ORDER_STORE_DIR!, `${ORDER_ID}.json`);
+}
+
+/**
+ * Another server instance commits: the store advances while this process's
+ * recent-commit entry does not. persistOrder would evict that entry, so the
+ * record is written straight to the store.
+ */
+async function commitFromAnotherInstance(patch: (order: OrderRecord) => Partial<OrderRecord>): Promise<OrderRecord> {
+  const current = (await getOrder(ORDER_ID))!;
+  writeFileSync(orderFile(), JSON.stringify({ ...current, ...patch(current) }, null, 2), 'utf8');
+  const stored = (await getOrder(ORDER_ID))!;
+  const recent = await readOrderVersioned(ORDER_ID, { preferRecentCommit: true });
+  assert.notDeepEqual(recent?.order, stored, 'precondition: this process still holds the superseded commit');
+  return stored;
+}
+
+test('open: a stale recent commit never releases a URL or retries the provider after another instance changed the order', withLocalStore(async () => {
+  const changes: Array<[string, string, (order: OrderRecord) => Partial<OrderRecord>]> = [
+    ['legacy checkout landed', 'checkout_busy', () => ({
+      printUpgradeStatus: 'checkout_open', printUpgradeStripeSessionId: LATE_LEGACY_SESSION, printUpgradeTargetFormat: 'premium', printUpgradeAmountCents: 4500,
+    })],
+    ['offer revoked', 'offer_revoked', (order) => ({
+      printUpgradeOffer: { ...order.printUpgradeOffer!, revokedAt: NOW, revokedReason: 'operator' }, printUpgradeStatus: 'cancelled',
+    })],
+    ['offer consumed', 'offer_consumed', (order) => ({
+      printUpgradeOffer: { ...order.printUpgradeOffer!, consumedAt: NOW },
+    })],
+    ['lock bound to another offer', 'checkout_busy', (order) => ({
+      printUpgradeLock: { ...order.printUpgradeLock!, offerId: 'puo_other' },
+    })],
+  ];
+  for (const purchaseKind of ['upgrade', 'extra_copy'] as const) {
+    for (const priorLock of ['open', 'provisioning'] as const) {
+      for (const [change, reason, patch] of changes) {
+        const label = `${purchaseKind}, ${priorLock}, ${change}`;
+        const { token, premium, classic } = await quotedOfferOfKind(purchaseKind);
+        await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, { createCheckoutSession: fakeStripe([], { fail: priorLock === 'provisioning' }), baseUrl: BASE_URL, now: NOW });
+        assert.equal((await getOrder(ORDER_ID))!.printUpgradeLock?.status, priorLock, label);
+        await commitFromAnotherInstance(patch);
+        const bytes = readFileSync(orderFile(), 'utf8');
+
+        const created: { params: PrintUpgradeCheckoutSessionCreate; idempotencyKey: string }[] = [];
+        // Same quote (reuse or same-key retry), then the other format (alternate open URL).
+        for (const quote of [premium, classic]) {
+          const result = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: quote.quoteId }, { createCheckoutSession: fakeStripe(created), baseUrl: BASE_URL, now: minutesAfter(NOW, 1) });
+          assert.deepEqual(result, { ok: false, reason }, `${label}, ${quote.targetFormat}`);
+        }
+        assert.equal(created.length, 0, `${label}: no provider call`);
+        assert.equal(readFileSync(orderFile(), 'utf8'), bytes, `${label}: no write`);
+      }
+    }
+  }
+}));
+
+const legacyPayment = {stripeSessionId: LATE_LEGACY_SESSION, targetFormat: 'premium', amountCents: 4500, paymentIntentId: 'pi_legacy_other'} as const;
+
+test('legacy settlement rereads a newer remote checkout before refusing a payment', withLocalStore(async () => {
+  await quotedOffer();
+  await commitFromAnotherInstance(() => ({ printUpgradeStatus: 'checkout_open', printUpgradeStripeSessionId: LATE_LEGACY_SESSION,
+    printUpgradeTargetFormat: 'premium', printUpgradeAmountCents: 4500 }));
+  assert.equal((await recordPrintUpgradePaymentResult(ORDER_ID, legacyPayment))?.outcome, 'paid');
+  assert.equal((await recordPrintUpgradePaymentResult(ORDER_ID, legacyPayment))?.outcome, 'replay');
+}));
+
+test('an already open at-cost upgrade cannot settle again after a legacy payment', withLocalStore(async () => {
+  const {token, premium} = await quotedOffer();
+  await openPrintUpgradeCheckout(ORDER_ID, {token, quoteId: premium.quoteId}, {createCheckoutSession: fakeStripe([]), baseUrl: BASE_URL, now: NOW});
+  assert.equal((await landLegacyCheckout()).printUpgradeLock?.status, 'open');
+  const first = await recordPrintUpgradePaymentResult(ORDER_ID, legacyPayment);
+  assert.equal(first?.outcome, 'paid');
+  const session = paidSession({metadata: {kind: PRINT_UPGRADE_STRIPE_KIND, orderId: ORDER_ID, targetFormat: 'premium', quoteId: premium.quoteId}});
+  for (let i=0; i<2; i++) assert.deepEqual(await settlePrintUpgradeAtCostSession(session, {now: NOW}), {outcome:'conflict_recorded', reason:'print_upgrade_already_paid'});
+  const stored = (await getOrder(ORDER_ID))!;
+  assert.equal(stored.printUpgradeStripeSessionId, LATE_LEGACY_SESSION);
+  assert.equal(stored.printCopyPurchases?.length ?? 0, 0);
+  assert.equal(stored.auditEvents?.filter(e=>e.type==='print_upgrade_settlement_conflict').length, 1);
+}));
+
+for (const event of ['paid', 'expired'] as const) {
+  test(`webhook: ${event} honors a Session bound by another instance despite cached provisioning`, withLocalStore(async () => {
+    const { token, premium } = await quotedOffer();
+    await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, { createCheckoutSession: fakeStripe([], { fail: true }), baseUrl: BASE_URL, now: NOW });
+    const session = paidSession({ metadata: { kind: PRINT_UPGRADE_STRIPE_KIND, orderId: ORDER_ID, targetFormat: 'premium', quoteId: premium.quoteId } });
+    await commitFromAnotherInstance(order => ({
+      printUpgradeLock: { ...order.printUpgradeLock!, status: 'open', stripeSessionId: session.id, checkoutUrl: 'https://checkout.stripe.test/bound' },
+      printUpgradeStatus: 'checkout_open', printUpgradeStripeSessionId: session.id,
+      printUpgradeTargetFormat: 'premium', printUpgradeAmountCents: premium.totalCents,
+    }));
+    const result = event === 'paid' ? await settlePrintUpgradeAtCostSession(session, { now: NOW }) : await recordPrintUpgradeCheckoutExpired({id: session.id, metadata: session.metadata}, {now: NOW});
+    assert.equal(result.outcome, event);
+    assert.equal((await getOrder(ORDER_ID))!.printUpgradeLock?.status, event);
+  }));
+}
+
+test('open: a Session bound by another instance is reused from the authoritative record, without a provider call or a write', withLocalStore(async () => {
+  const { token, premium, classic } = await quotedOffer();
+  await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, { createCheckoutSession: fakeStripe([], { fail: true }), baseUrl: BASE_URL, now: NOW });
+  const url = 'https://checkout.stripe.test/other-instance';
+  await commitFromAnotherInstance((order) => ({
+    printUpgradeLock: { ...order.printUpgradeLock!, status: 'open', stripeSessionId: 'cs_test_other_instance', checkoutUrl: url },
+    printUpgradeStatus: 'checkout_open',
+    printUpgradeStripeSessionId: 'cs_test_other_instance',
+    printUpgradeTargetFormat: 'premium',
+    printUpgradeAmountCents: premium.totalCents,
+  }));
+  const bytes = readFileSync(orderFile(), 'utf8');
+  const created: { params: PrintUpgradeCheckoutSessionCreate; idempotencyKey: string }[] = [];
+  const deps = { createCheckoutSession: fakeStripe(created), baseUrl: BASE_URL, now: minutesAfter(NOW, 1) };
+  for (let click = 0; click < 2; click += 1) {
+    const reused = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, deps);
+    assert.ok(reused.ok);
+    assert.equal(reused.reused, true);
+    assert.equal(reused.url, url);
+    assert.equal(reused.stripeSessionId, 'cs_test_other_instance');
+  }
+  const other = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: classic.quoteId }, deps);
+  assert.deepEqual(other, { ok: false, reason: 'checkout_already_open', open: { targetFormat: 'premium', totalCents: premium.totalCents, url, expiresAt: minutesAfter(NOW, 60) } });
+  assert.equal(created.length, 0);
+  assert.equal(readFileSync(orderFile(), 'utf8'), bytes, 'reuse is a no-op on the record');
+}));
+
+test('open: a lock that disagrees with its quote is neither released nor retried', withLocalStore(async () => {
+  for (const priorLock of ['open', 'provisioning'] as const) {
+    const { token, premium, classic } = await quotedOffer();
+    await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: premium.quoteId }, { createCheckoutSession: fakeStripe([], { fail: priorLock === 'provisioning' }), baseUrl: BASE_URL, now: NOW });
+    const current = (await getOrder(ORDER_ID))!;
+    await persistOrder({ ...current, printUpgradeLock: { ...current.printUpgradeLock!, totalCents: premium.totalCents + 1 } });
+    const created: { params: PrintUpgradeCheckoutSessionCreate; idempotencyKey: string }[] = [];
+    for (const quote of [premium, classic]) {
+      const result = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: quote.quoteId }, { createCheckoutSession: fakeStripe(created), baseUrl: BASE_URL, now: minutesAfter(NOW, 1) });
+      assert.deepEqual(result, { ok: false, reason: 'checkout_busy' }, `${priorLock}, ${quote.targetFormat}`);
+    }
+    assert.equal(created.length, 0, priorLock);
+  }
+}));
+
+test('open: at-cost Sessions known to the lock, bound or superseded, are never mistaken for a legacy checkout', withLocalStore(async () => {
+  for (const purchaseKind of ['upgrade', 'extra_copy'] as const) {
+    const { token, premium } = await quotedOfferOfKind(purchaseKind);
+    const created: { params: PrintUpgradeCheckoutSessionCreate; idempotencyKey: string }[] = [];
+    const input = { token, quoteId: premium.quoteId };
+    const first = await openPrintUpgradeCheckout(ORDER_ID, input, { createCheckoutSession: fakeStripe(created), baseUrl: BASE_URL, now: NOW });
+    const second = await openPrintUpgradeCheckout(ORDER_ID, input, { createCheckoutSession: fakeStripe(created), baseUrl: BASE_URL, now: minutesAfter(NOW, 1) });
+    assert.ok(first.ok && second.ok);
+    assert.equal(second.reused, true, purchaseKind);
+    assert.equal(second.url, first.url, purchaseKind);
+    assert.equal(created.length, 1, purchaseKind);
+
+    // After the TTL, a replacement create with an unknown outcome leaves the
+    // summary naming the superseded at-cost Session. Its retry must still work.
+    const requoted = await quotePrintUpgradeAtCost(ORDER_ID, { token, shippingAddress: ADDRESS }, { provider, now: minutesAfter(NOW, 60) });
+    assert.ok(requoted.ok);
+    const next = requoted.quotes.find((q) => q.targetFormat === 'classic')!;
+    const failed = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: next.quoteId }, { createCheckoutSession: fakeStripe(created, { fail: true }), baseUrl: BASE_URL, now: minutesAfter(NOW, 61) });
+    assert.deepEqual(failed, { ok: false, reason: 'provider_failed' }, purchaseKind);
+    const pending = (await getOrder(ORDER_ID))!;
+    assert.equal(pending.printUpgradeStatus, 'checkout_open', purchaseKind);
+    assert.equal(pending.printUpgradeStripeSessionId, first.stripeSessionId, purchaseKind);
+    assert.deepEqual(pending.printUpgradeLock?.supersededStripeSessionIds, [first.stripeSessionId], purchaseKind);
+    const retry = await openPrintUpgradeCheckout(ORDER_ID, { token, quoteId: next.quoteId }, { createCheckoutSession: fakeStripe(created), baseUrl: BASE_URL, now: minutesAfter(NOW, 62) });
+    assert.ok(retry.ok);
+    assert.equal(retry.stripeSessionId, 'cs_test_upgrade_2', purchaseKind);
+    assert.equal(created[2].idempotencyKey, created[1].idempotencyKey, purchaseKind);
+  }
 }));
 
 test('open: an ambiguous provider failure leaves no payable lock behind; the same quote retries the same idempotency key without extending the Session', withLocalStore(async () => {

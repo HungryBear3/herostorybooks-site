@@ -8,12 +8,19 @@
  * beyond the first name the customer already knows.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { createOrderRecord, getOrder, persistOrder, type OrderRecord } from '../src/lib/orders.ts';
+import {
+  __resetOrderStoreAdapterFactoryForTests,
+  __setOrderStoreAdapterFactoryForTests,
+  createOrderRecord,
+  getOrder,
+  persistOrder,
+  type OrderRecord,
+} from '../src/lib/orders.ts';
 import { prepareCustomerPrintUpgradeOffer } from '../src/lib/print-upgrade-offer.ts';
 import type { PrintCostQuoteProvider } from '../src/lib/print-upgrade-quote.ts';
 import type { PrintUpgradeCheckoutSessionCreate } from '../src/lib/print-upgrade-checkout.ts';
@@ -218,6 +225,110 @@ test('checkout: unknown/expired quote is 409, provider failure is 503, bad token
   assert.deepEqual(await handlePrintUpgradeCheckoutPost(post('https://hsb.test/x', { token, quoteId: premium.quoteId }), ORDER_ID, failing), { status: 503, body: { error: 'provider_failed' } });
   assert.equal(d.created.length, 0);
   assert.notEqual((await getOrder(ORDER_ID))!.printUpgradeStatus, 'checkout_open');
+}));
+
+/** Another server instance commits: the store advances, this process's recent-commit entry does not. */
+async function commitFromAnotherInstance(patch: (order: OrderRecord) => Partial<OrderRecord>): Promise<void> {
+  const current = (await getOrder(ORDER_ID))!;
+  writeFileSync(path.join(process.env.HSB_ORDER_STORE_DIR!, `${ORDER_ID}.json`), JSON.stringify({ ...current, ...patch(current) }, null, 2), 'utf8');
+}
+
+function legacyCheckout(): Partial<OrderRecord> {
+  return { printUpgradeStatus: 'checkout_open', printUpgradeStripeSessionId: 'cs_test_legacy_late', printUpgradeTargetFormat: 'premium', printUpgradeAmountCents: 4500 };
+}
+
+async function openedCheckout() {
+  const token = await preparedToken();
+  const d = deps();
+  const quoted = await handlePrintUpgradeQuotePost(post('https://hsb.test/x', { token, shippingAddress: ADDRESS }), ORDER_ID, d);
+  const premium = (quoted.body.quotes as Array<Record<string, unknown>>).find((q) => q.targetFormat === 'premium')!;
+  const opened = await handlePrintUpgradeCheckoutPost(post('https://hsb.test/x', { token, quoteId: premium.quoteId }), ORDER_ID, d);
+  assert.equal(opened.status, 200);
+  return { token, d };
+}
+
+test('chooser: shows the open checkout only while the lock, offer, quote and summary agree', withLocalStore(async () => {
+  const { token, d } = await openedCheckout();
+  const chooser = () => handlePrintUpgradeOfferPost(post('https://hsb.test/x', { token }), ORDER_ID, d);
+  const good = await chooser();
+  assert.equal(good.status, 200);
+  assert.equal(good.body.status, 'checkout_open');
+  assert.deepEqual(good.body.openCheckout, { targetFormat: 'premium', totalCents: 2832, url: 'https://checkout.stripe.test/1', expiresAt: '2026-10-14T13:00:00.000Z' });
+
+  const bound = (await getOrder(ORDER_ID))!;
+  const mismatches: Array<[string, Partial<OrderRecord>]> = [
+    ['other offer', { printUpgradeLock: { ...bound.printUpgradeLock!, offerId: 'puo_other' } }],
+    ['other source', { printUpgradeLock: { ...bound.printUpgradeLock!, approvedSourceSha256: '0'.repeat(64) } }],
+    ['other amount', { printUpgradeLock: { ...bound.printUpgradeLock!, totalCents: 1 } }],
+    ['quote missing', { printUpgradeQuotes: [] }],
+    ['summary not open', { printUpgradeStatus: 'offered', printUpgradeStripeSessionId: null }],
+  ];
+  for (const [label, patch] of mismatches) {
+    await persistOrder({ ...bound, ...patch });
+    const res = await chooser();
+    assert.equal(res.status, 200, label);
+    assert.equal(res.body.status, 'offered', label);
+    assert.equal('openCheckout' in res.body, false, label);
+    assert.equal(JSON.stringify(res.body).includes('checkout.stripe.test'), false, label);
+  }
+}));
+
+test('chooser: an outstanding legacy checkout is refused without a URL, and only a valid token learns that', withLocalStore(async () => {
+  const { token, d } = await openedCheckout();
+  await commitFromAnotherInstance(legacyCheckout);
+  const before = await getOrder(ORDER_ID);
+  const refused = await handlePrintUpgradeOfferPost(post('https://hsb.test/x', { token }), ORDER_ID, d);
+  assert.deepEqual(refused, { status: 409, body: { error: 'checkout_busy' } });
+  const guessed = await handlePrintUpgradeOfferPost(post('https://hsb.test/x', { token: 'a'.repeat(48) }), ORDER_ID, d);
+  assert.deepEqual(guessed, { status: 404, body: { error: 'not_found' } });
+  assert.deepEqual(await getOrder(ORDER_ID), before);
+}));
+
+test('chooser: decides from the versioned store read, not from an ordinary read that can lag it', withLocalStore(async () => {
+  const { token, d } = await openedCheckout();
+  const lagging = (await getOrder(ORDER_ID))!;
+  const current: OrderRecord = { ...lagging, printUpgradeOffer: { ...lagging.printUpgradeOffer!, revokedAt: NOW, revokedReason: 'operator' } };
+  let reads = 0;
+  __setOrderStoreAdapterFactoryForTests(() => ({
+    kind: 'test',
+    async readVersioned() { reads += 1; return { body: JSON.stringify(current), version: 'v2' }; },
+    async createIfAbsent() { throw new Error('chooser must not write'); },
+    async replaceIfVersion() { throw new Error('chooser must not write'); },
+  }));
+  try {
+    const res = await handlePrintUpgradeOfferPost(post('https://hsb.test/x', { token }), ORDER_ID, d);
+    assert.deepEqual(res, { status: 404, body: { error: 'not_found' } });
+    assert.equal(reads, 1);
+  } finally {
+    __resetOrderStoreAdapterFactoryForTests();
+  }
+}));
+
+test('quote: an outstanding legacy checkout is refused before the provider, and quotes are withheld if one lands during pricing', withLocalStore(async () => {
+  const token = await preparedToken();
+  const offered = (await getOrder(ORDER_ID))!;
+  let calls = 0;
+  const counting: PrintCostQuoteProvider = { async quote(request) { calls += 1; return provider.quote(request); } };
+  const request = (bearer = token) => post('https://hsb.test/x', { token: bearer, shippingAddress: ADDRESS });
+
+  await commitFromAnotherInstance(legacyCheckout);
+  const before = await getOrder(ORDER_ID);
+  assert.deepEqual(await handlePrintUpgradeQuotePost(request(), ORDER_ID, deps({ quoteProvider: () => counting })), { status: 409, body: { error: 'checkout_busy' } });
+  assert.deepEqual(await handlePrintUpgradeQuotePost(request('a'.repeat(48)), ORDER_ID, deps({ quoteProvider: () => counting })), { status: 404, body: { error: 'not_found' } });
+  assert.equal(calls, 0);
+  assert.deepEqual(await getOrder(ORDER_ID), before);
+
+  await persistOrder(offered);
+  const racing: PrintCostQuoteProvider = {
+    async quote(input) {
+      await commitFromAnotherInstance(legacyCheckout);
+      return provider.quote(input);
+    },
+  };
+  assert.deepEqual(await handlePrintUpgradeQuotePost(request(), ORDER_ID, deps({ quoteProvider: () => racing })), { status: 409, body: { error: 'checkout_busy' } });
+  const after = (await getOrder(ORDER_ID))!;
+  assert.equal(after.printUpgradeStripeSessionId, 'cs_test_legacy_late', 'the legacy marker survives the quote commit');
+  assert.equal(after.printUpgradeStatus, 'checkout_open');
 }));
 
 test('admin offer: requires the ops key, verifies the approved source, and returns the one-time link + email draft without sending', withLocalStore(async () => {

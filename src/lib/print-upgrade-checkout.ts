@@ -16,23 +16,24 @@
  * print-upgrades.ts is not consulted anywhere here.
  */
 import {
-  withOrderTransaction,
   type OrderRecord,
   type PrintCopyPurchaseV1,
   type PrintUpgradeLockV1,
+  type PrintUpgradeOfferV1,
   type PrintUpgradeQuoteV1,
   type ShippingAddress,
 } from './orders.ts';
 import { normalizeDeliveryPhone } from './print-delivery-contact.ts';
 import {
   authorizePrintUpgradeOffer,
+  hasOutstandingLegacyCheckout,
   isPrintUpgradeTargetFormat,
   type PrintUpgradeOfferDenial,
   type PrintUpgradeTargetFormat,
 } from './print-upgrade-offer.ts';
 import { isPrintUpgradeLockLive } from './print-upgrade-lock.ts';
 import { isQuoteLive } from './print-upgrade-quote.ts';
-import { recordPrintUpgradeSettlementConflict } from './print-upgrades.ts';
+import { hasSettledPrintUpgrade, recordPrintUpgradeSettlementConflict, withAuthoritativeAborts } from './print-upgrades.ts';
 
 export const PRINT_UPGRADE_STRIPE_KIND = 'print_upgrade_at_cost';
 /** Stripe allows 30 minutes to 24 hours. */
@@ -180,8 +181,37 @@ type ClaimOutcome =
   | { kind: 'proceed'; lock: PrintUpgradeLockV1; quote: PrintUpgradeQuoteV1; order: OrderRecord }
   | { kind: 'done'; result: OpenPrintUpgradeCheckoutResult };
 
-function lockIsOpenNow(lock: PrintUpgradeLockV1, nowMs: number): boolean {
-  return lock.status === 'open' && Boolean(lock.stripeSessionId) && Date.parse(lock.expiresAt) > nowMs;
+
+
+/** Does this lock carry exactly the terms of this offer and this quote? */
+function lockMatchesQuote(orderId: string, lock: PrintUpgradeLockV1, offer: PrintUpgradeOfferV1, quote: PrintUpgradeQuoteV1): boolean {
+  return lock.offerId === offer.offerId
+    && quote.offerId === offer.offerId
+    && lock.quoteId === quote.quoteId
+    && lock.idempotencyKey === printUpgradeCheckoutIdempotencyKey(orderId, quote.quoteId)
+    && lock.purchaseKind === (offer.purchaseKind ?? 'upgrade')
+    && lock.approvedSourceSha256 === offer.approvedSource.sha256
+    && lock.quantity === (quote.quantity ?? 1)
+    && lock.targetFormat === quote.targetFormat
+    && lock.currency === quote.currency
+    && lock.totalCents === quote.totalCents
+    && lock.recipientName === quote.shippingAddress.name;
+}
+
+/**
+ * Pure: the open checkout whose URL may be shown to the holder of `offer`, or
+ * null. The lock must be live and bound, match the offer and its own quote
+ * exactly, and be the Session the order summary names. Callers must pass an
+ * authoritatively read order that `authorizePrintUpgradeOffer` accepted.
+ */
+export function releasableOpenCheckout(order: OrderRecord, offer: PrintUpgradeOfferV1, nowMs: number): OpenCheckoutSummary | null {
+  const lock = order.printUpgradeLock ?? null;
+  if (!lock || lock.status !== 'open' || !isPrintUpgradeLockLive(lock, nowMs)) return null;
+  if (!lock.stripeSessionId || !lock.checkoutUrl) return null;
+  if (order.printUpgradeStatus !== 'checkout_open' || order.printUpgradeStripeSessionId !== lock.stripeSessionId) return null;
+  const quote = (order.printUpgradeQuotes ?? []).find((q) => q.quoteId === lock.quoteId && q.offerId === offer.offerId);
+  if (!quote || !lockMatchesQuote(order.id, lock, offer, quote)) return null;
+  return { targetFormat: lock.targetFormat, totalCents: lock.totalCents, url: lock.checkoutUrl, expiresAt: lock.expiresAt };
 }
 
 function supersededIds(lock: PrintUpgradeLockV1 | null | undefined): string[] {
@@ -210,7 +240,7 @@ async function recordCheckoutCreateFailure(
   now: string,
 ): Promise<void> {
   try {
-    await withOrderTransaction<null>(
+    await withAuthoritativeAborts<null>(
       orderId,
       (current) => {
         const pending = current.printUpgradeLock ?? null;
@@ -259,11 +289,15 @@ export async function openPrintUpgradeCheckout(
   const nowDate = new Date(now);
   const quoteId = typeof input.quoteId === 'string' ? input.quoteId.trim() : '';
 
-  const claim = await withOrderTransaction<ClaimOutcome>(
+  const claim = await withAuthoritativeAborts<ClaimOutcome>(
     orderId,
     (current) => {
       const access = authorizePrintUpgradeOffer(current, input.token, nowDate);
       if (access.ok === false) return { abort: { kind: 'done', result: { ok: false, reason: access.reason } } };
+      // A legacy Session may have appeared since the offer was prepared. Until
+      // it is resolved, nothing at-cost may be opened, retried or reused, for
+      // any purchase kind. Checked before every lock branch and provider call.
+      if (hasOutstandingLegacyCheckout(current)) return { abort: { kind: 'done', result: { ok: false, reason: 'checkout_busy' } } };
       const offer = access.offer;
       const quote = quoteId
         ? (current.printUpgradeQuotes ?? []).find((q) => q.quoteId === quoteId && q.offerId === offer.offerId) ?? null
@@ -275,8 +309,15 @@ export async function openPrintUpgradeCheckout(
       }
 
       const existing = current.printUpgradeLock ?? null;
+      if (existing && existing.offerId !== offer.offerId && isPrintUpgradeLockLive(existing, nowMs)) {
+        // A payable Session may exist under an offer this token does not hold.
+        return { abort: { kind: 'done', result: { ok: false, reason: 'checkout_busy' } } };
+      }
       if (existing && existing.offerId === offer.offerId) {
-        if (lockIsOpenNow(existing, nowMs)) {
+        if (existing.status === 'open' && isPrintUpgradeLockLive(existing, nowMs)) {
+          const open = releasableOpenCheckout(current, offer, nowMs);
+          // Live but inconsistent: neither release its URL nor supersede it.
+          if (!open) return { abort: { kind: 'done', result: { ok: false, reason: 'checkout_busy' } } };
           if (existing.quoteId === quote.quoteId && existing.stripeSessionId && existing.checkoutUrl) {
             return { abort: { kind: 'done', result: { ok: true, url: existing.checkoutUrl, stripeSessionId: existing.stripeSessionId, lock: existing, reused: true } } };
           }
@@ -286,12 +327,15 @@ export async function openPrintUpgradeCheckout(
               result: {
                 ok: false,
                 reason: 'checkout_already_open',
-                open: { targetFormat: existing.targetFormat, totalCents: existing.totalCents, url: existing.checkoutUrl, expiresAt: existing.expiresAt },
+                open,
               },
             },
           };
         }
         if (existing.status === 'provisioning' && existing.quoteId === quote.quoteId) {
+          if (!lockMatchesQuote(orderId, existing, offer, quote)) {
+            return { abort: { kind: 'done', result: { ok: false, reason: 'checkout_busy' } } };
+          }
           // Retry the SAME Stripe idempotency key without extending the
           // original Session expiry or changing its locked parameters. If the
           // earlier attempt did create a Session, Stripe hands back that one;
@@ -387,16 +431,20 @@ export async function openPrintUpgradeCheckout(
   }
   const url = session.url;
 
-  return withOrderTransaction<OpenPrintUpgradeCheckoutResult>(
+  return withAuthoritativeAborts<OpenPrintUpgradeCheckoutResult>(
     orderId,
     (current) => {
       const access = authorizePrintUpgradeOffer(current, input.token, nowDate);
       if (access.ok === false) return { abort: { ok: false, reason: access.reason } };
+      // A legacy Session landed during the provider call: binding would erase
+      // its marker and release a second payable URL. Leave the lock pending so
+      // a same-key retry can resolve it, or the Session TTL can end it.
+      if (hasOutstandingLegacyCheckout(current)) return { abort: { ok: false, reason: 'checkout_busy' } };
       const pending = current.printUpgradeLock ?? null;
-      if (!pending || pending.quoteId !== lock.quoteId || pending.idempotencyKey !== lock.idempotencyKey) {
+      if (!pending || pending.expiresAt !== lock.expiresAt || !lockMatchesQuote(orderId, pending, access.offer, quote)) {
         return { abort: { ok: false, reason: 'checkout_busy' } };
       }
-      if (pending.status === 'open' && pending.stripeSessionId === session.id && pending.checkoutUrl) {
+      if (pending.status === 'open' && pending.stripeSessionId === session.id && pending.checkoutUrl && releasableOpenCheckout(current, access.offer, nowMs)) {
         return { abort: { ok: true, url: pending.checkoutUrl, stripeSessionId: session.id, lock: pending, reused: true } };
       }
       if (pending.status !== 'provisioning') return { abort: { ok: false, reason: 'checkout_busy' } };
@@ -493,6 +541,9 @@ function settlementMismatch(
   if (current.refundedAt || current.stripeRefundId || current.refundClaimId) return { reason: 'order_refunded' };
   if (lock.purchaseKind === 'upgrade' && current.bookFormat !== 'digital') return { reason: 'not_digital_order' };
   if (lock.purchaseKind === 'upgrade' && current.printJobId) return { reason: 'print_job_exists' };
+  if (lock.purchaseKind === 'upgrade' && (current.printUpgradeStatus === 'paid' || hasSettledPrintUpgrade(current))) {
+    return { reason: 'print_upgrade_already_paid' };
+  }
   const quote = (current.printUpgradeQuotes ?? []).find((q) => q.quoteId === quoteId && q.offerId === lock.offerId) ?? null;
   if (!quote) return { reason: 'quote_missing' };
   if (quote.totalCents !== lock.totalCents || quote.targetFormat !== lock.targetFormat) return { reason: 'quote_lock_mismatch' };
@@ -527,7 +578,7 @@ export async function settlePrintUpgradeAtCostSession(
   }
 
   type Outcome = { kind: 'paid'; order: OrderRecord } | { kind: 'replay' } | { kind: 'conflict'; reason: string } | { kind: 'not_found' };
-  const outcome = await withOrderTransaction<Outcome>(
+  const outcome = await withAuthoritativeAborts<Outcome>(
     orderId,
     (current) => {
       if ((current.printCopyPurchases ?? []).some((purchase) => purchase.stripeSessionId === session.id)) {
@@ -658,7 +709,7 @@ export async function recordPrintUpgradeCheckoutExpired(
   if (session.metadata?.kind !== PRINT_UPGRADE_STRIPE_KIND || typeof orderId !== 'string' || !orderId) {
     return { outcome: 'invalid_metadata' };
   }
-  return withOrderTransaction<ExpirePrintUpgradeResult>(
+  return withAuthoritativeAborts<ExpirePrintUpgradeResult>(
     orderId,
     (current) => {
       const lock = current.printUpgradeLock ?? null;

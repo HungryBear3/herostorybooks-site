@@ -10,14 +10,16 @@
  * an email address, a shipping address, or the token.
  */
 import { isAdminAuthedFromRequest } from './admin-auth.ts';
-import { getOrder, type OrderRecord } from './orders.ts';
+import { readOrderVersioned, type OrderRecord } from './orders.ts';
 import {
   openPrintUpgradeCheckout,
+  releasableOpenCheckout,
   type CreatePrintUpgradeCheckoutSession,
 } from './print-upgrade-checkout.ts';
 import { buildPrintUpgradeOfferEmail } from './print-upgrade-email.ts';
 import {
   authorizePrintUpgradeOffer,
+  hasOutstandingLegacyCheckout,
   prepareCustomerPrintUpgradeOffer,
   type PrintUpgradeOfferDenial,
 } from './print-upgrade-offer.ts';
@@ -51,6 +53,16 @@ function tokenFrom(body: Record<string, unknown>): string | null {
   return typeof body.token === 'string' && TOKEN.test(body.token) ? body.token : null;
 }
 
+/** The store's current record, bypassing the recent-commit cache and ordinary public reads. */
+async function readCurrentOrder(orderId: string): Promise<OrderRecord | null> {
+  return (await readOrderVersioned(orderId))?.order ?? null;
+}
+
+/** Answered only after the token has been authorized, so it reveals nothing to a guess. */
+function checkoutBusy<R>(deps: PrintUpgradeRouteDeps<R>): R {
+  return deps.json({ error: 'checkout_busy' }, 409);
+}
+
 function notFound<R>(deps: PrintUpgradeRouteDeps<R>): R {
   return deps.json({ error: 'not_found' }, 404);
 }
@@ -79,18 +91,16 @@ export async function handlePrintUpgradeOfferPost<R>(request: Request, orderId: 
   const body = await readJson(request);
   const token = tokenFrom(body);
   if (!token) return notFound(deps);
-  const order = await getOrder(orderId);
+  const order = await readCurrentOrder(orderId);
   if (!order) return notFound(deps);
   const now = new Date(deps.now?.() ?? new Date().toISOString());
   const access = authorizePrintUpgradeOffer(order, token, now);
   if (access.ok === false) return notFound(deps);
   const offer = access.offer;
-  const lock = order.printUpgradeLock ?? null;
-  const open = lock && lock.status === 'open' && Date.parse(lock.expiresAt) > now.getTime()
-    ? { targetFormat: lock.targetFormat, totalCents: lock.totalCents, url: lock.checkoutUrl, expiresAt: lock.expiresAt }
-    : null;
+  if (hasOutstandingLegacyCheckout(order)) return checkoutBusy(deps);
+  const open = releasableOpenCheckout(order, offer, now.getTime());
   return deps.json({
-    status: order.printUpgradeStatus === 'checkout_open' && open ? 'checkout_open' : 'offered',
+    status: open ? 'checkout_open' : 'offered',
     bookTitle: bookTitle(order),
     pageCount: offer.approvedSource.pageCount,
     purchaseKind: offer.purchaseKind ?? 'upgrade',
@@ -113,14 +123,17 @@ export async function handlePrintUpgradeQuotePost<R>(request: Request, orderId: 
   const token = tokenFrom(body);
   if (!token) return notFound(deps);
 
+  // Fail closed on identity first, then on an unresolved legacy Session, before
+  // the provider is contacted or its availability is admitted.
+  const order = await readCurrentOrder(orderId);
+  if (!order || !authorizePrintUpgradeOffer(order, token, new Date(deps.now?.() ?? Date.now())).ok) return notFound(deps);
+  if (hasOutstandingLegacyCheckout(order)) return checkoutBusy(deps);
+
   let provider: PrintCostQuoteProvider;
   try {
     provider = deps.quoteProvider();
   } catch (error) {
     console.error(`[print-upgrade] quote provider unavailable: ${error instanceof Error ? error.message.slice(0, 200) : 'unknown'}`);
-    // Still fail closed on identity before admitting the provider is down.
-    const order = await getOrder(orderId);
-    if (!order || !authorizePrintUpgradeOffer(order, token, new Date(deps.now?.() ?? Date.now())).ok) return notFound(deps);
     return deps.json({ error: 'quote_unavailable' }, 503);
   }
 
@@ -131,6 +144,9 @@ export async function handlePrintUpgradeQuotePost<R>(request: Request, orderId: 
     if (isDenial(result.reason)) return notFound(deps);
     return deps.json({ error: 'quote_unavailable' }, 503);
   }
+  // `result.order` is the record the quote CAS just committed, so a legacy
+  // Session that landed while the provider was pricing is visible here.
+  if (hasOutstandingLegacyCheckout(result.order)) return checkoutBusy(deps);
   return deps.json({
     destinationZip: result.quotes[0]?.shippingAddress.zip ?? null,
     quotes: result.quotes.map((q) => ({
