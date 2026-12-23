@@ -46,6 +46,7 @@ import {
   projectConfirmationEmailEnvelopeRefIfValid,
   type ConfirmationEmailOperatorView,
 } from './confirmation-envelope-ref.ts';
+import { isAutomaticRetryAvailable } from './approved-proof-policy.ts';
 
 /**
  * Re-exported so the operator view's shape is reachable from the module that
@@ -83,6 +84,12 @@ export interface AdminOrderAttention {
 
 /** One row of the admin orders list. Exactly these keys, always. */
 export interface AdminOrderListItem {
+  /**
+   * Server-derived, PII-free Retry affordance from the single pure predicate
+   * in approved-proof-policy.ts. Always emitted by the list projection; the
+   * client trusts only `=== true`. The server action re-checks regardless.
+   */
+  automaticRetryAvailable?: boolean;
   id: string;
   childName: string;
   email: string;
@@ -196,6 +203,7 @@ export const ADMIN_ORDER_LIST_ITEM_KEYS = [
   'checkoutTracking',
   'stage',
   'attention',
+  'automaticRetryAvailable',
 ] as const;
 
 export const ADMIN_ORDER_DETAIL_KEYS = [
@@ -290,6 +298,7 @@ function projectConfirmation(order: OrderRecord): ConfirmationEmailOperatorView 
 export function toAdminOrderListItem(order: OrderRecord): AdminOrderListItem {
   const projected: AdminOrderListItem = {
     id: order.id,
+    automaticRetryAvailable: isAutomaticRetryAvailable(order),
     childName: order.childName,
     email: order.email,
     createdAt: order.createdAt,

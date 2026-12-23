@@ -22,6 +22,7 @@ import { calculateCoverDimensions, submitPrintJob } from './lulu.ts';
 import { printDeliveryContactRefusal } from './print-delivery-contact.ts';
 import { sendDigitalDeliveryEmail, sendProofReadyEmail, sendLifecycleEmail, sendOperatorFailureAlert } from './order-email.ts';
 import { proofRenderSourceFingerprint, proofStoryFromPageArtifacts } from './review-source-identity.ts';
+import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
 
 // ── Per-page artifact selection (proof rebuild) ───────────────────────────────
 
@@ -131,6 +132,7 @@ type KickoffClaimResult =
   | { kind: 'payment_no_longer_paid' }
   | { kind: 'policy_not_auto' }
   | { kind: 'media_story_manual_review_required' }
+  | { kind: 'approved_proof_immutable' }
   | { kind: 'not_found' };
 
 async function claimFulfillmentKickoff(orderId: string): Promise<KickoffClaimResult> {
@@ -160,6 +162,11 @@ async function claimFulfillmentKickoff(orderId: string): Promise<KickoffClaimRes
       const cur = current.fulfillmentStatus;
       if (cur === 'complete' || cur === 'delivery_email_failed') {
         return { abort: { kind: 'skipped_already_complete', fulfillmentStatus: cur } };
+      }
+      // Approval is immutable for every format: refuse before a lease exists and
+      // before any story, image, render or upload work can be spent.
+      if (hasApprovalEvidence(current)) {
+        return { abort: { kind: 'approved_proof_immutable' } };
       }
 
       const claimedAtMs = current.fulfillmentKickoffAt
@@ -198,22 +205,38 @@ async function claimFulfillmentKickoff(orderId: string): Promise<KickoffClaimRes
   );
 }
 
+/**
+ * Authoritative financial/policy holds. They always outrank approval: a leased
+ * or releasing worker must make no write onto a record that matches.
+ */
+function fulfillmentHeldByPaymentOrPolicy(current: OrderRecord): boolean {
+  return current.paymentStatus !== 'paid'
+    || Boolean(current.refundedAt)
+    || Boolean(current.stripeRefundId)
+    || Boolean(current.refundClaimId)
+    || current.fulfillmentMode !== 'auto'
+    || current.internalDisposition != null;
+}
+
 async function startClaimedFulfillment(
   orderId: string,
   claimId: string,
-): Promise<OrderRecord | null> {
-  return withOrderTransaction<OrderRecord | null>(
+): Promise<OrderRecord | typeof APPROVED_PROOF_IMMUTABLE | null> {
+  return withOrderTransaction<OrderRecord | typeof APPROVED_PROOF_IMMUTABLE | null>(
     orderId,
     (current) => {
       if (current.fulfillmentKickoffId !== claimId) {
         return { abort: null };
       }
+      // Financial/policy holds are authoritative and outrank approval: a stale
+      // start makes no write onto a refunded, disputed or held record.
       if (current.paymentStatus !== 'paid' || current.refundedAt || current.stripeRefundId) {
         return { abort: null };
       }
       if (current.fulfillmentMode !== 'auto' || current.internalDisposition != null) {
         return { abort: null };
       }
+      if (hasApprovalEvidence(current)) return { abort: APPROVED_PROOF_IMMUTABLE };
       if (hasMediaBackedCustomStorySource(current)) return { abort: null };
       const cur = current.fulfillmentStatus;
       if (cur && cur !== 'not_started' && !RECOVERABLE_FULFILLMENT_STATUSES.has(cur)) {
@@ -237,18 +260,25 @@ async function updateClaimedFulfillmentState(
   claimId: string,
   patch: Partial<OrderRecord>,
 ): Promise<OrderRecord | null> {
-  return withOrderTransaction<OrderRecord | null>(
+  const outcome = await claimedFulfillmentTransition(orderId, claimId, patch);
+  return outcome === APPROVED_PROOF_IMMUTABLE ? null : outcome;
+}
+
+async function claimedFulfillmentTransition(
+  orderId: string,
+  claimId: string,
+  patch: Partial<OrderRecord>,
+): Promise<OrderRecord | typeof APPROVED_PROOF_IMMUTABLE | null> {
+  return withOrderTransaction<OrderRecord | typeof APPROVED_PROOF_IMMUTABLE | null>(
     orderId,
     (current) => {
       if (current.fulfillmentKickoffId !== claimId) return { abort: null };
-      if (
-        current.paymentStatus !== 'paid'
-        || current.refundedAt
-        || current.stripeRefundId
-        || current.refundClaimId
-        || current.fulfillmentMode !== 'auto'
-        || current.internalDisposition != null
-      ) return { abort: null };
+      // Financial/policy holds are authoritative and outrank approval: a stale
+      // worker exits without writing onto a refunded, disputed or held record.
+      if (fulfillmentHeldByPaymentOrPolicy(current)) return { abort: null };
+      // A leased writer may not advance, heartbeat or annotate an order whose
+      // proof was approved while it ran; the approved record stays untouched.
+      if (hasApprovalEvidence(current)) return { abort: APPROVED_PROOF_IMMUTABLE };
       const updated = applyFulfillmentPatchTo(current, {
         ...patch,
         // Heartbeat active claims, but allow the owning worker to close its
@@ -268,10 +298,61 @@ async function requireClaimedFulfillmentState(
   claimId: string,
   patch: Partial<OrderRecord>,
 ): Promise<OrderRecord> {
-  const updated = await updateClaimedFulfillmentState(orderId, claimId, patch);
+  const updated = await claimedFulfillmentTransition(orderId, claimId, patch);
+  if (updated === APPROVED_PROOF_IMMUTABLE) throw new Error(APPROVED_PROOF_IMMUTABLE);
   if (!updated) throw new Error('fulfillment_claim_lost_or_policy_blocked');
   return updated;
 }
+
+/**
+ * Approval landed while this run held its lease. Release ONLY the lease and
+ * record the fixed reason code, bound to the exact claim. Proof identity,
+ * pages, approval and audit evidence are never written here. A mid-run
+ * lifecycle state becomes failed_manual_review so the order is not stranded as
+ * in progress; any other status is left as it is. Failure keeps the lease held.
+ */
+async function releaseApprovedFulfillmentClaim(orderId: string, claimId: string): Promise<void> {
+  try {
+    await withOrderTransaction<null>(
+      orderId,
+      (current) => {
+        if (current.fulfillmentKickoffId !== claimId) return { abort: null };
+        // Recheck the same authoritative holds inside this CAS: a refund,
+        // dispute, refund claim, manual hold or disposition that landed after
+        // the refusal decision is never overwritten by this release.
+        if (fulfillmentHeldByPaymentOrPolicy(current)) return { abort: null };
+        const status = current.fulfillmentStatus;
+        const next: OrderRecord = {
+          ...current,
+          ...(status && RECOVERABLE_FULFILLMENT_STATUSES.has(status)
+            ? { fulfillmentStatus: 'failed_manual_review' as const }
+            : {}),
+          fulfillmentKickoffId: null,
+          fulfillmentKickoffAt: null,
+          fulfillmentLastError: APPROVED_PROOF_IMMUTABLE,
+          updatedAt: new Date().toISOString(),
+        };
+        return { commit: next, result: null };
+      },
+      { notFound: () => null },
+    );
+  } catch (err) {
+    console.error(`[fulfillment] approved-proof lease release failed for ${orderId}:`, err);
+  }
+}
+
+function approvedRefusalOrThrow(err: unknown): typeof APPROVED_PROOF_IMMUTABLE {
+  if (err instanceof Error && err.message === APPROVED_PROOF_IMMUTABLE) return APPROVED_PROOF_IMMUTABLE;
+  throw err;
+}
+
+/**
+ * Approval landed after this run committed its new proof but before any
+ * delivery email was attempted. The published proof and the approval stand
+ * unchanged; the run releases only its own lease and reports this fixed code
+ * so no caller can mistake it for a successful or an unpublished run.
+ */
+export const APPROVED_AFTER_PUBLICATION = 'approved_proof_immutable_after_publication' as const;
 
 /** Publish a proof only when its bytes still identify the current source. */
 async function commitProofPatchIfSourceCurrent(
@@ -285,6 +366,10 @@ async function commitProofPatchIfSourceCurrent(
     orderId,
     (current) => {
       if (claimId && current.fulfillmentKickoffId !== claimId) return { abort: false };
+      // Approval is immutable: never publish over an approved book, whether this
+      // writer is the owning run or an independent rebuild. Thrown (not aborted)
+      // so callers report the stable refusal instead of a source race.
+      if (hasApprovalEvidence(current)) throw new Error(APPROVED_PROOF_IMMUTABLE);
       // Never revive or publish onto an order refunded while bytes rendered.
       if (current.paymentStatus !== 'paid' || current.refundedAt || current.stripeRefundId) {
         return { abort: false };
@@ -440,7 +525,7 @@ async function runWithRetry(
   claimId: string,
   fn: (attempt: number) => Promise<void>,
   deps: Pick<FulfillmentDeps, 'sleep'>,
-): Promise<void> {
+): Promise<typeof APPROVED_PROOF_IMMUTABLE | typeof APPROVED_AFTER_PUBLICATION | void> {
   const _sleep = deps.sleep ?? ((ms: number) => new Promise(r => setTimeout(r, ms)));
   let attempt = 0;
 
@@ -457,6 +542,21 @@ async function runWithRetry(
       // The old worker must stop without writing diagnostics through a claim it
       // no longer owns and without retrying any external work.
       if (errMsg === 'fulfillment_claim_lost_or_policy_blocked') return;
+
+      // Approval landed while this run held its lease. Stop without another
+      // attempt, release only the lease, and report the stable refusal.
+      if (errMsg === APPROVED_PROOF_IMMUTABLE) {
+        await releaseApprovedFulfillmentClaim(orderId, claimId);
+        return APPROVED_PROOF_IMMUTABLE;
+      }
+
+      // Approval landed after publication and before any delivery attempt. No
+      // email was sent, so the lease is not ambiguous: release only the lease,
+      // keep the published proof and approval, and report the fixed code.
+      if (errMsg === APPROVED_AFTER_PUBLICATION) {
+        await releaseApprovedFulfillmentClaim(orderId, claimId);
+        return APPROVED_AFTER_PUBLICATION;
+      }
 
       // The rendered bytes are bound to an obsolete source snapshot. Retrying
       // the same closure cannot make them current and may replay stale paid
@@ -483,13 +583,18 @@ async function runWithRetry(
       }
 
       if (attempt >= MAX_RETRIES) {
-        await updateClaimedFulfillmentState(orderId, claimId, {
+        const exhausted = await claimedFulfillmentTransition(orderId, claimId, {
           fulfillmentStatus: 'failed_manual_review',
           fulfillmentAttempts: attempt,
           fulfillmentLastError: errMsg,
           fulfillmentKickoffId: null,
           fulfillmentKickoffAt: null,
         });
+        // Approval landed during the final attempt: same fixed refusal, no alert.
+        if (exhausted === APPROVED_PROOF_IMMUTABLE) {
+          await releaseApprovedFulfillmentClaim(orderId, claimId);
+          return APPROVED_PROOF_IMMUTABLE;
+        }
         console.error(`[fulfillment] orderId=${orderId} moved to failed_manual_review after ${attempt} attempts`);
         const failedOrder = await getOrder(orderId);
         if (failedOrder) {
@@ -500,10 +605,16 @@ async function runWithRetry(
         return;
       }
 
-      await requireClaimedFulfillmentState(orderId, claimId, {
+      const between = await claimedFulfillmentTransition(orderId, claimId, {
         fulfillmentAttempts: attempt,
         fulfillmentLastError: errMsg,
       });
+      // Approval landed between attempts: stop without another expensive attempt.
+      if (between === APPROVED_PROOF_IMMUTABLE) {
+        await releaseApprovedFulfillmentClaim(orderId, claimId);
+        return APPROVED_PROOF_IMMUTABLE;
+      }
+      if (!between) throw new Error('fulfillment_claim_lost_or_policy_blocked');
       await _sleep(backoffMs(attempt));
     }
   }
@@ -671,8 +782,12 @@ async function runDigitalFulfillment(order: OrderRecord, claimId: string, deps: 
   // and trigger a wasted regeneration of the story + images for an order
   // whose PDF is already correct. Admin's `retryOrderFulfillment` knows
   // how to recover by resending just the email.
+  // Set immediately before the delivery call: an approval refusal seen while it
+  // is still false happened after publication and before any email attempt.
+  let emailAttempted = false;
   try {
     const emailOrder = await requireClaimedFulfillmentState(order.id, claimId, {});
+    emailAttempted = true;
     const emailResult = await sendDigitalDeliveryEmail(emailOrder, {
       pdfUrl,
       reviewUrl,
@@ -694,6 +809,12 @@ async function runDigitalFulfillment(order: OrderRecord, claimId: string, deps: 
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (message === APPROVED_PROOF_IMMUTABLE && !emailAttempted) {
+      // Approval landed after this run published and before delivery. The
+      // published proof and approval stand; report it explicitly, never as a
+      // started/ok run.
+      throw new Error(APPROVED_AFTER_PUBLICATION);
+    }
     console.error(`[fulfillment] delivery email failed for ${order.id}: ${message}`);
     // Patch only email/fulfillment diagnostics onto the latest versioned record.
     // Never replay proof or page fields captured before the email call: customer
@@ -865,8 +986,12 @@ async function runPrintFulfillment(order: OrderRecord, claimId: string, deps: Fu
   // bubbling up to runWithRetry, which would burn retry attempts on
   // already-correct PDFs and eventually move the order to
   // `failed_manual_review`. Admin can resend the proof email separately.
+  // Set immediately before the delivery call: an approval refusal seen while it
+  // is still false happened after publication and before any email attempt.
+  let emailAttempted = false;
   try {
     const emailOrder = await requireClaimedFulfillmentState(order.id, claimId, {});
+    emailAttempted = true;
     const emailResult = await sendProofReadyEmail(emailOrder, {
       reviewUrl,
       proofUrl,
@@ -888,6 +1013,12 @@ async function runPrintFulfillment(order: OrderRecord, claimId: string, deps: Fu
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (message === APPROVED_PROOF_IMMUTABLE && !emailAttempted) {
+      // Approval landed after this run published and before delivery. The
+      // published proof and approval stand; report it explicitly, never as a
+      // started/ok run.
+      throw new Error(APPROVED_AFTER_PUBLICATION);
+    }
     console.error(`[fulfillment] proof-ready email failed for ${order.id}: ${message}`);
     // Patch only email/fulfillment diagnostics onto the latest versioned record.
     // The proof/page tuple may have been invalidated by customer review while
@@ -1179,6 +1310,7 @@ export async function buildProofArtifactFromPageArtifacts(
   if (!order.pageArtifacts || order.pageArtifacts.length === 0) {
     return { ok: false, error: 'no_page_artifacts' };
   }
+  if (hasApprovalEvidence(order)) return { ok: false, error: APPROVED_PROOF_IMMUTABLE };
 
   const _buildPdf = deps.buildPdf ?? buildPdf;
   const _buildPrintInteriorPdf = deps.buildPrintInteriorPdf ?? buildPrintInteriorPdf;
@@ -1206,6 +1338,7 @@ export async function buildProofArtifactFromPageArtifacts(
     const pdfBuffer = await _buildPdf(story, orderForBuild, allUrls);
     const afterProofRender = await getOrder(order.id);
     if (!afterProofRender) return { ok: false, error: 'order_not_found' };
+    if (hasApprovalEvidence(afterProofRender)) return { ok: false, error: APPROVED_PROOF_IMMUTABLE };
     if (hasMediaBackedCustomStorySource(afterProofRender)) {
       return { ok: false, error: 'media_story_manual_review_required' };
     }
@@ -1216,6 +1349,7 @@ export async function buildProofArtifactFromPageArtifacts(
       const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls);
       const afterInteriorRender = await getOrder(order.id);
       if (!afterInteriorRender) return { ok: false, error: 'order_not_found' };
+      if (hasApprovalEvidence(afterInteriorRender)) return { ok: false, error: APPROVED_PROOF_IMMUTABLE };
       if (hasMediaBackedCustomStorySource(afterInteriorRender)) {
         return { ok: false, error: 'media_story_manual_review_required' };
       }
@@ -1258,6 +1392,7 @@ export async function rebuildProofFromPageArtifacts(
   if (!order.pageArtifacts || order.pageArtifacts.length === 0) {
     return { ok: false, error: 'Order has no page artifacts to rebuild from' };
   }
+  if (hasApprovalEvidence(order)) return { ok: false, error: APPROVED_PROOF_IMMUTABLE };
 
   const built = await buildProofArtifactFromPageArtifacts(orderId, deps);
   if (built.ok !== true) return { ok: false, error: built.error };
@@ -1297,7 +1432,8 @@ export async function rebuildProofFromPageArtifacts(
           printSubmissionProofVersion: null,
         }
       : {}),
-  });
+  }).catch(approvedRefusalOrThrow);
+  if (rebuiltPublished === APPROVED_PROOF_IMMUTABLE) return { ok: false, error: APPROVED_PROOF_IMMUTABLE };
   if (!rebuiltPublished) return { ok: false, error: 'proof_source_changed_during_rebuild' };
   return { ok: true, proofUrl: built.proofUrl };
 }
@@ -1451,6 +1587,10 @@ export async function triggerFulfillment(
       fulfillmentStatus: 'media_story_manual_review_required',
     };
   }
+  if (claim.kind === 'approved_proof_immutable') {
+    console.warn(`[fulfillment] order ${orderId} carries approval evidence — automatic regeneration refused`);
+    return { status: 'skipped_already_complete', fulfillmentStatus: APPROVED_PROOF_IMMUTABLE };
+  }
   if (claim.kind === 'skipped_already_complete') {
     console.warn(`[fulfillment] order ${orderId} already has fulfillmentStatus=${claim.fulfillmentStatus} — skipping (complete)`);
     return { status: 'skipped_already_complete', fulfillmentStatus: claim.fulfillmentStatus };
@@ -1461,6 +1601,11 @@ export async function triggerFulfillment(
   }
 
   const startedOrder = await startClaimedFulfillment(orderId, claim.claimId);
+  if (startedOrder === APPROVED_PROOF_IMMUTABLE) {
+    console.warn(`[fulfillment] order ${orderId} gained approval evidence before the start boundary — refusing`);
+    await releaseApprovedFulfillmentClaim(orderId, claim.claimId);
+    return { status: 'skipped_already_complete', fulfillmentStatus: APPROVED_PROOF_IMMUTABLE };
+  }
   if (!startedOrder) {
     console.warn(`[fulfillment] order ${orderId} lost kickoff claim before start boundary — skipping`);
     return { status: 'skipped_already_running', fulfillmentStatus: 'not_started' };
@@ -1472,8 +1617,17 @@ export async function triggerFulfillment(
     ? (_attempt: number) => runDigitalFulfillment(startedOrder, claim.claimId, deps)
     : (_attempt: number) => runPrintFulfillment(startedOrder, claim.claimId, deps);
 
-  await runWithRetry(orderId, claim.claimId, run, deps);
+  const runOutcome = await runWithRetry(orderId, claim.claimId, run, deps);
   console.log(`[fulfillment] runWithRetry returned for ${orderId}`);
+  if (runOutcome === APPROVED_PROOF_IMMUTABLE) {
+    // Refused mid-run: nothing was published and the approved proof stands.
+    return { status: 'skipped_already_complete', fulfillmentStatus: APPROVED_PROOF_IMMUTABLE };
+  }
+  if (runOutcome === APPROVED_AFTER_PUBLICATION) {
+    // A new proof WAS published before approval landed; delivery was not
+    // attempted. Never reported as started.
+    return { status: 'skipped_already_complete', fulfillmentStatus: APPROVED_AFTER_PUBLICATION };
+  }
   return { status: 'started' };
 }
 
