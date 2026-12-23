@@ -20,6 +20,7 @@ import {
   printUpgradeOfferIneligibility,
   revokeCustomerPrintUpgradeOffer,
 } from '../src/lib/print-upgrade-offer.ts';
+import { recordPrintUpgradePayment } from '../src/lib/print-upgrades.ts';
 
 const APPROVED_SHA = '97312217e67bdc8845f5c03cd0d06533a1fe9a84bd030ce8fb25460e79f2ba38';
 const NOW = '2026-10-14T12:00:00.000Z';
@@ -244,4 +245,156 @@ test('revoke: closes the offer durably and later authorization fails', withLocal
   const stored = (await getOrder('ord_offer_test_0001'))!;
   assert.deepEqual(authorizePrintUpgradeOffer(stored, prepared.token, new Date(NOW)), { ok: false, reason: 'offer_revoked' });
   assert.equal((stored.auditEvents ?? []).filter((e) => e.type === 'print_upgrade_offer_revoked').length, 1);
+}));
+
+const LEGACY_SESSION = 'cs_test_legacy_open';
+const SOURCE_INPUT = { approvedSourceSha256: APPROVED_SHA, approvedSourcePageCount: 25 };
+
+/** A paid digital order whose legacy retail-delta Session is still outstanding. */
+function makeLegacyOpenOrder(overrides: Partial<OrderRecord> = {}): OrderRecord {
+  return makePaidDigitalOrder({
+    printUpgradeStatus: 'checkout_open',
+    printUpgradeStripeSessionId: LEGACY_SESSION,
+    printUpgradeTargetFormat: 'premium',
+    printUpgradeAmountCents: 4500,
+    ...overrides,
+  });
+}
+
+function makeAtCostLock(overrides: Partial<PrintUpgradeLockV1> = {}): PrintUpgradeLockV1 {
+  return {
+    version: 1, quoteId: 'puq_s2a_test', purchaseKind: 'upgrade', quantity: 1, approvedSourceSha256: APPROVED_SHA, offerId: 'puo_s2a_prior',
+    targetFormat: 'premium', totalCents: 2832, currency: 'usd', status: 'open',
+    stripeSessionId: 'cs_test_at_cost', checkoutUrl: 'https://checkout.stripe.test/at-cost',
+    idempotencyKey: 'print-upgrade-at-cost:ord_offer_test_0001:puq_s2a_test', recipientName: 'A', openedAt: NOW,
+    expiresAt: new Date(Date.parse(NOW) + 60 * 60 * 1000).toISOString(), paidAt: null, stripePaymentIntentId: null, supersededStripeSessionIds: [],
+    ...overrides,
+  };
+}
+
+function makeAtCostPurchase(kind: 'upgrade' | 'extra_copy'): NonNullable<OrderRecord['printCopyPurchases']>[number] {
+  return {
+    version: 1, kind, offerId: 'puo_s2a_prior', quoteId: 'puq_s2a_test', approvedSourceSha256: APPROVED_SHA,
+    approvedProofVersion: null, approvedProofAt: null, targetFormat: 'classic', quantity: 1, totalCents: 1551, currency: 'usd',
+    stripeSessionId: 'cs_test_at_cost', stripePaymentIntentId: null,
+    shippingAddress: { name: 'A', line1: '1 Test Way', line2: null, city: 'Chicago', state: 'IL', zip: '60601', country: 'US' },
+    estimatedDeliveryStart: '2026-10-20', estimatedDeliveryEnd: '2026-10-30', paidAt: NOW, printJobId: null, printStatus: 'awaiting_files',
+  };
+}
+
+test('settled legacy upgrade: a later extra-copy offer, and its expiry, never reopen upgrade eligibility', withLocalStore(async () => {
+  await persistOrder(makeLegacyOpenOrder());
+  assert.ok(await recordPrintUpgradePayment('ord_offer_test_0001', {
+    stripeSessionId: LEGACY_SESSION, amountCents: 4500, targetFormat: 'premium', paidAt: NOW,
+  }));
+  assert.deepEqual(
+    await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, now: NOW }),
+    { ok: false, reason: 'print_upgrade_already_paid' },
+  );
+
+  const extra = await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, purchaseKind: 'extra_copy', now: NOW });
+  assert.ok(extra.ok);
+  const moved = (await getOrder('ord_offer_test_0001'))!;
+  assert.equal(moved.printUpgradeStatus, 'offered', 'the mutable summary no longer says paid');
+  assert.equal(authorizePrintUpgradeOffer(moved, extra.token, new Date(NOW)).ok, true);
+
+  const afterExpiry = new Date(Date.parse(NOW) + PRINT_UPGRADE_OFFER_DEFAULT_TTL_MS + 1).toISOString();
+  for (const now of [NOW, afterExpiry]) {
+    assert.deepEqual(
+      await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, purchaseKind: 'upgrade', now }),
+      { ok: false, reason: 'print_upgrade_already_paid' },
+      now,
+    );
+    assert.deepEqual(await getOrder('ord_offer_test_0001'), moved, 'a refusal writes nothing');
+  }
+
+  // Further extra copies stay available on the upgraded order.
+  const another = await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, purchaseKind: 'extra_copy', now: afterExpiry });
+  assert.equal(another.ok, true);
+}));
+
+test('settled legacy upgrade: the receipt alone or the audit event alone blocks an upgrade under any summary status', withLocalStore(async () => {
+  await persistOrder(makeLegacyOpenOrder());
+  const settled = await recordPrintUpgradePayment('ord_offer_test_0001', {
+    stripeSessionId: LEGACY_SESSION, amountCents: 4500, targetFormat: 'premium', paidAt: NOW,
+  });
+  assert.ok(settled);
+  const receiptOnly = { ...settled, auditEvents: [] } as OrderRecord;
+  const auditOnly = { ...settled, legacyPrintUpgradeSettlement: null } as OrderRecord;
+  for (const [label, evidence] of [['receipt only', receiptOnly], ['audit only', auditOnly]] as const) {
+    for (const printUpgradeStatus of ['offered', 'expired', 'cancelled', null] as const) {
+      const drifted: OrderRecord = { ...evidence, printUpgradeStatus, printUpgradeStripeSessionId: null };
+      assert.equal(printUpgradeOfferIneligibility(drifted), 'print_upgrade_already_paid', `${label} ${printUpgradeStatus}`);
+      assert.equal(printUpgradeOfferIneligibility(drifted, 'extra_copy'), null, `${label} ${printUpgradeStatus} extra copy`);
+    }
+  }
+}));
+
+test('authorize: an upgrade offer already in the customer\'s hands stops working once a prior upgrade audit exists', withLocalStore(async () => {
+  await persistOrder(makePaidDigitalOrder());
+  const prepared = await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, now: NOW });
+  assert.ok(prepared.ok);
+  const order = (await getOrder('ord_offer_test_0001'))!;
+  assert.equal(authorizePrintUpgradeOffer(order, prepared.token, new Date(NOW)).ok, true);
+  const upgraded: OrderRecord = { ...order, auditEvents: [...(order.auditEvents ?? []), { at: NOW, type: 'print_upgrade_paid' }] };
+  assert.deepEqual(authorizePrintUpgradeOffer(upgraded, prepared.token, new Date(NOW)), { ok: false, reason: 'print_upgrade_already_paid' });
+}));
+
+test('at-cost history: a prior upgrade purchase blocks an upgrade, a prior extra copy does not', () => {
+  const upgraded = makePaidDigitalOrder({ printUpgradeStatus: 'offered', printCopyPurchases: [makeAtCostPurchase('upgrade')] });
+  assert.equal(printUpgradeOfferIneligibility(upgraded), 'print_upgrade_already_paid');
+  assert.equal(printUpgradeOfferIneligibility(upgraded, 'extra_copy'), null);
+  const copied = makePaidDigitalOrder({ printUpgradeStatus: 'offered', printCopyPurchases: [makeAtCostPurchase('extra_copy')] });
+  assert.equal(printUpgradeOfferIneligibility(copied), null);
+  assert.equal(printUpgradeOfferIneligibility({ ...copied, printUpgradeStatus: 'paid' }), 'print_upgrade_already_paid');
+});
+
+test('prepare: never clobbers an outstanding legacy checkout Session, for either purchase kind and however old the marker is', withLocalStore(async () => {
+  const muchLater = new Date(Date.parse(NOW) + 90 * 24 * 60 * 60 * 1000).toISOString();
+  const locks: Array<[string, PrintUpgradeLockV1 | null]> = [
+    ['no lock', null],
+    ['expired lock for another Session', makeAtCostLock({ status: 'expired' })],
+    ['stale open lock for another Session', makeAtCostLock({ openedAt: '2026-10-01T00:00:00.000Z', expiresAt: '2026-10-01T01:00:00.000Z' })],
+  ];
+  for (const [label, printUpgradeLock] of locks) {
+    await persistOrder(makeLegacyOpenOrder({ printUpgradeLock }));
+    const before = await getOrder('ord_offer_test_0001');
+    for (const purchaseKind of ['upgrade', 'extra_copy'] as const) {
+      for (const now of [NOW, muchLater]) {
+        assert.deepEqual(
+          await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, purchaseKind, now }),
+          { ok: false, reason: 'checkout_already_open' },
+          `${label} ${purchaseKind} ${now}`,
+        );
+        assert.deepEqual(await getOrder('ord_offer_test_0001'), before, `${label}: the legacy marker is untouched`);
+      }
+    }
+  }
+
+  // The untouched marker can still settle its own payment.
+  const paid = await recordPrintUpgradePayment('ord_offer_test_0001', {
+    stripeSessionId: LEGACY_SESSION, amountCents: 4500, targetFormat: 'premium', paidAt: NOW,
+  });
+  assert.equal(paid?.printUpgradeStatus, 'paid');
+}));
+
+test('prepare: an at-cost Session known to its lock, bound or superseded, is not mistaken for a legacy one after its TTL', withLocalStore(async () => {
+  const later = new Date(Date.parse(NOW) + 60 * 60 * 1000).toISOString();
+  const locks: Array<[string, PrintUpgradeLockV1]> = [
+    ['bound', makeAtCostLock()],
+    ['superseded by an unresolved create', makeAtCostLock({
+      status: 'provisioning', stripeSessionId: null, checkoutUrl: null, supersededStripeSessionIds: ['cs_test_at_cost'],
+    })],
+  ];
+  for (const [label, printUpgradeLock] of locks) {
+    await persistOrder(makePaidDigitalOrder({
+      printUpgradeStatus: 'checkout_open', printUpgradeStripeSessionId: 'cs_test_at_cost', printUpgradeLock,
+    }));
+    assert.deepEqual(
+      await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, now: NOW }),
+      { ok: false, reason: 'checkout_already_open' },
+      label,
+    );
+    assert.equal((await prepareCustomerPrintUpgradeOffer('ord_offer_test_0001', { ...SOURCE_INPUT, now: later })).ok, true, label);
+  }
 }));

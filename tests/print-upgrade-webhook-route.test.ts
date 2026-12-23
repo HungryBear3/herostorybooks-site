@@ -15,9 +15,19 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import Stripe from 'stripe';
+import { printReviewHolds } from '../src/lib/print-review-hold.ts';
 
 import { POST } from '../src/app/api/webhooks/stripe/route.ts';
-import { createOrderRecord, getOrder, persistOrder, type OrderRecord } from '../src/lib/orders.ts';
+import { finalizationFingerprint } from '../src/lib/checkout-intake.ts';
+import {
+  __resetOrderStoreAdapterFactoryForTests,
+  __setOrderStoreAdapterFactoryForTests,
+  checkoutIntakeOrderContractDigest,
+  createOrderRecord,
+  getOrder,
+  persistOrder,
+  type OrderRecord,
+} from '../src/lib/orders.ts';
 import { prepareCustomerPrintUpgradeOffer } from '../src/lib/print-upgrade-offer.ts';
 import { quotePrintUpgradeAtCost, type PrintCostQuoteProvider } from '../src/lib/print-upgrade-quote.ts';
 import { PRINT_UPGRADE_STRIPE_KIND, openPrintUpgradeCheckout } from '../src/lib/print-upgrade-checkout.ts';
@@ -214,6 +224,175 @@ test('a legacy retail-delta print_upgrade Session is still routed to the legacy 
   }
 });
 
+const LEGACY_SESSION = 'cs_test_legacy_upgrade_1';
+
+/** A paid digital order with a signed intake contract and an open legacy retail-delta Session. */
+async function seedLegacyCheckout(overrides: Partial<OrderRecord> = {}): Promise<OrderRecord> {
+  const intakeId = `intake_${'1'.repeat(32)}`;
+  const order: OrderRecord = {
+    ...createOrderRecord(
+      { childName: 'ZQX-CHILD-7731', bookFormat: 'digital', email: 'zqx.parent.7731@example.invalid' },
+      { id: ORDER_ID, now: '2026-09-01T12:00:00Z' },
+    ),
+    paymentStatus: 'paid',
+    paidAt: '2026-09-01T12:05:00Z',
+    settledAmountCents: 1900,
+    stripeSessionId: 'cs_test_original_digital',
+    stripePaymentIntentId: 'pi_test_original_digital',
+    fulfillmentMode: 'manual_hold',
+    fulfillmentStatus: 'not_started',
+    shippingAddress: { line1: '1 Original Way', line2: null, city: 'Chicago', state: 'IL', zip: '60601', country: 'US' },
+    printUpgradeStatus: 'checkout_open',
+    printUpgradeStripeSessionId: LEGACY_SESSION,
+    printUpgradeTargetFormat: 'premium',
+    printUpgradeAmountCents: 4500,
+    checkoutIntake: { intakeId, fingerprint: finalizationFingerprint(intakeId, []), orderContractDigest: '0'.repeat(64), selection: [] },
+    checkoutIntakeMediaRetention: { status: 'active', activatedAt: '2026-09-01T12:00:00.000Z' },
+    ...overrides,
+  };
+  order.checkoutIntake!.orderContractDigest = checkoutIntakeOrderContractDigest(order)!;
+  await persistOrder(order);
+  return (await getOrder(ORDER_ID))!;
+}
+
+function legacyEvent(sessionOverrides: Record<string, unknown> = {}) {
+  return completedEvent('unused', {
+    id: LEGACY_SESSION,
+    payment_intent: 'pi_test_legacy_upgrade_1',
+    amount_subtotal: 4500,
+    amount_total: 5300,
+    total_details: { amount_discount: 0, amount_shipping: 500, amount_tax: 300 },
+    customer_details: { phone: '+13125550100' },
+    collected_information: {
+      shipping_details: {
+        name: 'Alexy Kaplun',
+        address: { line1: '1234 N Broadway', line2: null, city: 'Chicago', state: 'IL', postal_code: '60640', country: 'US' },
+      },
+    },
+    ...sessionOverrides,
+  }, { kind: 'print_upgrade' });
+}
+
+function legacyReceiptOf(order: OrderRecord): Record<string, unknown> | null {
+  return ((order as unknown as Record<string, unknown>).legacyPrintUpgradeSettlement ?? null) as Record<string, unknown> | null;
+}
+
+function conflictsOf(order: OrderRecord) {
+  return (order.auditEvents ?? []).filter((event) => event.type === 'print_upgrade_settlement_conflict');
+}
+
+test('legacy print_upgrade: settles an intake-bound order onto a separate receipt, and replays safely after a later offer', async () => {
+  const cleanup = setupStore();
+  try {
+    const before = await seedLegacyCheckout();
+    const first = await runWebhook(signed(legacyEvent()));
+    assert.equal(first.response.status, 200, first.lines.join('\n'));
+    assert.deepEqual(await first.response.json(), { received: true, printUpgradeRecorded: true });
+
+    const stored = (await getOrder(ORDER_ID))!;
+    for (const field of [
+      'bookFormat', 'formatLabel', 'priceCents', 'deliveryExpectation', 'settledAmountCents', 'stripeSessionId',
+      'stripePaymentIntentId', 'paymentStatus', 'paidAt', 'shippingAddress', 'checkoutIntake', 'fulfillmentStatus',
+      'proofVersion', 'proofApprovedAt', 'proofReviewedVersion', 'proofSourceFingerprint', 'printJobId',
+    ] as const) assert.deepEqual(stored[field], before[field], field);
+    assert.equal(checkoutIntakeOrderContractDigest(stored), checkoutIntakeOrderContractDigest(before));
+    assert.equal(stored.printUpgradeStatus, 'paid');
+    const receipt = legacyReceiptOf(stored);
+    assert.deepEqual(printReviewHolds(stored), ['Legacy upgrade · '+(stored.printUpgradeTargetFormat === 'premium' ? 'Hardcover' : 'Softcover')]);
+    assert.ok(receipt);
+    assert.deepEqual(
+      [receipt.deltaCents, receipt.shippingCents, receipt.taxCents, receipt.totalCents, receipt.originalSettledAmountCents],
+      [4500, 500, 300, 5300, 1900],
+    );
+    assert.equal(receipt.paymentIntentId, 'pi_test_legacy_upgrade_1');
+    assert.deepEqual(receipt.shippingAddress, { ...ADDRESS, phone: '+13125550100' });
+    assert.equal(/Broadway|3125550100/.test(JSON.stringify(stored.auditEvents)), false, 'no contact in the audit trail');
+    assert.ok(!first.lines.some((line) => /kickoff|confirmation-email|lulu/i.test(line)), first.lines.join('\n'));
+    assert.ok(!first.lines.some((line) => /zqx\.parent|ZQX-CHILD|Broadway|60640|3125550100/.test(line)), 'no PII in logs');
+
+    // A later extra-copy offer resets the mutable summary; the receipt still proves the replay.
+    const offer = await prepareCustomerPrintUpgradeOffer(ORDER_ID, {
+      purchaseKind: 'extra_copy', approvedSourceSha256: APPROVED_SHA, approvedSourcePageCount: 25,
+    });
+    assert.equal(offer.ok, true);
+    const moved = (await getOrder(ORDER_ID))!;
+    assert.equal(moved.printUpgradeStatus, 'offered');
+    const replay = await runWebhook(signed({ ...legacyEvent(), id: 'evt_legacy_replay' }));
+    assert.equal(replay.response.status, 200);
+    assert.deepEqual(await replay.response.json(), { received: true, printUpgradeRecorded: true, replay: true });
+    assert.deepEqual(await getOrder(ORDER_ID), moved, 'replay writes nothing');
+
+    // The same Session with a different PaymentIntent contradicts the receipt.
+    const contradiction = await runWebhook(signed(legacyEvent({ payment_intent: 'pi_test_someone_else' })));
+    assert.equal(contradiction.response.status, 200);
+    assert.deepEqual(await contradiction.response.json(), { received: true, printUpgradeRecoveryRecorded: true });
+    const contested = (await getOrder(ORDER_ID))!;
+    assert.deepEqual(legacyReceiptOf(contested), receipt, 'the receipt is write-once');
+    assert.equal(conflictsOf(contested).length, 1);
+    assert.equal(conflictsOf(contested)[0].meta?.reason, 'settled_session_facts_contradiction');
+  } finally {
+    cleanup();
+  }
+});
+
+test('legacy print_upgrade: every refusal is a durable conflict before the 200, and applies nothing', async () => {
+  const cases: Array<[string, Partial<OrderRecord>, Record<string, unknown>]> = [
+    ['discounted', {}, { amount_total: 4000, total_details: { amount_discount: 500, amount_shipping: 0, amount_tax: 0 } }],
+    ['discount hidden by shipping', {}, { amount_total: 4500, total_details: { amount_discount: 500, amount_shipping: 500, amount_tax: 0 } }],
+    ['total does not add up', {}, { amount_total: 5301 }],
+    ['wrong delta', {}, { amount_subtotal: 4400, amount_total: 5200 }],
+    ['malformed tax', {}, { total_details: { amount_discount: 0, amount_shipping: 500, amount_tax: '300' } }],
+    ['unpaid', {}, { payment_status: 'unpaid' }],
+    ['wrong currency', {}, { currency: 'eur' }],
+    ['reference mismatch', {}, { client_reference_id: 'ord_someone_else' }],
+    ['different session', {}, { id: 'cs_test_legacy_other' }],
+    ['original payment intent reused', {}, { payment_intent: 'pi_test_original_digital' }],
+    ['refund claim in progress', { refundClaimId: 'claim_1' }, {}],
+    ['internal disposition', { internalDisposition: 'abandoned_internal_test' }, {}],
+  ];
+  for (const [label, orderOverrides, sessionOverrides] of cases) {
+    const cleanup = setupStore();
+    try {
+      const before = await seedLegacyCheckout(orderOverrides);
+      const result = await runWebhook(signed(legacyEvent(sessionOverrides)));
+      assert.equal(result.response.status, 200, `${label}: ${result.lines.join('\n')}`);
+      assert.deepEqual(await result.response.json(), { received: true, printUpgradeRecoveryRecorded: true }, label);
+      const stored = (await getOrder(ORDER_ID))!;
+      assert.equal(conflictsOf(stored).length, 1, label);
+      assert.equal(legacyReceiptOf(stored), null, label);
+    assert.deepEqual(printReviewHolds(stored), []);
+      assert.deepEqual(
+        { ...stored, auditEvents: null, updatedAt: null },
+        { ...before, auditEvents: null, updatedAt: null },
+        `${label}: only the conflict is written`,
+      );
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test('legacy print_upgrade: a conflict that cannot be persisted is never acknowledged', async () => {
+  const cleanup = setupStore();
+  try {
+    const before = await seedLegacyCheckout();
+    let writes = 0;
+    __setOrderStoreAdapterFactoryForTests(() => ({
+      kind: 'synthetic-write-outage',
+      async readVersioned() { return { body: JSON.stringify(before), version: 'v1' }; },
+      async createIfAbsent() { throw new Error('synthetic store outage'); },
+      async replaceIfVersion() { writes += 1; throw new Error('synthetic store outage'); },
+    }));
+    const result = await runWebhook(signed(legacyEvent({ amount_total: 5301 })));
+    assert.equal(result.response.status, 500);
+    assert.equal(writes, 1, 'the conflict write was attempted');
+    assert.deepEqual(await getOrder(ORDER_ID), before);
+  } finally {
+    __resetOrderStoreAdapterFactoryForTests();
+    cleanup();
+  }
+});
+
 test('checkout.session.expired for the bound Session reopens the offer; other expiries are ignored', async () => {
   const cleanup = setupStore();
   try {
@@ -278,6 +457,10 @@ test('delayed payment: a completed-but-unpaid Session is refused and recorded, a
     assert.equal(stored.bookFormat, 'digital');
     assert.equal(stored.printUpgradeTargetFormat, 'premium');
     assert.equal((stored.printCopyPurchases ?? []).length, 1);
+    assert.deepEqual(printReviewHolds(stored), ['Print copy · Hardcover']);
+    const purchase = stored.printCopyPurchases![0];
+    assert.deepEqual(printReviewHolds({...stored, printCopyPurchases: [{...purchase, printStatus:'submitted'}]}), []);
+    assert.deepEqual(printReviewHolds({...stored, paymentStatus:'refunded'}), ['Print copy · Hardcover']);
     assert.equal((stored.auditEvents ?? []).filter((e) => e.type === 'print_upgrade_at_cost_paid').length, 1);
     assert.equal((stored.auditEvents ?? []).filter((e) => e.type === 'print_upgrade_settlement_conflict').length, 1);
   } finally {

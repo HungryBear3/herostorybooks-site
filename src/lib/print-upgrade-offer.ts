@@ -21,6 +21,7 @@ import {
   type PrintUpgradeOfferV1,
 } from './orders.ts';
 import { isPrintUpgradeLockLive } from './print-upgrade-lock.ts';
+import { hasSettledPrintUpgrade } from './print-upgrades.ts';
 
 export const PRINT_UPGRADE_OFFER_DEFAULT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const PRINT_UPGRADE_OFFER_MAX_TTL_MS = 60 * 24 * 60 * 60 * 1000;
@@ -77,11 +78,27 @@ export function printUpgradeOfferIneligibility(order: OrderRecord, kind: PrintPu
   if (order.paymentStatus !== 'paid') return 'order_not_paid';
   if (order.refundedAt || order.stripeRefundId || order.refundClaimId) return 'order_refunded';
   if (kind === 'upgrade' && order.bookFormat !== 'digital') return 'not_digital_order';
-  if (kind === 'upgrade' && (order.printCopyPurchases ?? []).some((purchase) => purchase.kind === 'upgrade')) return 'print_upgrade_already_paid';
+  // Durable evidence (legacy receipt, legacy paid audit event, at-cost upgrade
+  // purchase) outlives the mutable summary, which a later offer or expiry resets.
+  if (kind === 'upgrade' && hasSettledPrintUpgrade(order)) return 'print_upgrade_already_paid';
   if (kind === 'upgrade' && order.printUpgradeStatus === 'paid') return 'print_upgrade_already_paid';
   if (kind === 'upgrade' && order.printJobId) return 'print_job_exists';
   if (order.internalDisposition) return 'internal_disposition';
   return null;
+}
+
+/**
+ * True while the summary names an open Checkout Session that the at-cost lock
+ * never bound: a legacy Session. It has no locally recorded expiry, and its
+ * settlement needs the summary fields a new offer would clear, so it blocks
+ * until it is resolved explicitly. A Session the lock superseded is at-cost.
+ */
+export function hasOutstandingLegacyCheckout(order: OrderRecord): boolean {
+  const sessionId = order.printUpgradeStripeSessionId;
+  if (order.printUpgradeStatus !== 'checkout_open' || !sessionId) return false;
+  const lock = order.printUpgradeLock;
+  return lock?.stripeSessionId !== sessionId
+    && !(lock?.supersededStripeSessionIds ?? []).includes(sessionId);
 }
 
 function roundUpEven(n: number): number {
@@ -195,6 +212,7 @@ export async function prepareCustomerPrintUpgradeOffer(
       }
       const ineligible = printUpgradeOfferIneligibility(current, purchaseKind);
       if (ineligible) return { abort: { ok: false, reason: ineligible } };
+      if (hasOutstandingLegacyCheckout(current)) return { abort: { ok: false, reason: 'checkout_already_open' } };
       if (current.proofVersion && (
         !current.proofApprovedAt || current.proofReviewedVersion !== current.proofVersion
       )) return { abort: { ok: false, reason: 'approved_source_invalid' } };

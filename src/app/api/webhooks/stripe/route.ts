@@ -13,7 +13,13 @@ import {
 import { scheduleFulfillmentKickoff } from '../../../../lib/fulfillment-kickoff.ts';
 import { scheduleOrderConfirmationEmail } from '../../../../lib/order-confirmation-kickoff.ts';
 import { getRequiredStripeSecretKey, getRequiredStripeWebhookSecret } from '../../../../lib/stripe-env.ts';
-import { calculatePrintUpgrade, parsePrintUpgradeTargetFormat, recordPrintUpgradePayment, recordPrintUpgradeSettlementConflict } from '../../../../lib/print-upgrades.ts';
+import {
+  parsePrintUpgradeTargetFormat,
+  readLegacyPrintUpgradeSettlementFacts,
+  recordPrintUpgradePaymentResult,
+  recordPrintUpgradeSettlementConflict,
+  type RecordPrintUpgradePaymentResult,
+} from '../../../../lib/print-upgrades.ts';
 import { isExactSettledCheckoutSession } from '../../../../lib/checkout-session-confirmation.ts';
 import { scheduleTrustedShippingCompletion, scheduleTrustedPurchaseAnalytics } from '../../../../lib/purchase-analytics.ts';
 import { recordShadowCheckoutSettlement } from '../../../../lib/hsb-control-plane-runtime/shadow-settlement.ts';
@@ -36,6 +42,11 @@ interface StripeCheckoutSession extends StripeDeliverySessionLike {
   client_reference_id?: string | null;
   amount_total?: number | null;
   amount_subtotal?: number | null;
+  total_details?: {
+    amount_discount?: number | null;
+    amount_shipping?: number | null;
+    amount_tax?: number | null;
+  } | null;
   currency?: string | null;
   mode?: string | null;
   payment_status?: string | null;
@@ -192,43 +203,43 @@ export async function POST(request: Request) {
         if (!upgradeOrder) {
           return NextResponse.json({ error: 'Print upgrade order not found' }, { status: 500 });
         }
-        if (upgradeOrder.printUpgradeStripeSessionId === session.id && upgradeOrder.printUpgradeStatus === 'paid') {
+        // Session facts are validated here; replay, binding, refund state and
+        // the exact delta are decided inside the settlement transaction.
+        const facts = readLegacyPrintUpgradeSettlementFacts(session, upgradeOrderId);
+        const upgradeShipping = extractStripeShippingAddress(session);
+        const settled: RecordPrintUpgradePaymentResult | null = facts
+          ? await recordPrintUpgradePaymentResult(upgradeOrderId, {
+              ...facts,
+              stripeSessionId: session.id,
+              targetFormat,
+              printProvider: session.metadata?.printProvider ?? 'rpi',
+              ...(upgradeShipping ? { shippingAddress: upgradeShipping } : {}),
+            })
+          : { outcome: 'refused', reason: 'settlement_facts_mismatch' };
+        if (settled?.outcome === 'replay') {
           return NextResponse.json({ received: true, printUpgradeRecorded: true, replay: true });
         }
-        const upgrade = calculatePrintUpgrade(upgradeOrder, targetFormat);
-        if (
-          upgradeOrder.printUpgradeStripeSessionId !== session.id
-          || !upgrade.ok
-          || !isExactSettledCheckoutSession(
-            session,
-            upgradeOrder,
-            upgradeOrder.printUpgradeStripeSessionId,
-            upgrade.amountCents,
-          )
-        ) {
-          console.error(`Stripe webhook: print-upgrade settlement verification failed for ${upgradeOrderId}`);
+        if (settled?.outcome === 'refused') {
+          let reason = settled.reason;
+          if (reason !== 'settled_session_facts_contradiction') {
+            if (upgradeOrder.printUpgradeStripeSessionId !== session.id) reason = 'stripe_session_binding_mismatch';
+            else if (reason === 'durable_upgrade_contract_mismatch') reason = 'settlement_facts_mismatch';
+          }
+          console.error(`Stripe webhook: print-upgrade settlement verification failed for ${upgradeOrderId}: ${reason}`);
+          // Acknowledge only once the unapplied payment is durably recorded.
           const conflict = await recordPrintUpgradeSettlementConflict(upgradeOrderId, {
             stripeSessionId: session.id,
             targetFormat,
-            amountSubtotalCents: session.amount_subtotal,
-            amountTotalCents: session.amount_total,
-            reason: upgradeOrder.printUpgradeStripeSessionId !== session.id
-              ? 'stripe_session_binding_mismatch'
-              : upgrade.ok === false ? upgrade.error : 'settlement_facts_mismatch',
+            amountSubtotalCents: session.amount_subtotal ?? null,
+            amountTotalCents: session.amount_total ?? null,
+            reason,
           });
           if (!conflict) {
             return NextResponse.json({ error: 'Print upgrade conflict persistence failed' }, { status: 500 });
           }
           return NextResponse.json({ received: true, printUpgradeRecoveryRecorded: true });
         }
-        const updated = await recordPrintUpgradePayment(upgradeOrderId, {
-          stripeSessionId: session.id,
-          amountCents: session.amount_total ?? 0,
-          targetFormat,
-          printProvider: session.metadata?.printProvider ?? 'rpi',
-          ...(extractStripeShippingAddress(session) ? { shippingAddress: extractStripeShippingAddress(session) } : {}),
-        });
-        if (!updated) {
+        if (!settled) {
           console.error(
             `[webhook] CRITICAL: print upgrade order ${upgradeOrderId} not found after paid Stripe session ${session.id} ` +
               `(amount=${session.amount_total ?? '?'}).`,
