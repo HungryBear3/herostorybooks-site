@@ -10,9 +10,10 @@ import {
   backoffMs,
   MAX_RETRIES,
   proofSourceFingerprint,
+  rebuildProofFromPageArtifacts,
   type FulfillmentDeps,
 } from '../src/lib/fulfillment.ts';
-import { createOrderRecord, persistOrder, getOrder, updateFulfillmentState } from '../src/lib/orders.ts';
+import { createOrderRecord, persistOrder, getOrder, updateFulfillmentState, withOrderTransaction } from '../src/lib/orders.ts';
 import type { OrderRecord } from '../src/lib/orders.ts';
 import type { StoryContent } from '../src/lib/fulfillment-types.ts';
 import { padPageSet } from './support/full-page-set.ts';
@@ -674,4 +675,304 @@ test('triggerFulfillment returns not_found for a missing order', async () => {
     });
     assert.equal(result.status, 'not_found');
   } finally { cleanupTmpDir(dir); }
+});
+
+// F1: proof publication must never erase or bypass a print-submission fence
+
+const FENCE_AT = '2026-04-23T11:00:00.000Z';
+
+/** A print order that passes every approvePrintProof release gate. */
+async function makeApprovedPrintOrder(
+  dir: string,
+  overrides: Partial<OrderRecord> = {},
+): Promise<OrderRecord> {
+  const order = await makeOrder({
+    paymentStatus: 'paid',
+    bookFormat: 'classic',
+    fulfillmentStatus: 'proof_ready',
+    status: 'preview_ready',
+    storyArtifactUrl: 'https://cdn.example.com/proof.pdf',
+    printInteriorArtifactUrl: 'https://cdn.example.com/interior.pdf',
+    printInteriorMd5: 'INTERIORMD5',
+    printInteriorPageCount: 32,
+    printInteriorProofVersion: 'proof-v1',
+    printTitle: MOCK_STORY.title,
+    proofApprovalToken: 'valid-token-abc',
+    shippingAddress: { line1: '123 Main St', line2: null, city: 'Springfield', state: 'IL', zip: '62701', country: 'US', name: 'Luna Parent', phone: '+12175550123' },
+    reviewStatus: 'approved',
+    pageArtifacts: padPageSet([]),
+    proofVersion: 'proof-v1',
+    proofReviewedAt: '2026-04-23T10:00:00Z',
+    proofReviewedVersion: 'proof-v1',
+  }, dir);
+  const ready: OrderRecord = {
+    ...order,
+    proofSourceFingerprint: proofSourceFingerprint(order),
+    ...overrides,
+  };
+  await persistOrder(ready);
+  return ready;
+}
+
+function storedBytes(dir: string, orderId: string): string {
+  return readFileSync(path.join(dir, `${orderId}.json`), 'utf8');
+}
+
+test('print fence helper: refuses each fence condition alone and allows unfenced orders', async () => {
+  // Resolved at run time so a missing export fails this test, not the module.
+  const mod = (await import('../src/lib/fulfillment.ts')) as unknown as Record<string, unknown>;
+  assert.equal(typeof mod.proofPublishPrintFenceRefusal, 'function');
+  const refusal = mod.proofPublishPrintFenceRefusal as (order: OrderRecord) => string | null;
+  const base: OrderRecord = {
+    ...createOrderRecord({ childName: 'Luna', bookFormat: 'classic', email: 'luna@example.com' }),
+    paymentStatus: 'paid',
+    fulfillmentStatus: 'proof_ready',
+    status: 'preview_ready',
+  };
+  const fences: Partial<OrderRecord>[] = [
+    { printSubmissionAttemptedAt: FENCE_AT },
+    { printJobId: 'lulu-job-existing' },
+    { fulfillmentStatus: 'submitting_to_print' },
+    { status: 'print_in_production' },
+    { status: 'shipped' },
+    { refundClaimId: 'refund-claim-1' },
+  ];
+  for (const fence of fences) {
+    assert.equal(refusal({ ...base, ...fence }), 'print_submission_in_progress', JSON.stringify(fence));
+  }
+  assert.equal(refusal(base), null);
+  assert.equal(refusal({ ...base, bookFormat: 'digital', fulfillmentStatus: 'complete' }), null);
+  assert.equal(refusal({ ...base, fulfillmentStatus: 'failed_manual_review' }), null);
+});
+
+test('rebuild refuses a fenced order before any render or upload and writes nothing', async () => {
+  const cases: Array<[string, Partial<OrderRecord>]> = [
+    ['submitting with fence', { fulfillmentStatus: 'submitting_to_print', printSubmissionAttemptedAt: FENCE_AT, printSubmissionProofVersion: 'proof-v1' }],
+    ['fence only', { printSubmissionAttemptedAt: FENCE_AT, printSubmissionProofVersion: 'proof-v1' }],
+    ['submitting only', { fulfillmentStatus: 'submitting_to_print' }],
+    ['print job bound', { printJobId: 'lulu-job-existing' }],
+    ['in production', { fulfillmentStatus: 'complete', status: 'print_in_production' }],
+    ['shipped', { fulfillmentStatus: 'complete', status: 'shipped' }],
+    ['refund claimed', { refundClaimId: 'refund-claim-1', refundClaimAt: FENCE_AT }],
+  ];
+  for (const [label, fence] of cases) {
+    const dir = makeTmpDir();
+    try {
+      const order = await makeApprovedPrintOrder(dir, fence);
+      const before = storedBytes(dir, order.id);
+      let builds = 0;
+      let uploads = 0;
+      const result = await rebuildProofFromPageArtifacts(order.id, {
+        ...PASS_DEPS,
+        buildPdf: async () => { builds += 1; return MOCK_PDF; },
+        buildPrintInteriorPdf: async () => { builds += 1; return MOCK_PDF; },
+        uploadArtifact: async () => { uploads += 1; return 'https://cdn.example.com/forbidden.pdf'; },
+      });
+      assert.deepEqual(result, { ok: false, error: 'print_submission_in_progress' }, label);
+      assert.equal(builds, 0, `${label}: must not render`);
+      assert.equal(uploads, 0, `${label}: must not upload`);
+      assert.equal(storedBytes(dir, order.id), before, `${label}: record must be byte-identical`);
+    } finally { cleanupTmpDir(dir); }
+  }
+});
+
+test('race: approval that fences mid-render survives the slow rebuild and still binds its job', async () => {
+  const dir = makeTmpDir();
+  try {
+    const order = await makeApprovedPrintOrder(dir);
+    let releaseSubmit!: () => void;
+    const mayFinishSubmit = new Promise<void>((resolve) => { releaseSubmit = resolve; });
+    let markSubmitEntered!: () => void;
+    const submitEntered = new Promise<void>((resolve) => { markSubmitEntered = resolve; });
+    const approvals: Array<ReturnType<typeof approvePrintProof>> = [];
+    const fencedSnapshots: string[] = [];
+
+    const rebuilt = await rebuildProofFromPageArtifacts(order.id, {
+      ...PASS_DEPS,
+      buildPdf: async () => {
+        const approval = approvePrintProof(order.id, 'valid-token-abc', {
+          ...PASS_DEPS,
+          submitPrint: async () => {
+            markSubmitEntered();
+            await mayFinishSubmit;
+            return { jobId: 'lulu-job-race' };
+          },
+        });
+        approvals.push(approval);
+        await Promise.race([
+          submitEntered,
+          approval.then((r) => { throw new Error(`approval settled before submission: ${r.error}`); }),
+        ]);
+        fencedSnapshots.push(storedBytes(dir, order.id));
+        return MOCK_PDF;
+      },
+    });
+    const afterRebuild = storedBytes(dir, order.id);
+    // Settle the in-flight approval before asserting so nothing dangles.
+    releaseSubmit();
+    const [approved] = await Promise.all(approvals);
+
+    assert.deepEqual(rebuilt, { ok: false, error: 'print_submission_in_progress' });
+    assert.equal(fencedSnapshots.length, 1);
+    const fenced = JSON.parse(fencedSnapshots[0]) as OrderRecord;
+    assert.equal(fenced.fulfillmentStatus, 'submitting_to_print');
+    assert.ok(fenced.printSubmissionAttemptedAt, 'the race must actually cross the submission fence');
+    assert.equal(afterRebuild, fencedSnapshots[0], 'rebuild must not alter the fenced record');
+    assert.equal(approved?.ok, true, approved?.error);
+    const after = await getOrder(order.id);
+    assert.equal(after?.printJobId, 'lulu-job-race');
+    assert.equal(after?.status, 'print_in_production');
+    assert.equal(after?.printSubmissionAttemptedAt, fenced.printSubmissionAttemptedAt);
+    assert.equal(after?.proofVersion, 'proof-v1');
+    assert.equal(after?.proofReviewedVersion, 'proof-v1');
+    assert.equal(after?.printInteriorArtifactUrl, order.printInteriorArtifactUrl);
+  } finally { cleanupTmpDir(dir); }
+});
+
+test('integration: rebuild requested during provider submission cannot unbind the print job', async () => {
+  const dir = makeTmpDir();
+  try {
+    const order = await makeApprovedPrintOrder(dir);
+    const rebuilds: Array<{ ok: boolean; error?: string }> = [];
+    const result = await approvePrintProof(order.id, 'valid-token-abc', {
+      ...PASS_DEPS,
+      submitPrint: async () => {
+        rebuilds.push(await rebuildProofFromPageArtifacts(order.id, PASS_DEPS));
+        return { jobId: 'lulu-job-integration' };
+      },
+    });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(rebuilds, [{ ok: false, error: 'print_submission_in_progress' }]);
+    const after = await getOrder(order.id);
+    assert.equal(after?.printJobId, 'lulu-job-integration');
+    assert.equal(after?.status, 'print_in_production');
+    assert.equal(after?.fulfillmentStatus, 'complete');
+    assert.doesNotMatch(after?.fulfillmentLastError ?? '', /print_submission_failed_before_attempt/);
+  } finally { cleanupTmpDir(dir); }
+});
+
+test('race: refund claim committed mid-render blocks rebuild publication', async () => {
+  const dir = makeTmpDir();
+  try {
+    const order = await makeApprovedPrintOrder(dir);
+    const snapshots: string[] = [];
+    const result = await rebuildProofFromPageArtifacts(order.id, {
+      ...PASS_DEPS,
+      buildPdf: async () => {
+        await withOrderTransaction(order.id, (current) => ({
+          commit: { ...current, refundClaimId: 'refund-claim-race', refundClaimAt: FENCE_AT },
+          result: undefined,
+        }));
+        snapshots.push(storedBytes(dir, order.id));
+        return MOCK_PDF;
+      },
+    });
+    assert.deepEqual(result, { ok: false, error: 'print_submission_in_progress' });
+    assert.equal(snapshots.length, 1);
+    assert.equal(storedBytes(dir, order.id), snapshots[0]);
+  } finally { cleanupTmpDir(dir); }
+});
+
+test('claimed fulfillment stops without publishing, retrying or rolling back over a fence', async () => {
+  const cases: Array<{
+    bookFormat: 'digital' | 'classic';
+    lastUploadPrefix: string;
+    fence: Partial<OrderRecord>;
+  }> = [
+    {
+      bookFormat: 'digital',
+      lastUploadPrefix: 'proofs/',
+      fence: { refundClaimId: 'refund-claim-1', refundClaimAt: FENCE_AT },
+    },
+    {
+      bookFormat: 'classic',
+      lastUploadPrefix: 'interiors/',
+      fence: {
+        fulfillmentStatus: 'submitting_to_print',
+        printSubmissionAttemptedAt: FENCE_AT,
+        printSubmissionProofVersion: 'pv_prior',
+      },
+    },
+  ];
+  for (const { bookFormat, lastUploadPrefix, fence } of cases) {
+    const dir = makeTmpDir();
+    try {
+      const order = await makeOrder({ paymentStatus: 'paid', bookFormat }, dir);
+      const snapshots: string[] = [];
+      let builds = 0;
+      await triggerFulfillment(order.id, {
+        ...PASS_DEPS,
+        buildPdf: async () => { builds += 1; return MOCK_PDF; },
+        uploadArtifact: async (orderId, _buffer, filename) => {
+          // Last awaited dependency before the publication transaction.
+          if (filename.startsWith(lastUploadPrefix) && snapshots.length === 0) {
+            await withOrderTransaction(orderId, (current) => ({
+              commit: { ...current, ...fence },
+              result: undefined,
+            }));
+            snapshots.push(storedBytes(dir, orderId));
+          }
+          return `https://cdn.example.com/${orderId}/${filename}`;
+        },
+      });
+      assert.equal(snapshots.length, 1, `${bookFormat}: fence must have been injected`);
+      assert.equal(storedBytes(dir, order.id), snapshots[0], `${bookFormat}: fenced record must be untouched`);
+      assert.equal(builds, 1, `${bookFormat}: must not retry against a fence`);
+    } finally { cleanupTmpDir(dir); }
+  }
+});
+
+test('regression: unfenced print and digital rebuilds still publish', async () => {
+  const dir = makeTmpDir();
+  try {
+    const print = await makeApprovedPrintOrder(dir, {
+      printCoverArtifactUrl: 'https://cdn.example.com/old-cover.pdf',
+      printCoverMd5: 'OLDCOVER',
+    });
+    const printResult = await rebuildProofFromPageArtifacts(print.id, PASS_DEPS);
+    assert.equal(printResult.ok, true, printResult.error);
+    const afterPrint = await getOrder(print.id);
+    assert.ok(afterPrint?.proofVersion);
+    assert.notEqual(afterPrint?.proofVersion, 'proof-v1');
+    assert.equal(afterPrint?.printInteriorProofVersion, afterPrint?.proofVersion);
+    assert.equal(afterPrint?.proofReviewedAt, null);
+    assert.equal(afterPrint?.proofReviewedVersion, null);
+    assert.equal(afterPrint?.printCoverArtifactUrl, null);
+    assert.equal(afterPrint?.printCoverMd5, null);
+
+    const digital = await makeOrder({
+      paymentStatus: 'paid',
+      bookFormat: 'digital',
+      fulfillmentStatus: 'complete',
+      status: 'preview_ready',
+      pageArtifacts: padPageSet([]),
+    }, dir);
+    const digitalResult = await rebuildProofFromPageArtifacts(digital.id, PASS_DEPS);
+    assert.equal(digitalResult.ok, true, digitalResult.error);
+    const afterDigital = await getOrder(digital.id);
+    assert.ok(afterDigital?.proofVersion);
+    assert.equal(afterDigital?.fulfillmentStatus, 'complete');
+  } finally { cleanupTmpDir(dir); }
+});
+
+test('regression: stale-lease recovery still publishes print and digital proofs', async () => {
+  for (const bookFormat of ['digital', 'classic'] as const) {
+    const dir = makeTmpDir();
+    try {
+      const order = await makeOrder({
+        paymentStatus: 'paid',
+        bookFormat,
+        fulfillmentStatus: 'generating_images',
+        fulfillmentKickoffId: 'dead-worker',
+        fulfillmentKickoffAt: '2026-04-23T10:00:00.000Z',
+      }, dir);
+      const result = await triggerFulfillment(order.id, PASS_DEPS);
+      assert.equal(result.status, 'started');
+      const after = await getOrder(order.id);
+      assert.equal(after?.status, 'preview_ready');
+      assert.ok(after?.proofVersion);
+      assert.ok(after?.storyArtifactUrl?.endsWith(`/proofs/${after.proofVersion}.pdf`));
+      assert.equal(after?.fulfillmentKickoffId, null);
+    } finally { cleanupTmpDir(dir); }
+  }
 });

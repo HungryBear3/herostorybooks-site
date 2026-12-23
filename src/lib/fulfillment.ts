@@ -273,6 +273,39 @@ async function requireClaimedFulfillmentState(
   return updated;
 }
 
+/**
+ * Refuse proof publication once a print submission or refund owns the order.
+ * Publishing would clear the submission fence and swap the artifacts out from
+ * under an irreversible provider call.
+ */
+export function proofPublishPrintFenceRefusal(
+  order: Pick<
+    OrderRecord,
+    'printSubmissionAttemptedAt' | 'printJobId' | 'fulfillmentStatus' | 'status' | 'refundClaimId'
+  >,
+): 'print_submission_in_progress' | null {
+  return order.printSubmissionAttemptedAt
+    || order.printJobId
+    || order.fulfillmentStatus === 'submitting_to_print'
+    || order.status === 'print_in_production'
+    || order.status === 'shipped'
+    || order.refundClaimId
+    ? 'print_submission_in_progress'
+    : null;
+}
+
+type ProofPublishOutcome = 'published' | 'source_changed' | 'print_submission_in_progress';
+
+/** Translate a claimed run's publication outcome into the retry contract. */
+function assertClaimedProofPublished(outcome: ProofPublishOutcome): void {
+  // The fence owner is authoritative: runWithRetry stops on this error without
+  // retrying and without writing a failure status over the print/refund state.
+  if (outcome === 'print_submission_in_progress') {
+    throw new Error('fulfillment_claim_lost_or_policy_blocked');
+  }
+  if (outcome !== 'published') throw new Error('proof_source_changed_during_build');
+}
+
 /** Publish a proof only when its bytes still identify the current source. */
 async function commitProofPatchIfSourceCurrent(
   orderId: string,
@@ -280,19 +313,22 @@ async function commitProofPatchIfSourceCurrent(
   patch: Partial<OrderRecord>,
   auditEvent?: NonNullable<OrderRecord['auditEvents']>[number],
   claimId?: string,
-): Promise<boolean> {
-  return withOrderTransaction(
+): Promise<ProofPublishOutcome> {
+  return withOrderTransaction<ProofPublishOutcome>(
     orderId,
     (current) => {
-      if (claimId && current.fulfillmentKickoffId !== claimId) return { abort: false };
+      if (claimId && current.fulfillmentKickoffId !== claimId) return { abort: 'source_changed' };
+      // Re-evaluated on every CAS attempt, before the patch can touch the fence.
+      const fenceRefusal = proofPublishPrintFenceRefusal(current);
+      if (fenceRefusal) return { abort: fenceRefusal };
       // Never revive or publish onto an order refunded while bytes rendered.
       if (current.paymentStatus !== 'paid' || current.refundedAt || current.stripeRefundId) {
-        return { abort: false };
+        return { abort: 'source_changed' };
       }
       if (claimId && (current.fulfillmentMode !== 'auto' || current.internalDisposition != null)) {
-        return { abort: false };
+        return { abort: 'source_changed' };
       }
-      if (hasMediaBackedCustomStorySource(current)) return { abort: false };
+      if (hasMediaBackedCustomStorySource(current)) return { abort: 'source_changed' };
       const currentPages = normalizePageArtifactTextLayouts(current.pageArtifacts ?? []);
       const next = applyFulfillmentPatchTo(current, paidFulfillmentPatch(current, {
         ...patch,
@@ -302,11 +338,11 @@ async function commitProofPatchIfSourceCurrent(
         ...(auditEvent ? { auditEvents: [...(current.auditEvents ?? []), auditEvent] } : {}),
       }));
       if (proofSourceFingerprint(next, currentPages) !== sourceFingerprint) {
-        return { abort: false };
+        return { abort: 'source_changed' };
       }
-      return { commit: next, result: true };
+      return { commit: next, result: 'published' };
     },
-    { notFound: () => false },
+    { notFound: () => 'source_changed' },
   );
 }
 
@@ -654,14 +690,14 @@ async function runDigitalFulfillment(order: OrderRecord, claimId: string, deps: 
     fulfillmentAttempts: 0,
     fulfillmentLastError: null,
   };
-  const digitalPublished = await commitProofPatchIfSourceCurrent(
+  const digitalOutcome = await commitProofPatchIfSourceCurrent(
     order.id,
     sourceFingerprint,
     finalDigitalPatch,
     proofGeneratedEvent,
     claimId,
   );
-  if (!digitalPublished) throw new Error('proof_source_changed_during_build');
+  assertClaimedProofPublished(digitalOutcome);
 
   // Delivery email runs AFTER the artifacts are durably persisted at
   // fulfillmentStatus='complete'. If the email fails (e.g. Resend domain
@@ -850,14 +886,14 @@ async function runPrintFulfillment(order: OrderRecord, claimId: string, deps: Fu
     fulfillmentAttempts: 0,
     fulfillmentLastError: null,
   };
-  const printPublished = await commitProofPatchIfSourceCurrent(
+  const printOutcome = await commitProofPatchIfSourceCurrent(
     order.id,
     sourceFingerprint,
     finalPrintProofPatch,
     proofGeneratedEvent,
     claimId,
   );
-  if (!printPublished) throw new Error('proof_source_changed_during_build');
+  assertClaimedProofPublished(printOutcome);
 
   // Mirror of the digital path: proof artifacts are durably persisted at
   // fulfillmentStatus='proof_ready'. If the proof-ready email fails we
@@ -1255,6 +1291,8 @@ export async function rebuildProofFromPageArtifacts(
 ): Promise<{ ok: boolean; proofUrl?: string; error?: string }> {
   const order = await getOrder(orderId);
   if (!order) return { ok: false, error: 'Order not found' };
+  const fenceRefusal = proofPublishPrintFenceRefusal(order);
+  if (fenceRefusal) return { ok: false, error: fenceRefusal };
   if (!order.pageArtifacts || order.pageArtifacts.length === 0) {
     return { ok: false, error: 'Order has no page artifacts to rebuild from' };
   }
@@ -1276,7 +1314,7 @@ export async function rebuildProofFromPageArtifacts(
 
   // Stale-ack invalidation: a new PDF has not been acknowledged. The identity
   // fields move with the URL, so no record can carry a proof without one.
-  const rebuiltPublished = await commitProofPatchIfSourceCurrent(order.id, built.sourceFingerprint, {
+  const rebuiltOutcome = await commitProofPatchIfSourceCurrent(order.id, built.sourceFingerprint, {
     pageArtifacts: normalizedPages,
     layoutVersion: NEW_PROOF_LAYOUT_VERSION,
     storyArtifactUrl: built.proofUrl,
@@ -1298,7 +1336,10 @@ export async function rebuildProofFromPageArtifacts(
         }
       : {}),
   });
-  if (!rebuiltPublished) return { ok: false, error: 'proof_source_changed_during_rebuild' };
+  if (rebuiltOutcome === 'print_submission_in_progress') {
+    return { ok: false, error: rebuiltOutcome };
+  }
+  if (rebuiltOutcome !== 'published') return { ok: false, error: 'proof_source_changed_during_rebuild' };
   return { ok: true, proofUrl: built.proofUrl };
 }
 
