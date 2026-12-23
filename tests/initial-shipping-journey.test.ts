@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 import { createHash } from 'node:crypto';
 import { CHECKOUT_DIAGNOSTIC_EVENT_KEYS, CHECKOUT_DIAGNOSTIC_REFERENCE, CHECKOUT_ORDER_REFUSAL_CODES } from '../src/lib/checkout-submit-diagnostics.ts';
+import { SHIPPING_REFRESH_CODE, SHIPPING_REFRESH_MESSAGE } from '../src/lib/initial-shipping-refresh.ts';
 import { chromium, expect } from '@playwright/test';
 import { fillCheckoutToReview, clickInSameTask } from './e2e/checkout-handoff-harness.ts';
 
@@ -51,7 +52,7 @@ class SyntheticStripe extends Stripe {
       active.creates.push(JSON.parse(JSON.stringify({ params, options })));
       const total = params.line_items.reduce((n: number, x: any) => n + x.quantity * x.price_data.unit_amount, 0);
       const session = { id: 'cs_test_synthetic' + active.serial, url: 'https://checkout.stripe.com/synthetic', status: 'open',
-        payment_status: 'unpaid', mode: params.mode, currency: 'usd', amount_subtotal: total, amount_total: total,
+        payment_status: 'unpaid', livemode: false, mode: params.mode, currency: 'usd', amount_subtotal: total, amount_total: total,
         client_reference_id: params.client_reference_id, metadata: params.metadata, payment_method_types: ['card'],
         total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 }, expires_at: params.expires_at };
       active.session = session;
@@ -147,7 +148,7 @@ async function journey(format: 'expedited' | 'classic' | 'digital', mode: string
       try {
         if (url.pathname === '/api/checkout/diagnostics') {
           assert.equal(req.method(), 'POST'); assert.equal(url.search, '');
-          assert.ok(['expired', 'stripe-lost'].includes(mode));
+          assert.equal(mode, 'stripe-lost');
           assert.match(req.headers()['content-type'], /^application\/json(?:;|$)/);
           assert.ok(req.postDataBuffer()!.byteLength <= 512);
           const event = req.postDataJSON();
@@ -220,7 +221,7 @@ async function journey(format: 'expedited' | 'classic' | 'digital', mode: string
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     }
     // Register before submit; await the actual background response, not a timer.
-    const diagnosticsDone = ['expired', 'stripe-lost'].includes(mode)
+    const diagnosticsDone = mode === 'stripe-lost'
       ? page.waitForResponse(r => new URL(r.url()).pathname === '/api/checkout/diagnostics', { timeout: 10000 })
           .then(r => { assert.equal(r.status(), 204); })
       : null;
@@ -310,9 +311,9 @@ async function manualProof(j: any) {
   await withOrderTransaction(id, current => {
     const o = { ...current, fulfillmentStatus: 'proof_ready', status: 'preview_ready', reviewStatus: 'approved', layoutVersion: 'modern_full_bleed',
       pageArtifacts: normalizePageArtifactTextLayouts(padPageSet([])), proofApprovalToken: 'synthetic-approval', proofVersion: 'proof-v1',
-      proofReviewedVersion: 'proof-v1', proofReviewedAt: new Date().toISOString(), storyArtifactUrl: artifact('proof'),
-      printInteriorArtifactUrl: artifact('interior'), printInteriorMd5: md5, printInteriorPageCount: 32, printInteriorProofVersion: 'proof-v1',
-      printCoverArtifactUrl: artifact('cover'), printCoverMd5: md5, printTitle: 'Manually approved synthetic book' } as typeof current;
+      proofReviewedVersion: 'proof-v1', proofReviewedAt: new Date().toISOString(), storyArtifactUrl: artifact('proofs/proof-v1'),
+      printInteriorArtifactUrl: artifact('interiors/proof-v1'), printInteriorMd5: md5, printInteriorPageCount: 32, printInteriorProofVersion: 'proof-v1',
+      printCoverArtifactUrl: artifact(`${current.childName.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 40)}-cover`), printCoverMd5: md5, printTitle: 'Manually approved synthetic book' } as typeof current;
     o.proofSourceFingerprint = proofSourceFingerprint(o);
     return { commit: o, result: true };
   });
@@ -333,7 +334,8 @@ async function manualProof(j: any) {
     assert.equal(j.posts[0].shipping_level, j.selected ? 'EXPEDITED' : 'MAIL');
     assert.equal(j.posts[0].line_items[0].quantity, 1);
     if (j.selected) {
-      assert.equal(j.artifacts.length, 3); assert.equal(j.posts[0].shipping_address.name, CONTACT.name);
+      assert.equal(j.artifacts.length, 3);
+      assert.deepEqual(j.artifacts, [o.printInteriorArtifactUrl, o.printCoverArtifactUrl, o.storyArtifactUrl]); assert.equal(j.posts[0].shipping_address.name, CONTACT.name);
       assert.equal(j.posts[0].shipping_address.phone_number, CONTACT.phone);
       assert.equal(j.posts[0].shipping_address.country_code, 'US');
     } else {
@@ -370,7 +372,25 @@ for (const format of ['classic', 'digital'] as const) test(`joined mounted ${for
   if (format === 'classic') await manualProof(j);
 }));
 for (const mode of ['expired', 'stripe-lost']) test(`joined mounted literal ${mode} creates no duplicate`, { timeout: 90000 }, () => journey('expedited', mode, async j => {
-  assert.notEqual(j.responses[0].status, 200); assert.notEqual((await j.replay()).status, 200);
+  assert.notEqual(j.responses[0].status, 200);
+  if (mode === 'expired') {
+    // Late unlocked quote: exact refresh refusal, shown in the shipping section, with no submit banner or diagnostic.
+    assert.equal(j.responses[0].status, 409);
+    assert.deepEqual(j.responses[0].body, { error: SHIPPING_REFRESH_MESSAGE, code: SHIPPING_REFRESH_CODE });
+    await expect(j.page.getByText(SHIPPING_REFRESH_MESSAGE, { exact: true })).toBeVisible();
+    await expect(j.page.getByTestId('submit-error')).toHaveCount(0);
+    assert.equal(j.diagnostics, 0);
+    const cleared = draft();
+    assert.equal(cleared.state, 'editing'); assert.equal(cleared.quote, null);
+    assert.equal(cleared.selectedQuoteId, null); assert.ok(!cleared.lock);
+  }
+  const replayed = await j.replay();
+  assert.notEqual(replayed.status, 200);
+  if (mode === 'expired') {
+    // The stale quote was durably cleared, so the byte-identical replay reconciles and persists no order.
+    assert.equal(replayed.status, 503); assert.equal((await replayed.json()).code, 'checkout_unconfirmed');
+    assert.equal([...orders.files.keys()].filter((p: string) => p.startsWith('orders/')).length, 0);
+  }
   assert.equal(j.creates.length, mode === 'expired' ? 0 : 1); assert.equal(j.emails.length, 0); assert.equal(j.posts.length, 0);
 }));
 for (const payment of ['untimely', 'unpaid']) test(`joined mounted signed ${payment} preserves truth and suppresses confirmation`, { timeout: 90000 }, () => journey('expedited', 'ok', async j => {
