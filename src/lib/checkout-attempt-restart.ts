@@ -7,6 +7,7 @@ const CHECKOUT_ATTEMPT_ID = /^[a-f0-9]{32}$/i;
 export interface CheckoutAttemptProviderSession {
   status?: string | null;
   payment_status?: string | null;
+  amount_total?: number | null;
   payment_intent?: unknown;
 }
 
@@ -72,7 +73,8 @@ export function checkoutOrderIdForAttempt(attemptId: string): string {
  * identity. Rotation is allowed only when authoritative state proves the old
  * identity cannot create a second payment: no durable order exists, its bound
  * Stripe Session is expired+unpaid with no PaymentIntent, or it is already a
- * completed paid Session. Every outage or unfamiliar state fails closed.
+ * completed paid Session (including a settled zero-total Digital one, which
+ * never has a PaymentIntent). Every outage or unfamiliar state fails closed.
  */
 export async function resolveCheckoutAttemptRestart(
   attemptId: string,
@@ -129,9 +131,18 @@ export async function resolveCheckoutAttemptRestart(
       ? { status: 'restart_allowed', reason: 'expired_unpaid' }
       : { status: 'unknown', reason: 'provider_ambiguous' };
   }
+  const chargedInFull = session.payment_status === 'paid' && Boolean(session.payment_intent);
+  // Stripe completes a fully discounted Session with no charge and an explicit
+  // null PaymentIntent. Accept it only when the signed webhook has already
+  // recorded the same zero settlement on this Digital order.
+  const settledZeroDigital = session.payment_status === 'no_payment_required'
+    && session.amount_total === 0
+    && session.payment_intent === null
+    && order.bookFormat === 'digital'
+    && order.settledAmountCents === 0
+    && !order.stripePaymentIntentId;
   if (session.status === 'complete'
-    && session.payment_status === 'paid'
-    && Boolean(session.payment_intent)
+    && (chargedInFull || settledZeroDigital)
     && order.paymentStatus === 'paid') {
     const released = await deps.releaseIntentClaim(order);
     return released

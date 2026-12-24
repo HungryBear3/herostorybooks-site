@@ -135,6 +135,74 @@ test('allows a new attempt after a completed paid session because the old sessio
   assert.deepEqual(result, { status: 'restart_allowed', reason: 'completed_paid' });
 });
 
+const ZERO_SESSION = {
+  status: 'complete', payment_status: 'no_payment_required', amount_total: 0, payment_intent: null,
+};
+const ZERO_DIGITAL_ORDER = { bookFormat: 'digital', paymentStatus: 'paid', settledAmountCents: 0 };
+
+test('a completed zero-total Digital order releases its exact claim and reports completed_paid', async () => {
+  const released: unknown[] = [];
+  const deps = checkoutAttemptRestartDependencies({
+    resolveOrderId: async () => null,
+    getOrder: async () => order({ ...ZERO_DIGITAL_ORDER, checkoutIntentClaimGeneration: 3 }),
+    retrieveSession: async () => ZERO_SESSION,
+    retireExpiredAttempt: async () => { throw new Error('must not retire a settled order'); },
+    releaseIntentClaim: async (...args) => { released.push(args); return true; },
+  });
+  assert.deepEqual(
+    await resolveCheckoutAttemptRestart(ATTEMPT, deps),
+    { status: 'restart_allowed', reason: 'completed_paid' },
+  );
+  assert.deepEqual(released, [['f'.repeat(64), ORDER_ID, 3]]);
+});
+
+test('a zero-total Digital order whose claim cannot be released stays unknown', async () => {
+  assert.deepEqual(await resolveCheckoutAttemptRestart(ATTEMPT, {
+    getOrder: async () => order(ZERO_DIGITAL_ORDER),
+    retrieveSession: async () => ZERO_SESSION,
+    retireExpiredAttempt: async () => { throw new Error('must not retire a settled order'); },
+    releaseIntentClaim: async () => false,
+  }), { status: 'unknown', reason: 'provider_ambiguous' });
+});
+
+test('zero-total restart fails closed on any missing or contradictory evidence', async () => {
+  const cases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+    ['webhook has not settled the order', { paymentStatus: 'pending', settledAmountCents: null }, {}],
+    ['failed order', { paymentStatus: 'failed' }, {}],
+    ['refunded order', { paymentStatus: 'refunded' }, {}],
+    ['print order', { bookFormat: 'classic' }, {}],
+    ['settled amount unrecorded', { settledAmountCents: null }, {}],
+    ['settled amount nonzero', { settledAmountCents: 1900 }, {}],
+    ['order already bound to a PaymentIntent', { stripePaymentIntentId: 'pi_other' }, {}],
+    ['nonzero provider total', {}, { amount_total: 1900 }],
+    ['provider total omitted', {}, { amount_total: undefined }],
+    ['PaymentIntent present', {}, { payment_intent: 'pi_123' }],
+    ['PaymentIntent omitted', {}, { payment_intent: undefined }],
+    ['session still open', {}, { status: 'open' }],
+    ['session expired', {}, { status: 'expired' }],
+    ['paid status without a PaymentIntent', {}, { payment_status: 'paid' }],
+    ['unpaid status', {}, { payment_status: 'unpaid' }],
+  ];
+  for (const [name, orderOverrides, sessionOverrides] of cases) {
+    let mutations = 0;
+    const result = await resolveCheckoutAttemptRestart(ATTEMPT, {
+      getOrder: async () => order({ ...ZERO_DIGITAL_ORDER, ...orderOverrides }),
+      retrieveSession: async () => ({ ...ZERO_SESSION, ...sessionOverrides }),
+      retireExpiredAttempt: async () => { mutations += 1; return true; },
+      releaseIntentClaim: async () => { mutations += 1; return true; },
+    });
+    assert.deepEqual(result, { status: 'unknown', reason: 'provider_ambiguous' }, name);
+    assert.equal(mutations, 0, `${name} must not mutate retirement or claim state`);
+  }
+
+  assert.deepEqual(await resolveCheckoutAttemptRestart(ATTEMPT, {
+    getOrder: async () => order({ ...ZERO_DIGITAL_ORDER, checkoutAttemptId: CANONICAL_OWNER_ATTEMPT }),
+    retrieveSession: async () => { throw new Error('must not reach the provider for another owner'); },
+    retireExpiredAttempt: async () => { throw new Error('must not retire another owner'); },
+    releaseIntentClaim: async () => { throw new Error('must not release another owner'); },
+  }), { status: 'unknown', reason: 'identity_mismatch' });
+});
+
 test('requires exact resume for an open session', async () => {
   const result = await resolveCheckoutAttemptRestart(ATTEMPT, {
     getOrder: async () => order(),
