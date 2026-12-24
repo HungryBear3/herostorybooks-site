@@ -786,7 +786,7 @@ test('rebuild refuses a fenced order before any render or upload and writes noth
 test('race: approval that fences mid-render survives the slow rebuild and still binds its job', async () => {
   const dir = makeTmpDir();
   try {
-    const order = await makeApprovedPrintOrder(dir);
+    const order = await makeApprovedPrintOrder(dir, { reviewStatus: 'in_review' });
     let releaseSubmit!: () => void;
     const mayFinishSubmit = new Promise<void>((resolve) => { releaseSubmit = resolve; });
     let markSubmitEntered!: () => void;
@@ -797,6 +797,7 @@ test('race: approval that fences mid-render survives the slow rebuild and still 
     const rebuilt = await rebuildProofFromPageArtifacts(order.id, {
       ...PASS_DEPS,
       buildPdf: async () => {
+        await withOrderTransaction(order.id, current => ({commit:{...current, reviewStatus:'approved'}, result:undefined}));
         const approval = approvePrintProof(order.id, 'valid-token-abc', {
           ...PASS_DEPS,
           submitPrint: async () => {
@@ -861,7 +862,7 @@ test('integration: rebuild requested during provider submission cannot unbind th
 test('race: refund claim committed mid-render blocks rebuild publication', async () => {
   const dir = makeTmpDir();
   try {
-    const order = await makeApprovedPrintOrder(dir);
+    const order = await makeApprovedPrintOrder(dir, { reviewStatus: 'in_review' });
     const snapshots: string[] = [];
     const result = await rebuildProofFromPageArtifacts(order.id, {
       ...PASS_DEPS,
@@ -933,6 +934,7 @@ test('regression: unfenced print and digital rebuilds still publish', async () =
   const dir = makeTmpDir();
   try {
     const print = await makeApprovedPrintOrder(dir, {
+      reviewStatus: 'in_review',
       printCoverArtifactUrl: 'https://cdn.example.com/old-cover.pdf',
       printCoverMd5: 'OLDCOVER',
     });

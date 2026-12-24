@@ -62,6 +62,7 @@ import {
 import { pageGenerationSourceFingerprint } from './review-source-identity.ts';
 import { hasAnyReviewCapability, hasReviewCapability } from './review-capability.ts';
 import { hasMediaBackedCustomStorySource } from './story-generator.ts';
+import { hasApprovalEvidence } from './approved-proof-policy.ts';
 
 // Soft internal thresholds (runbook): warn at 3, manual review at 5.
 export const REGEN_WARNING_THRESHOLD = 3;
@@ -297,7 +298,7 @@ export async function publishProofGuarded(
           return { abort: { refreshed: false, error: 'media_story_manual_review_required' } };
         }
         // An approved book is frozen: never replace its proof or clear its ack.
-        if (order.reviewStatus === 'approved') {
+        if (hasApprovalEvidence(order)) {
           return { abort: { refreshed: false, error: 'already_approved' } };
         }
         const currentPages = normalizePageArtifactTextLayouts(order.pageArtifacts ?? []);
@@ -391,7 +392,7 @@ export async function regeneratePage(
   if (hasMediaBackedCustomStorySource(preOrder)) {
     return { ok: false, status: 409, error: 'media_story_manual_review_required' };
   }
-  if (preOrder.reviewStatus === 'approved') {
+  if (hasApprovalEvidence(preOrder)) {
     return { ok: false, status: 409, error: 'already_approved' };
   }
   if (!preOrder.pageArtifacts || preOrder.pageArtifacts.length === 0) {
@@ -462,7 +463,7 @@ export async function regeneratePage(
         if (!order.pageArtifacts || order.pageArtifacts.length === 0) {
           return { abort: { error: { ok: false, status: 409, error: 'Page review not yet ready for this order' } } };
         }
-        if (order.reviewStatus === 'approved') {
+        if (hasApprovalEvidence(order)) {
           return {
             commit: appendAuditEventTo(order, {
               type: 'page_regenerate_rejected',
@@ -620,7 +621,7 @@ export async function acceptPage(input: AcceptInput): Promise<AcceptResult> {
       (order) => {
         const refusal = evaluateReviewMutationEligibility(order, input.actor);
         if (refusal) return { abort: { ok: false, status: refusal.status, error: refusal.error } };
-        if (order.reviewStatus === 'approved') {
+        if (hasApprovalEvidence(order)) {
           return {
             commit: appendAuditEventTo(order, {
               type: 'page_accept_rejected',
@@ -704,7 +705,7 @@ export async function acknowledgeProofReview(
       (order) => {
         const refusal = evaluateReviewMutationEligibility(order, input.actor);
         if (refusal) return { abort: { ok: false, status: refusal.status, error: refusal.error } };
-        if (order.reviewStatus === 'approved') {
+        if (hasApprovalEvidence(order)) {
           return { abort: { ok: false, status: 409, error: 'already_approved' } };
         }
         // No proof, or an incompletely identified one, is unacknowledgeable.
@@ -981,7 +982,7 @@ export async function saveTextChangeRequest(
         const now = (deps.now ?? (() => new Date()))();
         const refusal = evaluateReviewMutationEligibility(order, customerReviewActor(input.reviewToken));
         if (refusal) return { abort: { ok: false, status: refusal.status, error: refusal.error } };
-        if (order.reviewStatus === 'approved') {
+        if (hasApprovalEvidence(order)) {
           return { abort: { ok: false, status: 409, error: 'already_approved' } };
         }
         if (!order.pageArtifacts || order.pageArtifacts.length === 0) {
@@ -1074,7 +1075,7 @@ export async function resolveTextChangeRequest(
         if (hasMediaBackedCustomStorySource(order)) {
           return { abort: { ok: false, status: 409, error: 'media_story_manual_review_required' } };
         }
-        if (order.reviewStatus === 'approved') {
+        if (hasApprovalEvidence(order)) {
           return { abort: { ok: false, status: 409, error: 'already_approved' } };
         }
         const target = order.pageArtifacts?.find((p) => p.pageIndex === input.pageIndex);

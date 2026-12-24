@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { withoutApprovalLayer } from './helpers/approval-fence-inverse.ts';
 import { HISTORICAL_ORDERS_BRIDGE_SPANS_V2, type HistoricalOrdersBridgeHunk } from './support/initial-shipping-historical-orders-bridge.ts';
 import {
   invertPrintFenceHunk,
@@ -37,7 +38,7 @@ const BASE_SHA = '6aef22c36e9f9b897ce7d7fae51660af46e45c8a';
  * guard and mutation therefore still runs on its own original input.
  */
 function src(path: string): string {
-  const source = readFileSync(path, 'utf8');
+  const source = withoutApprovalLayer(path, readFileSync(path, 'utf8'));
   return isPrintFencePath(path) ? withoutPrintFenceLayer(path, source) : source;
 }
 
@@ -751,7 +752,10 @@ const FREEZE_NORMALIZERS: Readonly<Record<string, (source: string) => string>> =
 
 for (const path of PRINT_FENCE_PATHS) {
   test(`print fence layer ${path}: full identity and exact inverse, rejecting every unapproved change`, () => {
-    const current = readFileSync(path, 'utf8');
+    const raw = readFileSync(path, 'utf8');
+    const current = withoutApprovalLayer(path, raw);
+    assert.throws(() => withoutApprovalLayer(path, raw + '// altered'), /approval layer full identity/);
+    assert.throws(() => withoutApprovalLayer(path, raw.replace('hasApprovalEvidence', 'hasChangedEvidence')), /approval layer full identity/);
     const { acceptedSha256, priorSha256, rules } = PRINT_FENCE_LAYERS[path];
     assert.equal(sha256(current), acceptedSha256, 'complete approved bytes');
     const prior = withoutPrintFenceLayer(path, current);
