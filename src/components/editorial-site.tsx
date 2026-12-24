@@ -528,7 +528,24 @@ function GhostCta({ href, children }: { href: string; children: React.ReactNode 
   );
 }
 
-export function EditorialHomePage({ trip = false }: { trip?: boolean } = {}) {
+export function VerifiedRatings({ ratings }: { ratings: readonly number[] }) {
+  if (ratings.length === 0) return null;
+  return (
+    <section className="mx-auto max-w-6xl px-5 py-16 md:px-8">
+      <SectionHeader eyebrow="Reader ratings" title="Ratings from verified orders." sub="Shared anonymously with permission and reviewed before posting. Every currently eligible approved rating appears here, whatever the score. Not every customer leaves or shares a rating." centered />
+      <ul className="flex flex-wrap justify-center gap-4">
+        {ratings.map((rating, index) => (
+          <li key={index} className="rounded-2xl border border-[#d8c6a2] bg-[#fff8ec] px-6 py-5 text-center">
+            <p className="font-serif text-2xl font-semibold text-[#1f1a16]">{rating} out of 5</p>
+            <p className="mt-1 text-sm text-[#695f54]">Anonymous · Verified order</p>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+export function EditorialHomePage({ trip = false, ratings = null }: { trip?: boolean; ratings?: React.ReactNode } = {}) {
   return (
     <EditorialPageShell active="home">
       <HeroSection trip={trip} />
@@ -537,6 +554,7 @@ export function EditorialHomePage({ trip = false }: { trip?: boolean } = {}) {
       <HowItWorksSection />
       <SamplePreviewSection />
       <RealBookVideos compact />
+      {ratings}
       <PrivacyBand />
       <PricingPreviewSection />
       <SeasonalCallout />

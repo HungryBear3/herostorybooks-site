@@ -113,7 +113,7 @@ export function followup(input: {
     || anchor > now || delivery > now
     || contact !== true || suppressed !== false || reviewed !== false || reminded !== false
     || (delivery < anchor && recent !== true)
-    || now - delivery < 3 * DAY || now - delivery > 30 * DAY) return null;
+    || now - delivery < 3 * DAY || now - delivery >= 30 * DAY) return null;
   if (invited === null) return 'invite';
   if (!instant(invited) || invited < delivery + 3 * DAY || invited > now) return null;
   return now - invited >= 7 * DAY ? 'reminder' : null;
