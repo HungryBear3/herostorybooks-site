@@ -33,6 +33,9 @@ const { createOrderRecord, getOrderAuthoritative, checkoutIntakeOrderContractDig
 const { finalizationFingerprint } = await import('../src/lib/checkout-intake.ts');
 const { confirmCheckoutPayment } = await import('../src/lib/checkout-session-confirmation.ts');
 const { evaluateConfirmationEmailClaimability } = await import('../src/lib/confirmation-email-delivery.ts');
+const { _resetConfirmationEmailInFlightForTest } = await import('../src/lib/order-confirmation-kickoff.ts');
+const { _resetInFlightForTest } = await import('../src/lib/fulfillment-kickoff.ts');
+const { pendingManualQueue } = await import('../src/lib/order-queue.ts');
 
 async function signedJourney(run: (j: any) => Promise<void>) {
   const env = { ...process.env }; const fetch = globalThis.fetch; const immediate = globalThis.setImmediate;
@@ -183,6 +186,80 @@ test('signed HTTP real standard control preserves promotions and zero-total enti
     assert.equal((await j.read()).settledAmountCents, total); assert.equal(j.draft().state, 'locked'); assert.ok(scheduled.length > 0);
   });
 }));
+
+test('signed HTTP simultaneous identical zero-total Digital manual_hold deliveries: one confirmation, one team handoff', () => withLuluEnv(() => signedJourney(async j => {
+  const digital: any = { ...createOrderRecord({ childName: 'Synthetic', email: 'synthetic@example.invalid', bookFormat: 'digital' },
+    { id: ORDER, fulfillmentMode: 'manual_hold' }), stripeSessionId: 'cs_test_1' };
+  j.orders.files.set(j.path, { body: JSON.stringify(digital), version: 1 });
+  const event = j.event({}, { metadata: { orderId: ORDER }, amount_subtotal: digital.priceCents, amount_total: 0,
+    payment_status: 'no_payment_required', payment_intent: null,
+    total_details: { amount_discount: digital.priceCents, amount_tax: 0, amount_shipping: 0 } });
+
+  delete process.env.HSB_CONFIRMATION_ENVELOPE_WRITER;
+  process.env.HSB_RESEND_API_KEY = 'synthetic-resend-key';
+  const emails: Array<{ to: string[]; key: string | null }> = [];
+  globalThis.fetch = (async (url: unknown, init: RequestInit) => {
+    if (new URL(String(url)).pathname !== '/emails') throw new Error('UNMATCHED_OUTBOUND');
+    emails.push({ to: JSON.parse(String(init.body)).to, key: new Headers(init.headers).get('Idempotency-Key') });
+    return Response.json({ id: 'email_synthetic' });
+  }) as typeof fetch;
+  // Keep only the awaitable after() callbacks, as when a serverless freeze drops setImmediate.
+  globalThis.setImmediate = (() => ({ unref() {} })) as any;
+
+  // Both deliveries must observe the pending order before either may settle it.
+  const get = j.sdk.io.get; let arrivals = 0; let release = () => {};
+  const bothRead = new Promise<void>(resolve => { release = resolve; });
+  j.sdk.io.get = async (...args: any[]) => {
+    const result = await get(...args);
+    if (args[0] === j.path && arrivals < 2) { arrivals += 1; if (arrivals === 2) release(); await bothRead; }
+    return result;
+  };
+  // Every durable pending -> paid commit is one entry into the team's manual queue.
+  const replace = j.orders.adapter.replaceIfVersion; let handoffs = 0;
+  j.orders.adapter.replaceIfVersion = async (path: string, body: string, version: string) => {
+    const before = j.orders.files.get(path)?.body;
+    const result = await replace(path, body, version);
+    if (result.ok && path === j.path && JSON.parse(before).paymentStatus === 'pending' && JSON.parse(body).paymentStatus === 'paid') handoffs += 1;
+    return result;
+  };
+  // Clearing process-local dedupe before each callback models separate instances,
+  // so only the durable order record can prevent a duplicate.
+  const runDeferred = () => Promise.all(scheduled.splice(0).map(callback => {
+    _resetConfirmationEmailInFlightForTest(); _resetInFlightForTest();
+    return (callback as () => unknown)();
+  }));
+  const teamQueue = () => pendingManualQueue([...j.orders.files]
+    .filter(([path]: any) => /^orders\/[^/]+\.json$/.test(path)).map(([, file]: any) => JSON.parse(file.body)));
+
+  try {
+    assert.equal(teamQueue().length, 0);
+    const results = await Promise.all([j.send(event), j.send(event)]);
+    assert.deepEqual(results.map(r => r.status), [200, 200]);
+    assert.equal(arrivals, 2);
+    await runDeferred();
+
+    const paid = await j.read();
+    assert.equal(paid.paymentStatus, 'paid'); assert.equal(paid.settledAmountCents, 0);
+    assert.equal(paid.stripePaymentIntentId ?? null, null); assert.ok(paid.confirmationEmailSentAt);
+    const assertOnce = async () => {
+      assert.deepEqual(emails, [{ to: ['synthetic@example.invalid'], key: `order-confirmation-${ORDER}-primary-v1` }]);
+      assert.equal(handoffs, 1);
+      assert.deepEqual(teamQueue().map(row => row.orderId), [ORDER]);
+      const current = await j.read();
+      assert.equal(current.fulfillmentMode, 'manual_hold');
+      assert.equal(current.fulfillmentStatus ?? 'not_started', 'not_started');
+      assert.equal(current.fulfillmentKickoffId ?? null, null, 'manual_hold must never start automatic fulfillment');
+    };
+    await assertOnce();
+
+    assert.equal((await j.send(event)).status, 200);
+    await runDeferred();
+    await assertOnce();
+    assert.equal((await j.read()).paidAt, paid.paidAt);
+  } finally {
+    _resetConfirmationEmailInFlightForTest(); _resetInFlightForTest();
+  }
+})));
 
 test('signed HTTP already-paid missing private/public writes repair; unavailable retries without effects', () => withLuluEnv(() => signedJourney(async j => {
   const paidAt = new Date(T0 + 60_000).toISOString();
