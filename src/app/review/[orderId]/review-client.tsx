@@ -13,6 +13,8 @@ import {
 } from '@/lib/proof-layout-editor-core';
 import type { ProofLayoutEditCapability } from '@/lib/page-review';
 import { InlineProofPreview } from './inline-proof-preview';
+import CustomerOrderHub from './customer-order-hub';
+import type { CustomerOrderProgress } from '@/lib/customer-order-progress';
 import CustomerProofLayoutEditor from './customer-proof-layout-editor';
 
 function reviewTokenFromUrl(): string | null {
@@ -27,6 +29,7 @@ const REVISION_ROUND_POLICY =
   'Review the full proof and submit all page notes as one consolidated revision round. After the revised proof, the final check is limited to anything we missed from that request.';
 
 interface Snapshot {
+  customerProgress?: CustomerOrderProgress;
   orderId: string;
   childName: string;
   reviewStatus: 'not_started' | 'in_review' | 'customer_changes_requested' | 'approved';
@@ -230,14 +233,18 @@ export default function ReviewClient({ initial }: { initial: Snapshot }) {
             Review {snapshot.childName}&apos;s storybook
           </h1>
           <p className="mt-1 text-sm text-gray-600">
-            Take your time. You can save your place, come back from your proof email later,
-            and approve only when the whole book feels ready.
+            {snapshot.customerProgress?.stage === 'review'
+              ? 'Take your time. Keep your private link and approve only when the whole book feels ready.'
+              : 'Check your order progress below. Keep your private link for your next visit.'}
           </p>
         </header>
+
+        <CustomerOrderHub progress={snapshot.customerProgress} />
 
         {/* What you're reviewing — explicit so customers don't think the
             illustrated-page cards below are the entire printed book. */}
         <section
+          id="proof-review"
           aria-label="Review scope"
           className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"
           data-testid="review-scope-banner"
@@ -511,7 +518,7 @@ No image yet
               <p className="mt-2 text-xs text-gray-600">
                 {snapshot.isPrint
                   ? `This opens the complete book we plan to print — cover, dedication/title pages, story pages, and any keepsake pages. The ${snapshot.pageArtifacts.length} illustrated story pages above are part of this proof, not the whole book.`
-                  : 'This opens the complete storybook PDF that was emailed to you.'}
+                  : 'This opens the complete storybook PDF available for this order.'}
               </p>
             </div>
           ) : (
