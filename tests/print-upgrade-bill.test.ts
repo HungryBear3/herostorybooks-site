@@ -274,6 +274,17 @@ test('recheck: an altered candidate or a changed current quote is rejected', () 
   rejectsBill('bill_mismatch', () => recheckPrintUpgradeBill(bill, makeInput({ quote: repriced })));
 });
 
+test('rejects alternate date spellings, elapsed delivery and non-data records', () => {
+  for (const quote of [makeQuote({ issuedAt: 'Wed, 14 Oct 2026 12:00:00 GMT' }), makeQuote({ expiresAt: '2026-10-14 13:00:00 UTC' })]) {
+    rejectsBill('invalid_quote_window', () => createPrintUpgradeBill(makeInput({ quote })));
+  }
+  const past = makeQuote({ estimatedDeliveryStart: '2026-10-01', estimatedDeliveryEnd: '2026-10-13' });
+  rejectsBill('invalid_delivery_window', () => createPrintUpgradeBill(makeInput({ quote: past })));
+  class NonData {}
+  const instance = Object.assign(new NonData(), makeQuote());
+  rejectsBill('invalid_quote', () => createPrintUpgradeBill(makeInput({ quote: instance })));
+});
+
 test('recheck: a missing delivery window can be displayed but never paid', () => {
   const input = makeInput({ quote: makeQuote({ estimatedDeliveryStart: null, estimatedDeliveryEnd: null }) });
   const bill = createPrintUpgradeBill(input);

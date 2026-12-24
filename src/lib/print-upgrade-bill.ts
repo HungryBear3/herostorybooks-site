@@ -91,7 +91,9 @@ function fail(code: PrintUpgradeBillErrorCode): never {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || prototype === Object.prototype;
 }
 
 function isId(value: unknown): boolean {
@@ -170,13 +172,17 @@ function validateQuote(quote: Readonly<PrintUpgradeQuoteV1>, nowMs: number): voi
   const issuedMs = Date.parse(quote.issuedAt);
   const expiresMs = Date.parse(quote.expiresAt);
   if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs)
+    || new Date(issuedMs).toISOString() !== quote.issuedAt || new Date(expiresMs).toISOString() !== quote.expiresAt
     || expiresMs <= issuedMs || expiresMs - issuedMs > PRINT_UPGRADE_QUOTE_TTL_MS
     || issuedMs > nowMs) fail('invalid_quote_window');
   if (nowMs >= expiresMs) fail('quote_expired');
 
   const { estimatedDeliveryStart: start, estimatedDeliveryEnd: end } = quote;
   if (start === null && end === null) return;
-  if (start === null || end === null || !isCalendarDate(start) || !isCalendarDate(end) || start > end) {
+  // Delivery is a calendar day, not a UTC timestamp. Reject only if the
+  // final day has elapsed even in the last time zone (UTC-12).
+  const lastPossibleToday = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  if (start === null || end === null || !isCalendarDate(start) || !isCalendarDate(end) || start > end || end < lastPossibleToday) {
     fail('invalid_delivery_window');
   }
 }
