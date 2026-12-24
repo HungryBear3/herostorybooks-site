@@ -1092,6 +1092,34 @@ test('start boundary: a terminal payment or disposition committed together with 
   }
 });
 
+test('approval during stale-source cleanup returns the explicit refusal: lease released, no further attempt, proof preserved', async () => {
+  const store = openStore();
+  try {
+    const cases: Array<[Format, Form]> = [...FORMS.map((form) => ['digital', form] as [Format, Form]), ['classic', FORMS[2]]];
+    for (const [format, form] of cases) {
+      const id = `ord_obsolete_${format}_${form.label}`;
+      await persistOrder(baseOrder(id, format, { fulfillmentStatus: 'not_started', fulfillmentLastError: null }));
+      const seen: { order?: OrderRecord } = {};
+      const work = countingDeps({
+        story: async (call) => {
+          if (call === 1) seen.order = await injectApproval(id, form);
+          throw new Error('proof_source_changed_during_build');
+        },
+      });
+      const result = await triggerFulfillment(id, work.deps);
+      assert.deepEqual(result, APPROVED_SKIP, `${format}/${form.label}`);
+      assert.deepEqual(work.calls, { story: 1, images: 0, pdf: 0, interior: 0, upload: 0 }, 'no further attempt');
+      const after = await getOrder(id);
+      assert.ok(after && seen.order);
+      assertRefusedRelease(after, seen.order, form, 'failed_manual_review');
+      assert.equal(after.storyArtifactUrl, `https://example.invalid/${id}/proofs/pv_old.pdf`);
+      assert.equal(after.proofVersion, 'pv_old');
+    }
+  } finally {
+    store.close();
+  }
+});
+
 test('approval between retry attempts returns the explicit refusal: lease released, no further attempt, proof preserved', async () => {
   const store = openStore();
   try {

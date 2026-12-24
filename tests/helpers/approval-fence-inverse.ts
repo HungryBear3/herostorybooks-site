@@ -234,6 +234,12 @@ export function withoutApprovalLayer(path:string, text:string):string {
   if (!Object.hasOwn(layers,path)) return text;
   const row=layers[path]!;
   const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
+  if (path === 'src/lib/fulfillment.ts') {
+    assert.equal(sha(text), 'ec160ce13d85d98137151c4c44422d3c2e8e8fdde741cc43cb58dc076f05d7c4', 'stale cleanup exact identity');
+    const added = "        const cleanup = await claimedFulfillmentTransition(orderId, claimId, {\n          ...(stillPaid ? { fulfillmentStatus: 'failed_manual_review' as const } : {}),\n          fulfillmentAttempts: attempt,\n          fulfillmentLastError: errMsg,\n          fulfillmentKickoffId: null,\n          fulfillmentKickoffAt: null,\n        });\n        if (cleanup === APPROVED_PROOF_IMMUTABLE) {\n          await releaseApprovedFulfillmentClaim(orderId, claimId);\n          return APPROVED_PROOF_IMMUTABLE;\n        }\n        if (stillPaid && current) {";
+    assert.equal(text.split(added).length, 2, 'unique stale cleanup correction');
+    text = text.replace(added, () => "        await updateClaimedFulfillmentState(orderId, claimId, {\n          ...(stillPaid ? { fulfillmentStatus: 'failed_manual_review' as const } : {}),\n          fulfillmentAttempts: attempt,\n          fulfillmentLastError: errMsg,\n          fulfillmentKickoffId: null,\n          fulfillmentKickoffAt: null,\n        });\n        if (stillPaid && current) {");
+  }
   assert.equal(sha(text),row.after,'approval layer full identity');
   const lines=text.match(/[^\n]*\n|[^\n]+$/g) ?? [] as string[];
   for(const [index,added,prior] of row.ops){

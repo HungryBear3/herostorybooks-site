@@ -643,13 +643,17 @@ async function runWithRetry(
       ) {
         const current = await getOrder(orderId);
         const stillPaid = current?.paymentStatus === 'paid' && !current.refundedAt && !current.stripeRefundId;
-        await updateClaimedFulfillmentState(orderId, claimId, {
+        const cleanup = await claimedFulfillmentTransition(orderId, claimId, {
           ...(stillPaid ? { fulfillmentStatus: 'failed_manual_review' as const } : {}),
           fulfillmentAttempts: attempt,
           fulfillmentLastError: errMsg,
           fulfillmentKickoffId: null,
           fulfillmentKickoffAt: null,
         });
+        if (cleanup === APPROVED_PROOF_IMMUTABLE) {
+          await releaseApprovedFulfillmentClaim(orderId, claimId);
+          return APPROVED_PROOF_IMMUTABLE;
+        }
         if (stillPaid && current) {
           sendOperatorFailureAlert(current, errMsg).catch(e =>
             console.error(`[fulfillment] operator alert failed for ${orderId}:`, e),
