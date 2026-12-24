@@ -2,7 +2,8 @@
  * Processing-inclusive pricing for FUTURE opt-in print upgrades.
  *
  * Inactive, server-only, pure math: no env reads, no provider calls, no I/O,
- * no clock. Nothing imports this yet. It does not touch existing quotes,
+ * no clock. Applies only to offers carrying an explicit pricing policy, which
+ * no production caller issues yet. It does not touch existing quotes,
  * payments or paid remedies.
  *
  * - Offers without a policy (legacy), provider_cost offers and extra copies
@@ -111,6 +112,56 @@ function matches(actual: unknown, expected: object): boolean {
   const entries = Object.entries(expected);
   return Object.keys(candidate).length === entries.length && entries.every(([key, value]) =>
     isRecord(value) ? matches(candidate[key], value) : Object.is(candidate[key], value));
+}
+
+/** Server-owned pricing stored on an offer. Offers without it are legacy. */
+export interface PrintUpgradeOfferPricingV1 {
+  readonly version: 1;
+  readonly policy: PrintUpgradePricingPolicy;
+  readonly digitalAccess: PrintUpgradeDigitalAccess;
+}
+
+/** Trusted server input; the offer id is added when the offer is minted. */
+export interface PrintUpgradeOfferPricingInput {
+  readonly version: 1;
+  readonly digitalAccess: PrintUpgradeDigitalAccess;
+  readonly policy:
+    | { readonly kind: 'provider_cost' | 'extra_copy_provider_cost' }
+    | { readonly kind: 'processing_inclusive_upgrade'; readonly rate: Omit<PrintUpgradeRateTerms, 'offerId'> };
+}
+
+/** Validates and copies stored offer pricing. Extra copies are always at provider cost. */
+export function readPrintUpgradeOfferPricing(
+  source: PrintUpgradeOfferPricingV1,
+  offerId: string,
+  purchaseKind: 'upgrade' | 'extra_copy',
+): PrintUpgradeOfferPricingV1 {
+  if (!isRecord(source)) fail('invalid_policy');
+  const { version, policy, digitalAccess } = source;
+  if (version !== 1 || !isRecord(policy)
+    || (digitalAccess !== 'purchased' && digitalAccess !== 'gifted')) fail('invalid_policy');
+  if (policy.kind === 'processing_inclusive_upgrade') {
+    if (purchaseKind !== 'upgrade') fail('invalid_policy');
+    const rate = readTerms(policy.rate, 'invalid_policy');
+    if (rate.offerId !== offerId) fail('invalid_policy');
+    return Object.freeze({ version: 1 as const, policy: Object.freeze({ kind: policy.kind, rate }), digitalAccess });
+  }
+  const allowedKind = purchaseKind === 'extra_copy' ? 'extra_copy_provider_cost' : 'provider_cost';
+  if (policy.kind !== allowedKind || 'rate' in policy) fail('invalid_policy');
+  return Object.freeze({ version: 1 as const, policy: Object.freeze({ kind: policy.kind }), digitalAccess });
+}
+
+export function bindPrintUpgradeOfferPricing(
+  input: PrintUpgradeOfferPricingInput,
+  offerId: string,
+  purchaseKind: 'upgrade' | 'extra_copy',
+): PrintUpgradeOfferPricingV1 {
+  if (!isRecord(input) || !isRecord(input.policy)) fail('invalid_policy');
+  const { version, policy, digitalAccess } = input;
+  const bound: PrintUpgradePricingPolicy = policy.kind === 'processing_inclusive_upgrade'
+    ? { kind: policy.kind, rate: { ...policy.rate, offerId } }
+    : policy;
+  return readPrintUpgradeOfferPricing({ version, policy: bound, digitalAccess }, offerId, purchaseKind);
 }
 
 /** Smallest integer total T where T * (10000 - bps) >= (provider + fixed) * 10000. */

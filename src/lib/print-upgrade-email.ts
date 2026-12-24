@@ -11,6 +11,7 @@ import { Resend } from 'resend';
 
 import type { OrderRecord } from './orders.ts';
 import { getOrderSenderEmail, getSupportEmail } from './order-email.ts';
+import type { PrintUpgradeOfferWithPricing } from './print-upgrade-bill.ts';
 
 export const PRINT_UPGRADE_OFFER_EMAIL_ENABLED_ENV = 'HSB_PRINT_UPGRADE_OFFER_EMAIL_ENABLED';
 
@@ -52,22 +53,31 @@ export function buildPrintUpgradeOfferEmail(order: OrderRecord, input: PrintUpgr
   const name = order.childName;
   const expires = longDate(input.expiresAt);
   const extra = order.printUpgradeOffer?.purchaseKind === 'extra_copy';
+  const pricedOffer = order.printUpgradeOffer as PrintUpgradeOfferWithPricing | null | undefined;
+  const inclusive = pricedOffer?.pricing?.policy.kind === 'processing_inclusive_upgrade';
+  const covered = inclusive
+    ? "print, shipping and handling, the provider's fulfillment fee, any tax the provider charges, and a separately listed payment processing charge"
+    : "only print, shipping and handling, the provider's fulfillment fee, and any tax the provider charges";
   const subject = extra
     ? `Share ${name}'s approved book with family — extra copies at print cost`
-    : `Want a printed copy of ${name}'s book? Pay only our print cost`;
+    : inclusive
+      ? `Want a printed copy of ${name}'s book?`
+      : `Want a printed copy of ${name}'s book? Pay only our print cost`;
 
   const paragraphs = [
     extra
       ? `Your approved book "${title}" can be shared as extra print copies for family or friends. This reuses the approved story; you are not buying digital production again.`
-      : `Your digital book "${title}" is finished and approved. If you would like a printed keepsake, you can order one at exactly what our print provider charges us — no markup.`,
-    `Choose a softcover or a hardcover, quantity, and shipping destination on your private page. The price is quoted live from our print provider and covers only print, shipping and handling, the provider's fulfillment fee, and any tax the provider charges. You see the exact total and delivery estimate before you pay.`,
+      : inclusive
+        ? `Your digital book "${title}" is finished and approved. If you would like a printed keepsake, you can order one for what our print provider charges us plus payment processing, which is listed separately.`
+        : `Your digital book "${title}" is finished and approved. If you would like a printed keepsake, you can order one at exactly what our print provider charges us — no markup.`,
+    `Choose a softcover or a hardcover, quantity, and shipping destination on your private page. The price is quoted live from our print provider and covers ${covered}. You see the exact total and delivery estimate before you pay.`,
     `After you pay, we prepare the print files for the format you choose and check them by hand. Nothing is printed automatically: we email you a final print proof to confirm, and we confirm again before it goes to print and when it ships.`,
     `Your digital book stays yours either way. This private link is for this order only and expires on ${expires}.`,
   ];
 
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:640px;margin:0 auto;color:#1f2937;line-height:1.5;">
-      <h1 style="font-size:26px;color:#1F3A5F;margin-bottom:12px;">A printed copy of ${escapeHtml(name)}'s book, at our cost</h1>
+      <h1 style="font-size:26px;color:#1F3A5F;margin-bottom:12px;">A printed copy of ${escapeHtml(name)}'s book${inclusive ? '' : ', at our cost'}</h1>
       ${paragraphs.map((p) => `<p style="margin:0 0 14px;">${escapeHtml(p)}</p>`).join('\n      ')}
       <div style="text-align:center;margin:28px 0;">
         <a href="${escapeHtml(input.chooserUrl)}" style="background:#D4AF37;color:#1F3A5F;font-weight:bold;font-size:16px;text-decoration:none;padding:14px 32px;border-radius:12px;display:inline-block;">Choose softcover or hardcover</a>
@@ -79,7 +89,7 @@ export function buildPrintUpgradeOfferEmail(order: OrderRecord, input: PrintUpgr
   `;
 
   const text = [
-    `A printed copy of ${name}'s book, at our cost`,
+    `A printed copy of ${name}'s book${inclusive ? '' : ', at our cost'}`,
     '',
     ...paragraphs.flatMap((p) => [p, '']),
     `Choose softcover or hardcover (private link): ${input.chooserUrl}`,

@@ -10,12 +10,17 @@
  * an email address, a shipping address, or the token.
  */
 import { isAdminAuthedFromRequest } from './admin-auth.ts';
-import { readOrderVersioned, type OrderRecord } from './orders.ts';
+import { readOrderVersioned, type OrderRecord, type PrintUpgradeQuoteV1 } from './orders.ts';
 import {
   openPrintUpgradeCheckout,
   releasableOpenCheckout,
   type CreatePrintUpgradeCheckoutSession,
 } from './print-upgrade-checkout.ts';
+import {
+  printUpgradeQuoteBill,
+  type PrintUpgradeOfferWithPricing,
+  type PrintUpgradeVerifiedRateLookup,
+} from './print-upgrade-bill.ts';
 import { buildPrintUpgradeOfferEmail } from './print-upgrade-email.ts';
 import {
   authorizePrintUpgradeOffer,
@@ -34,6 +39,8 @@ export interface PrintUpgradeRouteDeps<R> {
   quoteProvider: () => PrintCostQuoteProvider;
   createCheckoutSession: CreatePrintUpgradeCheckoutSession;
   baseUrl: () => string;
+  /** Not supplied in production, so processing-inclusive offers cannot be quoted or paid. */
+  verifiedRateFor?: PrintUpgradeVerifiedRateLookup;
   now?: () => string;
 }
 
@@ -75,6 +82,22 @@ function bookTitle(order: OrderRecord): string {
   return order.printTitle?.trim() || `${order.childName}'s Hero Story Book`;
 }
 
+/** What the customer pays. Extra fields appear only on quotes with a customer bill. */
+function quoteTotals(quote: PrintUpgradeQuoteV1): Record<string, number> {
+  const charge = printUpgradeQuoteBill(quote)?.charge;
+  if (!charge) return { totalCents: quote.totalCents };
+  return {
+    totalCents: charge.customerTotalCents,
+    providerTotalCents: charge.providerTotalCents,
+    processingCents: charge.processingCents,
+  };
+}
+
+function pricingKindView(offer: PrintUpgradeOfferWithPricing): Record<string, string> {
+  const kind = offer.pricing?.policy?.kind;
+  return kind ? { pricingKind: kind } : {};
+}
+
 /** Denials the customer may legitimately distinguish are still collapsed to 404. */
 function isDenial(reason: string): reason is PrintUpgradeOfferDenial | 'order_not_found' {
   return reason === 'order_not_found'
@@ -104,6 +127,7 @@ export async function handlePrintUpgradeOfferPost<R>(request: Request, orderId: 
     bookTitle: bookTitle(order),
     pageCount: offer.approvedSource.pageCount,
     purchaseKind: offer.purchaseKind ?? 'upgrade',
+    ...pricingKindView(offer),
     approvedProofVersion: offer.approvedProofVersion,
     expiresAt: offer.expiresAt,
     formats: (['classic', 'premium'] as const).map((targetFormat) => ({
@@ -137,7 +161,7 @@ export async function handlePrintUpgradeQuotePost<R>(request: Request, orderId: 
     return deps.json({ error: 'quote_unavailable' }, 503);
   }
 
-  const result = await quotePrintUpgradeAtCost(orderId, { token, shippingAddress: body.shippingAddress, quantity: typeof body.quantity === 'number' ? body.quantity : undefined }, { provider, now: deps.now?.() });
+  const result = await quotePrintUpgradeAtCost(orderId, { token, shippingAddress: body.shippingAddress, quantity: typeof body.quantity === 'number' ? body.quantity : undefined }, { provider, verifiedRateFor: deps.verifiedRateFor, now: deps.now?.() });
   if (result.ok === false) {
     if (result.reason === 'address_invalid') return deps.json({ error: 'address_invalid' }, 400);
     if (result.reason === 'quote_unavailable') return deps.json({ error: 'quote_unavailable' }, 503);
@@ -159,7 +183,7 @@ export async function handlePrintUpgradeQuotePost<R>(request: Request, orderId: 
       shippingCents: q.shippingCents,
       fulfillmentCents: q.fulfillmentCents,
       taxCents: q.taxCents,
-      totalCents: q.totalCents,
+      ...quoteTotals(q),
       estimatedDeliveryStart: q.estimatedDeliveryStart,
       estimatedDeliveryEnd: q.estimatedDeliveryEnd,
       expiresAt: q.expiresAt,
@@ -177,6 +201,7 @@ export async function handlePrintUpgradeCheckoutPost<R>(request: Request, orderI
   const result = await openPrintUpgradeCheckout(orderId, { token, quoteId: body.quoteId }, {
     createCheckoutSession: deps.createCheckoutSession,
     baseUrl: deps.baseUrl(),
+    verifiedRateFor: deps.verifiedRateFor,
     now: deps.now?.(),
   });
   if (result.ok === true) {
@@ -188,6 +213,7 @@ export async function handlePrintUpgradeCheckoutPost<R>(request: Request, orderI
   }
   if (result.reason === 'provider_failed') return deps.json({ error: 'provider_failed' }, 503);
   if (result.reason === 'delivery_unavailable') return deps.json({ error: 'delivery_unavailable' }, 503);
+  if (result.reason === 'pricing_unavailable') return deps.json({ error: 'pricing_unavailable' }, 503);
   return notFound(deps);
 }
 

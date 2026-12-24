@@ -2,7 +2,8 @@
  * Customer bill for a print upgrade: provider quote + separate customer charge.
  *
  * Inactive, server-only and pure: no env reads, provider calls, I/O or clock.
- * Nothing imports this yet. Existing offers, quotes and checkout are untouched.
+ * Applies only to offers carrying an explicit pricing policy, which no
+ * production caller issues yet. Offers without one keep their existing path.
  *
  * - The provider quote is validated and copied, never edited or repriced.
  * - What the customer pays lives only in `charge`, computed by
@@ -13,11 +14,14 @@
  * Pricing failures surface as PrintUpgradePricingError; everything else here
  * throws PrintUpgradeBillError. Neither message contains customer data.
  */
-import type { PrintUpgradeQuoteV1 } from './orders.ts';
+import type { PrintUpgradeLockV1, PrintUpgradeOfferV1, PrintUpgradeQuoteV1 } from './orders.ts';
 import {
   pricePrintUpgrade,
   recheckPrintUpgradePrice,
+  readPrintUpgradeOfferPricing,
   type PrintUpgradeDigitalAccess,
+  type PrintUpgradeOfferPricingV1,
+  type PrintUpgradeRateTerms,
   type PrintUpgradePriceBreakdown,
   type PrintUpgradePricingInput,
   type PrintUpgradePricingPolicy,
@@ -244,4 +248,137 @@ export function recheckPrintUpgradeBill(candidate: unknown, trusted: PrintUpgrad
     || candidate.version !== 1 || !sameData(candidate.quote, quote)) fail('bill_mismatch');
   const charge = recheckPrintUpgradePrice(candidate.charge, pricingInput);
   return Object.freeze({ version: 1 as const, quote, charge });
+}
+
+// Opt-in order path. The extra fields are typed here because the `orders.ts`
+// source is byte-frozen by its guards.
+
+export type PrintUpgradeOfferWithPricing = PrintUpgradeOfferV1 & { pricing?: PrintUpgradeOfferPricingV1 | null };
+export type PrintUpgradeQuoteWithBill = PrintUpgradeQuoteV1 & { customerBill?: PrintUpgradeBill | null };
+
+/** The rechecked bill a lock was opened for, with the evidence it was checked against. */
+export interface PrintUpgradeLockPricingV1 {
+  readonly version: 1;
+  readonly bill: PrintUpgradeBill;
+  readonly verifiedRate: VerifiedPrintUpgradeRate | null;
+  readonly checkedAtMs: number;
+}
+
+export type PrintUpgradeLockWithPricing = PrintUpgradeLockV1 & { customerPricing?: PrintUpgradeLockPricingV1 | null };
+
+/**
+ * Returns the current server-verified rate for an offer's bound terms. It runs
+ * inside order transactions, so it must be synchronous and side-effect free,
+ * and it must not simply echo the terms back as verified.
+ */
+export type PrintUpgradeVerifiedRateLookup = (terms: PrintUpgradeRateTerms) => VerifiedPrintUpgradeRate | undefined;
+
+export function printUpgradeQuoteBill(quote: PrintUpgradeQuoteV1): PrintUpgradeBill | null {
+  return (quote as PrintUpgradeQuoteWithBill).customerBill ?? null;
+}
+
+export function printUpgradeLockPricing(lock: PrintUpgradeLockV1): PrintUpgradeLockPricingV1 | null {
+  return (lock as PrintUpgradeLockWithPricing).customerPricing ?? null;
+}
+
+/** Null for legacy offers. Throws when stored pricing is malformed. */
+function offerPricing(offer: PrintUpgradeOfferV1): PrintUpgradeOfferPricingV1 | null {
+  const stored = (offer as PrintUpgradeOfferWithPricing).pricing ?? null;
+  return stored === null
+    ? null
+    : readPrintUpgradeOfferPricing(stored, offer.offerId, offer.purchaseKind ?? 'upgrade');
+}
+
+function lookupRate(
+  pricing: PrintUpgradeOfferPricingV1,
+  lookup: PrintUpgradeVerifiedRateLookup | undefined,
+): VerifiedPrintUpgradeRate | undefined {
+  if (pricing.policy.kind !== 'processing_inclusive_upgrade') return undefined;
+  const found = lookup?.(pricing.policy.rate);
+  if (!found) return undefined;
+  const { offerId, rateId, bps, fixedCents, verifiedAtMs, expiresAtMs } = found;
+  return Object.freeze({ offerId, rateId, bps, fixedCents, verifiedAtMs, expiresAtMs });
+}
+
+function billInputFor(
+  offer: PrintUpgradeOfferV1,
+  pricing: PrintUpgradeOfferPricingV1,
+  quote: PrintUpgradeQuoteV1,
+  verifiedRate: VerifiedPrintUpgradeRate | undefined,
+  nowMs: number,
+): PrintUpgradeBillInput {
+  return {
+    quote,
+    expected: {
+      quoteId: quote.quoteId,
+      offerId: offer.offerId,
+      targetFormat: quote.targetFormat,
+      quantity: quote.quantity ?? 1,
+      pageCount: offer.quotePageCounts[quote.targetFormat],
+      shippingAddress: quote.shippingAddress,
+    },
+    policy: pricing.policy,
+    digitalAccess: pricing.digitalAccess,
+    verifiedRate,
+    nowMs,
+  };
+}
+
+/** Adds the customer bill to a new quote. Legacy offers get the quote back as is. */
+export function attachPrintUpgradeBill(
+  offer: PrintUpgradeOfferV1,
+  quote: PrintUpgradeQuoteV1,
+  lookup: PrintUpgradeVerifiedRateLookup | undefined,
+  nowMs: number,
+): PrintUpgradeQuoteWithBill {
+  const pricing = offerPricing(offer);
+  if (!pricing) return quote;
+  const customerBill = createPrintUpgradeBill(billInputFor(offer, pricing, quote, lookupRate(pricing, lookup), nowMs));
+  return { ...quote, customerBill };
+}
+
+/**
+ * Full recheck of the stored quote, bill and rate terms before a Session is
+ * created. Null means a legacy offer, which charges the provider total.
+ */
+export function pricePrintUpgradeCheckout(
+  offer: PrintUpgradeOfferV1,
+  quote: PrintUpgradeQuoteV1,
+  lookup: PrintUpgradeVerifiedRateLookup | undefined,
+  nowMs: number,
+): PrintUpgradeLockPricingV1 | null {
+  const pricing = offerPricing(offer);
+  const stored = printUpgradeQuoteBill(quote);
+  if (!pricing) {
+    if (stored) fail('bill_mismatch');
+    return null;
+  }
+  const verifiedRate = lookupRate(pricing, lookup);
+  const bill = recheckPrintUpgradeBill(stored, billInputFor(offer, pricing, quote, verifiedRate, nowMs));
+  return Object.freeze({ version: 1 as const, bill, verifiedRate: verifiedRate ?? null, checkedAtMs: nowMs });
+}
+
+/**
+ * The exact total a lock must carry, or null when offer, quote and lock
+ * disagree. The check is replayed as of lock time with the rate evidence stored
+ * then, so a rate or quote that expires later cannot strand a paid Session.
+ */
+export function lockedPrintUpgradeTotalCents(
+  offer: PrintUpgradeOfferV1,
+  quote: PrintUpgradeQuoteV1,
+  lock: PrintUpgradeLockV1,
+): number | null {
+  try {
+    const pricing = offerPricing(offer);
+    const locked = printUpgradeLockPricing(lock);
+    const stored = printUpgradeQuoteBill(quote);
+    if (!pricing) return locked || stored ? null : quote.totalCents;
+    if (!locked || locked.version !== 1 || locked.checkedAtMs !== Date.parse(lock.openedAt)) return null;
+    const input = billInputFor(offer, pricing, quote, locked.verifiedRate ?? undefined, locked.checkedAtMs);
+    recheckPrintUpgradeBill(stored, input);
+    return recheckPrintUpgradeBill(locked.bill, input).charge.customerTotalCents;
+  } catch {
+    // Any malformed stored pricing is a mismatch, never a price.
+    return null;
+  }
 }

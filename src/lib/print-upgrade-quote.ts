@@ -22,6 +22,11 @@ import {
   type PrintUpgradeQuoteV1,
   type ShippingAddress,
 } from './orders.ts';
+import {
+  attachPrintUpgradeBill,
+  printUpgradeQuoteBill,
+  type PrintUpgradeVerifiedRateLookup,
+} from './print-upgrade-bill.ts';
 import { isPrintUpgradeLockLive } from './print-upgrade-lock.ts';
 import {
   authorizePrintUpgradeOffer,
@@ -185,6 +190,8 @@ export interface QuotePrintUpgradeInput {
 
 export interface QuotePrintUpgradeDeps {
   provider: PrintCostQuoteProvider;
+  /** Needed only by offers with a processing-inclusive policy; without it they fail closed. */
+  verifiedRateFor?: PrintUpgradeVerifiedRateLookup;
   now?: string;
 }
 
@@ -306,7 +313,21 @@ export async function quotePrintUpgradeAtCost(
       const access = authorizePrintUpgradeOffer(current, input.token, nowDate);
       if (access.ok === false) return { abort: { ok: false, reason: access.reason } };
       if (access.offer.offerId !== offer.offerId) return { abort: { ok: false, reason: 'offer_revoked' } };
-      const retained = [...(current.printUpgradeQuotes ?? []).filter((q) => q.offerId === offer.offerId), ...priced]
+      const currentOffer = access.offer;
+      let issued: PrintUpgradeQuoteV1[];
+      try {
+        issued = priced.map((q) => attachPrintUpgradeBill(currentOffer, q, deps.verifiedRateFor, nowDate.getTime()));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[print-upgrade] customer bill unavailable for ${orderId}: ${message.slice(0, 200)}`);
+        return { abort: { ok: false, reason: 'quote_unavailable' } };
+      }
+      const customerTotals: Record<string, number> = {};
+      for (const q of issued) {
+        const bill = printUpgradeQuoteBill(q);
+        if (bill) customerTotals[`${q.targetFormat}CustomerTotalCents`] = bill.charge.customerTotalCents;
+      }
+      const retained = [...(current.printUpgradeQuotes ?? []).filter((q) => q.offerId === offer.offerId), ...issued]
         .slice(-PRINT_UPGRADE_QUOTES_RETAINED);
       const updated: OrderRecord = {
         ...current,
@@ -323,12 +344,13 @@ export async function quotePrintUpgradeAtCost(
               classicTotalCents: priced[0].totalCents,
               premiumQuoteId: priced[1].quoteId,
               premiumTotalCents: priced[1].totalCents,
+              ...customerTotals,
             },
           },
         ],
         updatedAt: now,
       };
-      return { commit: updated, result: { ok: true, quotes: priced, order: updated } };
+      return { commit: updated, result: { ok: true, quotes: issued, order: updated } };
     },
     { notFound: () => ({ ok: false, reason: 'order_not_found' }) },
   );
