@@ -129,10 +129,27 @@ export async function processReview(store:Store,owner:boolean,key:string,b:Recor
    demand(x&&x.issued&&!x.mailHold&&!x.reminded&&b.kind===(x.invited===null?'invite':'reminder'),409);
    if(b.outcome==='failed'||b.outcome==='unknown')x.mailHold=b.outcome;
    else {
-     demand(b.outcome==='confirmed'&&typeof b.at==='number'&&Number.isSafeInteger(b.at)&&b.at>=x.issued&&b.at<=now&&b.at<x.expires&&await due(x,b.at)===b.kind,403);
+     demand(b.outcome==='confirmed'&&typeof b.at==='number'&&Number.isSafeInteger(b.at)&&b.at>=x.issued&&b.at<=now&&b.at<x.expires&&
+       followup({delivery:x.expires-30*day,now:b.at,anchor:d.anchor,recent:false,contact:x.contact,suppressed:false,reviewed:false,invited:x.invited,reminded:x.reminded})===b.kind,403);
      if(b.kind==='invite')x.invited=b.at;else x.reminded=true;
    }
    await persist();return {ok:true};
+ }
+ // Read-only recovery view. Never returns link digests, buyer data or ratings, never writes.
+ // `record` names the send whose outcome is still unrecorded, including a possibly sent reminder.
+ if(b.op==='status'){
+   const unrecorded=(x:Entry)=>!x.issued||x.mailHold||x.reminded?null:x.invited===null?{kind:'invite' as const,from:x.issued}:
+     now>=x.invited+7*day?{kind:'reminder' as const,from:x.invited+7*day}:null;
+   if(b.id===undefined)return {open:d.entries.flatMap(x=>{
+     const r=unrecorded(x);
+     return r&&(r.kind==='invite'||(!x.value&&!x.blocked&&!d.unsubscribed.includes(x.buyer)))?[{id:x.id,kind:r.kind}]:[];
+   })};
+   demand(typeof b.id==='string'&&validId(b.id));
+   const x=d.entries.find(e=>e.id===b.id);if(!x)return {id:b.id,enrolled:false};
+   const next=await due(x,now).catch(()=>null),r=unrecorded(x);
+   return {id:x.id,enrolled:true,issue:!x.expires&&next==='invite',eligible:next!==null,record:r?.kind??null,from:r?.from??null,
+     issued:x.issued??null,invited:x.invited,reminded:x.reminded,hold:x.mailHold??null,blocked:x.blocked??null,
+     unsubscribed:d.unsubscribed.includes(x.buyer),answered:x.value!==null};
  }
  if(b.op==='drafts'){
    const drafts=[];

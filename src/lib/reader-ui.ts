@@ -137,19 +137,97 @@ const form=add(panel,'form','');
 function field(text,type,required=false){const label=add(form,'label',text+' ');label.style.display='block';label.style.margin='14px 0';const input=add(label,'input','');input.type=type;input.required=required;input.style.cssText='max-width:100%;padding:8px;font:inherit';return input;}
 const id=field('Order ID','text',true),digital=field('Final PDF received','datetime-local',true),physical=field('Print copies received','datetime-local'),contact=field('I verified the intended adult received the completed order, contact is permitted, and no dispute, refund, reprint, revision, gift or other hold is open.','checkbox',true);
 add(form,'button','Record delivery').type='submit';const show=add(panel,'button','Check due drafts'),result=add(panel,'div','');result.setAttribute('role','status');
-async function update(body){if(busy||failed)return;busy=true;panel.inert=true;list.inert=true;result.replaceChildren();try{
+async function update(body){if(busy||failed)return;busy=true;panel.inert=true;list.inert=true;result.replaceChildren();if(body.op!=='drafts')ops.replaceChildren();try{
  const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store',redirect:'error',signal:AbortSignal.timeout(20000)});
  if(!res.ok)throw Error();const data=await res.json();if(failed)return;
  if(body.op==='enroll'){form.reset();add(result,'p','Delivery recorded. No email sent.');}
- else if(body.op==='suspend'){add(result,'p','Hold recorded. Reload to refresh decisions.');list.replaceChildren();rows=[];filter.disabled=true;failed=true;}
+ else if(body.op==='suspend'){wipe();add(result,'p','Hold recorded. Reload to refresh decisions.');list.replaceChildren();rows=[];filter.disabled=true;failed=true;}
  else if(body.op==='record'){add(result,'p','Outcome recorded. No email sent.');}
- else{add(result,'p',data.drafts.length+' due · draft only');for(const d of data.drafts){add(result,'b',d.id+' · '+d.subject);add(result,'p',d.text).style.whiteSpace='pre-line';}}
+ else{add(result,'p',data.drafts.length+' due · draft only. Check sent mail before using any reminder. An unrecorded reminder may already have been sent.');for(const d of data.drafts){add(result,'b',d.id+' · '+d.subject);add(result,'p',d.text).style.whiteSpace='pre-line';}}
  }catch{add(result,'p','Not confirmed. Check the order, dates and existing enrollment before trying again.');}finally{busy=false;panel.inert=failed;list.inert=failed;}}
 form.onsubmit=e=>{e.preventDefault();void update({op:'enroll',id:id.value.trim(),digital:Date.parse(digital.value),physical:physical.value?Date.parse(physical.value):null,contact:contact.checked,recent:false});};
 const hold=add(panel,'select','');hold.setAttribute('aria-label','Hold reason');
 for(const [value,label] of [['','Select hold reason'],['service','Order needs attention'],['dispute','Dispute or non-receipt'],['privacy','Privacy concern'],['duplicate','Possible duplicate'],['wrong_recipient','Wrong recipient — invalidate links and stop emails']])add(hold,'option',label).value=value;
 add(panel,'button','Place hold').onclick=()=>{if(id.value.trim()&&hold.value&&confirm('Suspend feedback for this order? This cannot be undone here.'))void update({op:'suspend',id:id.value.trim(),reason:hold.value});};
 show.onclick=()=>void update({op:'drafts'});window.addEventListener('pagehide',()=>{form.reset();result.replaceChildren();panel.inert=true;});
+// Link issue and manual send outcomes. Links live only in the visible page text.
+const follow=add(panel,'div','');add(follow,'h2','Links and send outcomes');
+add(follow,'p','Uses the order ID above. Nothing here sends email or retries. Check due drafts first, then check the order status, issue links, send by hand and record what happened.');
+const checkButton=add(follow,'button','Check order status'),openButton=add(follow,'button','List unrecorded sends'),say=add(follow,'p',''),links=add(follow,'div',''),ops=add(follow,'div','');
+say.setAttribute('role','status');
+function wipe(){links.replaceChildren();}
+function conceal(){if(!links.childNodes.length)return;wipe();say.textContent='Links cleared because they were hidden. They cannot be shown again. Check order status to record the outcome.';}
+async function operate(body,done){
+ if(busy)return;
+ if(failed){say.textContent='Reload this page before continuing.';return;}
+ if(links.childNodes.length){say.textContent='Copy both links, then choose Hide links before continuing.';return;}
+ busy=true;panel.inert=true;list.inert=true;ops.replaceChildren();say.textContent='Working, please wait.';
+ try{
+  const res=await fetch(location.pathname,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
+  if(res.status===403&&!failed){say.textContent='Request refused. Check the order status and the actual send time. Nothing was retried.';return;}
+  if(!res.ok)throw Error();const data=await res.json();if(failed)return;done(data);
+ }catch{
+  if(failed)return;wipe();ops.replaceChildren();
+  say.textContent=body.op==='status'?'Status could not be verified. Nothing was changed. Check the order ID.':'Not confirmed. The change may or may not have been saved, and nothing was retried. Check order status before doing anything else.'+(body.op==='issue'?' If links were issued, they cannot be shown again.':'');
+ }finally{busy=false;panel.inert=failed;list.inert=failed;}
+}
+function look(orderId){
+ if(!orderId){say.textContent='Enter an order ID above.';return;}
+ void operate({op:'status',id:orderId},s=>showStatus(s,orderId));
+}
+function issueLinks(orderId){
+ if(!confirm('Issue the only links for '+orderId+'? They are shown once and cannot be recovered or replaced. Have the draft ready and copy both links before leaving this tab. No email is sent.'))return;
+ void operate({op:'issue',id:orderId},data=>{
+  const shape=new RegExp('^/feedback#key=[0-9a-f]{64}$');
+  if(!data||!shape.test(data.path)||!shape.test(data.stopPath)||data.path===data.stopPath)throw Error();
+  if(document.hidden||!panel.open){say.textContent='Links were issued for '+orderId+' while this page was hidden, so they were not shown and cannot be recovered. Check order status to record that nothing was sent.';return;}
+  add(links,'p','For '+orderId+' only. Select and copy both lines together now. They are cleared when you leave this tab. Do not open them yourself.');
+  const box=add(links,'div','');box.style.cssText='user-select:all;overflow-wrap:anywhere;font-family:monospace;padding:12px;border:1px solid #d9caca';
+  add(box,'div','feedback_link: '+location.origin+data.path);add(box,'div','opt_out_link: '+location.origin+data.stopPath);
+  add(links,'button','Hide links').onclick=()=>{wipe();say.textContent='Links hidden. After sending by hand, check order status to record the outcome.';};
+  say.textContent='Links issued. No email sent. Keep the sent invitation: a reminder must reuse these same links.';
+ });
+}
+function showStatus(s,orderId){
+ if(!s||s.id!==orderId||typeof s.enrolled!=='boolean')throw Error();
+ say.textContent='Status checked for '+orderId+'.';
+ if(!s.enrolled){add(ops,'p','This order is not enrolled. Record its delivery first.');return;}
+ const time=n=>new Date(n).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'medium'});
+ add(ops,'p',s.issued?'Links issued '+time(s.issued)+'. They cannot be shown again.':'No links issued.');
+ if(s.invited)add(ops,'p','Invitation recorded as sent '+time(s.invited)+'.');
+ if(s.reminded)add(ops,'p','The one reminder is recorded as sent.');
+ if(s.hold)add(ops,'p',(s.invited?'Reminder':'Invitation')+' outcome recorded as '+s.hold+'. Follow-up has stopped. Do not send again.');
+ if(s.blocked)add(ops,'p','Order hold: '+s.blocked.replace('_',' ')+'.');
+ if(s.unsubscribed)add(ops,'p','This customer turned off feedback emails.');
+ if(s.answered)add(ops,'p','A rating has already been saved.');
+ if(s.issue)add(ops,'button','Issue links once').onclick=()=>issueLinks(orderId);
+ if(!s.record){if(!s.issue)add(ops,'p','No link or outcome action is available now.');return;}
+ add(ops,'p',s.record==='invite'?'The invitation outcome is not recorded. It may already have been sent. Check your sent mail first and never send it twice.':'No reminder outcome is recorded. A reminder may already have been sent. Check your sent mail first and never send it twice. A reminder must reuse the links in the original invitation.');
+ if(!s.eligible)add(ops,'p','Do not send now: this order is not currently eligible for follow-up.');
+ const outcome=add(ops,'select','');outcome.setAttribute('aria-label','Send outcome');
+ for(const [value,label] of [['','Select what happened'],['confirmed','Confirmed sent by hand'],['failed','Failed or never sent (stops follow-up)'],['unknown','Unknown (stops follow-up)']])add(outcome,'option',label).value=value;
+ const label=add(ops,'label','Actual time sent, only if confirmed '),when=add(label,'input','');label.style.cssText='display:block;margin:14px 0';when.type='datetime-local';when.step='1';when.setAttribute('aria-label','Time sent');
+ add(ops,'button','Record '+(s.record==='invite'?'invitation':'reminder')+' outcome').onclick=()=>{
+  const value=outcome.value,body={op:'record',id:orderId,kind:s.record,outcome:value};
+  if(!value){say.textContent='Select what happened first.';return;}
+  if(value==='confirmed'){
+   body.at=Date.parse(when.value);
+   if(!(body.at>=s.from&&body.at<=Date.now())){say.textContent='Enter the actual time sent, including seconds, between '+time(s.from)+' and now.';return;}
+  }
+  if(!confirm(value==='confirmed'?'Record that you sent this '+s.record+' by hand to the intended customer at '+time(body.at)+'? This cannot be undone here.':'Record the '+s.record+' outcome as '+value+'? This permanently stops follow-up for '+orderId+' here.'))return;
+  void operate(body,data=>{if(!data||data.ok!==true)throw Error();say.textContent='Outcome recorded for '+orderId+'. No email sent.';});
+ };
+}
+checkButton.onclick=()=>look(id.value.trim());
+openButton.onclick=()=>void operate({op:'status'},data=>{
+ if(!data||!Array.isArray(data.open))throw Error();
+ say.textContent=data.open.length?'These orders may have an unrecorded send. Choose one to check it.':'No unrecorded sends found.';
+ for(const item of data.open)add(ops,'button',item.id+' ('+item.kind+')').onclick=()=>{id.value=item.id;look(item.id);};
+});
+id.addEventListener('input',()=>{ops.replaceChildren();});
+panel.addEventListener('toggle',()=>{if(!panel.open)conceal();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)conceal();});
+window.addEventListener('pagehide',()=>{wipe();ops.replaceChildren();say.textContent='';});
 filter.onchange=draw;void send({op:'list'});
 })();
 </script></body></html>`;
