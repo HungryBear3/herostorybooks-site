@@ -1230,6 +1230,7 @@ export async function prepareCustomerReviewLink(
 // ── Snapshot ──────────────────────────────────────────────────────────────
 
 export interface ReviewSnapshot {
+  customerProgress?: import('./customer-order-progress.ts').CustomerOrderProgress;
   orderId: string;
   childName: string;
   reviewStatus: NonNullable<OrderRecord['reviewStatus']>;
@@ -1261,10 +1262,13 @@ export interface ReviewSnapshot {
   bookFormat: OrderRecord['bookFormat'];
 }
 
+import { customerOrderProgress } from './customer-order-progress.ts';
+
 export function reviewSnapshotFromOrder(order: OrderRecord): ReviewSnapshot {
   const fresh = proofIsFresh(order);
   const isPrint = order.bookFormat === 'classic' || order.bookFormat === 'premium';
   return {
+    customerProgress: customerOrderProgress(order, fresh),
     orderId: order.id,
     childName: order.childName,
     reviewStatus: order.reviewStatus ?? 'in_review',

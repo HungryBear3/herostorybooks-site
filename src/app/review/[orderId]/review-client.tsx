@@ -13,6 +13,8 @@ import {
 } from '@/lib/proof-layout-editor-core';
 import type { ProofLayoutEditCapability } from '@/lib/page-review';
 import { InlineProofPreview } from './inline-proof-preview';
+import CustomerOrderHub from './customer-order-hub';
+import type { CustomerOrderProgress } from '@/lib/customer-order-progress';
 import CustomerProofLayoutEditor from './customer-proof-layout-editor';
 
 function reviewTokenFromUrl(): string | null {
@@ -27,6 +29,7 @@ const REVISION_ROUND_POLICY =
   'Review the full proof and submit all page notes as one consolidated revision round. After the revised proof, the final check is limited to anything we missed from that request.';
 
 interface Snapshot {
+  customerProgress?: CustomerOrderProgress;
   orderId: string;
   childName: string;
   reviewStatus: 'not_started' | 'in_review' | 'customer_changes_requested' | 'approved';
@@ -235,9 +238,12 @@ export default function ReviewClient({ initial }: { initial: Snapshot }) {
           </p>
         </header>
 
+        <CustomerOrderHub progress={snapshot.customerProgress} />
+
         {/* What you're reviewing — explicit so customers don't think the
             illustrated-page cards below are the entire printed book. */}
         <section
+          id="proof-review"
           aria-label="Review scope"
           className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"
           data-testid="review-scope-banner"
