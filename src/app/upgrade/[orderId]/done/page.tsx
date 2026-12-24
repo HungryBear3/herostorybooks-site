@@ -1,3 +1,4 @@
+import { getSupportEmail } from '@/lib/order-email';
 import { getOrder } from '@/lib/orders';
 import { printUpgradeCheckoutStatusView } from '@/lib/print-upgrade-checkout';
 import { PendingPrintPaymentRefresh } from './pending-refresh';
@@ -23,6 +24,7 @@ export default async function UpgradeDonePage({
   searchParams?: Promise<{ sessionId?: string }>;
 }) {
   const { orderId } = await params;
+  const supportEmail = getSupportEmail();
   const sessionId = ((await searchParams) ?? {}).sessionId?.trim() || null;
   const validSession = sessionId && sessionId.startsWith('cs_') && sessionId.length <= 256 ? sessionId : null;
   const order = validSession && orderId.length <= 128 ? await getOrder(orderId).catch(() => null) : null;
@@ -63,7 +65,7 @@ export default async function UpgradeDonePage({
           </>
         )}
         {(view.status === 'expired' || view.status === 'unknown') && (
-          <p className="text-gray-700">If you submitted payment or are unsure, do not start another checkout. Contact <a className="underline" href="mailto:support@herostorybooks.com">support@herostorybooks.com</a> with the order ID below so we can check first.</p>
+          <p className="text-gray-700">If you submitted payment or are unsure, do not start another checkout. Contact <a className="underline" href={`mailto:${supportEmail}`}>{supportEmail}</a> with the order ID below so we can check first.</p>
         )}
         <p className="text-xs text-gray-400 pt-2">Order ID · {orderId}</p>
       </div>

@@ -35,7 +35,9 @@ interface QuoteView {
 }
 
 const PRICING_ERROR = 'We cannot verify the full price right now. Please request a new quote before continuing.';
-const CHECKOUT_UNCONFIRMED = 'We could not confirm your payment status. Do not pay again. Reply to our email with your order reference so we can check the earlier attempt.';
+const CHECKOUT_UNCONFIRMED = 'We could not confirm whether your payment page opened or a payment went through. Do not pay again. Reply to our email with your order reference so we can check the earlier attempt.';
+const EARLIER_CHECKOUT_UNRESOLVED = 'An earlier checkout for this book is still unresolved. Do not pay again. Reply to our email so we can check first.';
+const DELIVERY_UNAVAILABLE = 'We cannot verify the delivery estimate, so this attempt did not open a payment page. Please request a new quote. If you submitted an earlier payment or are unsure, do not pay again; reply to our email first.';
 
 function validBreakdown(offer: OfferView, quote: QuoteView): boolean {
   if (!quote) return false;
@@ -116,6 +118,10 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
     setToken(presented);
     void postJson<OfferView | { error: string }>(`/api/order/${orderId}/print-upgrade/offer`, { token: presented })
       .then(({ status, body }) => {
+        if (status === 409 && 'error' in body && body.error === 'checkout_busy') {
+          setDenied(EARLIER_CHECKOUT_UNRESOLVED);
+          return;
+        }
         if (status !== 200 || !('formats' in body)) {
           setDenied(NEUTRAL_DENIAL);
           return;
@@ -141,6 +147,8 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
         setQuoteError(PRICING_ERROR);
       } else if (status === 200 && body.quotes) {
         setQuotes(body.quotes);
+      } else if (status === 409 && body.error === 'checkout_busy') {
+        setQuoteError(CHECKOUT_UNCONFIRMED);
       } else if (status === 400) {
         setQuoteError('Please check the address. We can only ship within the United States right now.');
       } else if (status === 503) {
@@ -187,11 +195,16 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
         setQuoteError(PRICING_ERROR);
         return;
       }
-      if (status === 503) {
-        setCheckoutError(CHECKOUT_UNCONFIRMED);
+      if (status === 503 && body.error === 'delivery_unavailable') {
+        setQuotes(null);
+        setQuoteError(DELIVERY_UNAVAILABLE);
         return;
       }
-      setDenied(NEUTRAL_DENIAL);
+      if (status === 404) {
+        setDenied(NEUTRAL_DENIAL);
+        return;
+      }
+      setCheckoutError(CHECKOUT_UNCONFIRMED);
     } catch {
       setCheckoutError(CHECKOUT_UNCONFIRMED);
     } finally {
@@ -211,6 +224,8 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
             {inclusive ? 'Your total includes printing, shipping, fulfillment, applicable tax and a separate payment processing charge. Review the breakdown before paying.' : 'Choose a softcover or hardcover and pay exactly what our print provider charges us: print, shipping and handling, their fulfillment fee, and any tax they charge. No markup.'} Prices are quoted live for your address.
           </p>}
         </header>
+
+        {offer && !denied && <p className="text-sm text-gray-600">Order reference · {orderId}</p>}
 
         {denied && (
           <section role="alert" className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6 text-gray-700">
