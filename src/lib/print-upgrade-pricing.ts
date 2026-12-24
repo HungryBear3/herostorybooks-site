@@ -174,7 +174,8 @@ function grossUp(providerTotalCents: number, bps: number, fixedCents: number): n
   return Number(total);
 }
 
-function readBoundRate(
+/** Validate current evidence before provider work as well as final pricing. */
+export function readBoundRate(
   offerId: string,
   bound: PrintUpgradeRateTerms,
   verified: VerifiedPrintUpgradeRate | undefined,

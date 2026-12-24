@@ -18,6 +18,7 @@ import {
 } from './print-upgrade-checkout.ts';
 import {
   printUpgradeQuoteBill,
+  assertPrintUpgradeRateAvailable,
   type PrintUpgradeOfferWithPricing,
   type PrintUpgradeVerifiedRateLookup,
 } from './print-upgrade-bill.ts';
@@ -152,6 +153,14 @@ export async function handlePrintUpgradeQuotePost<R>(request: Request, orderId: 
   const order = await readCurrentOrder(orderId);
   if (!order || !authorizePrintUpgradeOffer(order, token, new Date(deps.now?.() ?? Date.now())).ok) return notFound(deps);
   if (hasOutstandingLegacyCheckout(order)) return checkoutBusy(deps);
+
+  // Refuse unavailable pricing before constructing any provider adapter. The
+  // service repeats admission and rechecks the complete bill at commit.
+  try {
+    assertPrintUpgradeRateAvailable(order.printUpgradeOffer!, deps.verifiedRateFor, new Date(deps.now?.() ?? Date.now()).getTime());
+  } catch {
+    return deps.json({ error: 'pricing_unavailable' }, 503);
+  }
 
   let provider: PrintCostQuoteProvider;
   try {

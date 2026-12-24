@@ -24,6 +24,7 @@ import {
 } from './orders.ts';
 import {
   attachPrintUpgradeBill,
+  assertPrintUpgradeRateAvailable,
   printUpgradeQuoteBill,
   type PrintUpgradeVerifiedRateLookup,
 } from './print-upgrade-bill.ts';
@@ -256,6 +257,12 @@ export async function quotePrintUpgradeAtCost(
   const address = normalized.address;
   const quantity = input.quantity ?? 1;
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) return { ok: false, reason: 'address_invalid' };
+
+  try {
+    assertPrintUpgradeRateAvailable(offer, deps.verifiedRateFor, nowDate.getTime());
+  } catch {
+    return { ok: false, reason: 'pricing_unavailable' };
+  }
 
   const priced: PrintUpgradeQuoteV1[] = [];
   try {

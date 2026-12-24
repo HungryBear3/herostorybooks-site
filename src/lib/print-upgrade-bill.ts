@@ -17,6 +17,7 @@
 import type { PrintUpgradeLockV1, PrintUpgradeOfferV1, PrintUpgradeQuoteV1 } from './orders.ts';
 import {
   pricePrintUpgrade,
+  readBoundRate,
   recheckPrintUpgradePrice,
   readPrintUpgradeOfferPricing,
   type PrintUpgradeDigitalAccess,
@@ -298,6 +299,17 @@ function lookupRate(
   if (!found) return undefined;
   const { offerId, rateId, bps, fixedCents, verifiedAtMs, expiresAtMs } = found;
   return Object.freeze({ offerId, rateId, bps, fixedCents, verifiedAtMs, expiresAtMs });
+}
+
+/** Admission only; the complete bill is still rechecked at quote commit and checkout. */
+export function assertPrintUpgradeRateAvailable(
+  offer: PrintUpgradeOfferV1,
+  lookup: PrintUpgradeVerifiedRateLookup | undefined,
+  nowMs: number,
+): void {
+  const pricing = offerPricing(offer);
+  if (!pricing || pricing.policy.kind !== 'processing_inclusive_upgrade') return;
+  readBoundRate(offer.offerId, pricing.policy.rate, lookupRate(pricing, lookup), nowMs);
 }
 
 function billInputFor(
