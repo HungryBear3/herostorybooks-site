@@ -39,6 +39,7 @@ import type { InitialShippingOrderMetadataV1, InitialShippingSettlementV1 } from
 import { validateOrderPhotoFile } from './photo-file-validation.ts';
 import { PRINT_TIMING_AFTER_APPROVAL, PROOF_TURNAROUND_PHRASE } from './proof-turnaround.ts';
 import { classifyStoryAttachment } from './story-attachment.ts';
+import { hasApprovalEvidence } from './approved-proof-policy.ts';
 import { STORY_MEDIA_MAX_BYTES } from './story-media-size.ts';
 import {
   classifyOrderMediaLane,
@@ -2880,6 +2881,9 @@ export async function prepareOrderForAdminFulfillmentRetry(
       // This low-level exported mutation boundary is fail-closed. Callers must
       // supply the current release policy; omitting it can never opt an order
       // back into automatic fulfillment.
+      // Intrinsic and callback-independent: an order carrying approval evidence
+      // is never reset for automatic regeneration by this exported writer.
+      if (hasApprovalEvidence(current)) return { abort: null };
       if (!eligible || !eligible(current)) return { abort: null };
       if (current.paymentStatus !== 'paid' || current.refundedAt || current.stripeRefundId) {
         return { abort: null };

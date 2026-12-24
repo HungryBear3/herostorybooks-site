@@ -1,6 +1,7 @@
 import { listOrdersAuthoritative } from './orders.ts';
 import type { OrderRecord } from './orders.ts';
 import { triggerFulfillment, type TriggerResult } from './fulfillment.ts';
+import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
 
 export interface FulfillmentSweepEligibilityConfig {
   nowMs: number;
@@ -17,7 +18,8 @@ export type FulfillmentSweepIneligibleReason =
   | 'future_paidat'
   | 'below_grace'
   | 'fulfillment_not_startable'
-  | 'run_lease_active';
+  | 'run_lease_active'
+  | 'approved_proof_immutable';
 
 export type FulfillmentSweepEligibility =
   | { eligible: true; ageMs: number }
@@ -50,6 +52,9 @@ export function evaluateFulfillmentSweepEligibility(
   if (order.refundedAt || order.stripeRefundId) return { eligible: false, reason: 'refunded' };
   if (order.fulfillmentMode !== 'auto') return { eligible: false, reason: 'manual_hold' };
   if (order.internalDisposition != null) return { eligible: false, reason: 'internal_disposition' };
+  // Approved books are never automatically regenerated; excluding them keeps a
+  // refused kickoff from consuming the sweep's bounded start budget.
+  if (hasApprovalEvidence(order)) return { eligible: false, reason: APPROVED_PROOF_IMMUTABLE };
 
   const fulfillmentStatus = order.fulfillmentStatus ?? 'not_started';
   const recoverableInProgress = new Set(['generating_story', 'generating_images', 'building_pdf']);

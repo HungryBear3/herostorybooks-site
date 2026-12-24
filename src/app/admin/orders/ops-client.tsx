@@ -305,7 +305,7 @@ function Row({
           <a href={`/status/${order.id}`} target="_blank" rel="noopener" className="text-xs underline text-gray-500">
             Customer view
           </a>
-          {f === 'failed_manual_review' && order.paymentStatus === 'paid' && (
+          {order.automaticRetryAvailable === true && (
             <button
               type="button"
               onClick={() => onRetry(order.id)}
