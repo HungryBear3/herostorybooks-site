@@ -87,6 +87,17 @@ test('unsupported and unbound print states fail closed; canonical approval evide
   ]) assert.equal(customerOrderProgress({ ...base, ...fields } as OrderRecord, false).stage, 'support');
   assert.equal(customerOrderProgress({ ...base, fulfillmentStatus: 'proof_approved' }, false).stage, 'approved');
 });
+test('approval receipt confirms only the proof and offers support without promising a notification', () => {
+  for (const printUpgrade of ['already_paid', 'separate_offer', 'not_available']) {
+    const html = renderToStaticMarkup(Hub({ progress: { stage: 'approved', printUpgrade } }));
+    const detail = html.split('</h2>')[1].split('</p>')[0];
+    assert.match(detail, /Your approval is recorded/);
+    assert.match(detail, /not confirmation of printing, shipping, or delivery/);
+    assert.doesNotMatch(detail, /email|inbox|notification|fulfillment update/i);
+    assert.match(detail, /Contact support/);
+    assert.match(html, /href="mailto:support@herostorybooks.com"/);
+  }
+});
 test('hub delivery and tracking wording never asserts a notification was sent', () => {
   for (const stage of ['delivery', 'production', 'shipped']) {
     const html = renderToStaticMarkup(Hub({ progress: { stage, printUpgrade: 'not_available' } }));
