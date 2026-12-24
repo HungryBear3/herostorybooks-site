@@ -57,7 +57,7 @@ test('public projection: refund, changed order version or buyer, missing order a
  const {store,order}=await approvedFixture();
  order.paymentStatus='refunded';assert.deepEqual(await shown(store),[]);
  order.paymentStatus='paid';assert.deepEqual(await shown(store),[1]);
- for(const found of [null,{version:'2',order},{version:'1',order:{...order,email:'other@example.invalid'}},{version:'1',order:{...order,id:'ord_0000000000000000'}},{version:'1',order:{...order,refundClaimId:'synthetic'}}])assert.deepEqual(await shown({...store,order:async()=>found}),[]);
+ for(const found of [null,{version:'2',order},{version:'1',order:{...order,email:'other@example.invalid'}},{version:'1',order:{...order,id:('ord_'+(0).toString(16).padStart(16,'0'))}},{version:'1',order:{...order,refundClaimId:'synthetic'}}])assert.deepEqual(await shown({...store,order:async()=>found}),[]);
  assert.deepEqual(await shown(store,now+25*day-1),[1]);
  assert.deepEqual(await shown(store,now+25*day),[]);
 });

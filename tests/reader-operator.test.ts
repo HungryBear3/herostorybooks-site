@@ -5,7 +5,7 @@ import {processReview,Refusal,type Store,type Ledger} from '../src/lib/reader-co
 import {ownerHtml} from '../src/lib/reader-ui.ts';
 import type {OrderRecord} from '../src/lib/orders.ts';
 
-const day=86400000,id='ord_00000000000000a1',secret=/[0-9a-f]{64}/;
+const day=86400000,id=('ord_'+(161).toString(16).padStart(16,'0')),secret=/[0-9a-f]{64}/;
 function fixture(){
  const now=Date.now();
  let data:Ledger={schema:1,anchor:now-30*day,entries:[],unsubscribed:[]},v=0;

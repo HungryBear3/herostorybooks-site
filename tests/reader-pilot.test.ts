@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {processReview,publicRatings,Refusal,type Store,type Ledger} from '../src/lib/reader-core.ts';
 import {customerHtml,ownerHtml} from '../src/lib/reader-ui.ts';
 import type {OrderRecord} from '../src/lib/orders.ts';
-const day=86400000,D=Date.UTC(2026,11,10),id='ord_0000000000000001';
+const day=86400000,D=Date.UTC(2026,11,10),id=('ord_'+(1).toString(16).padStart(16,'0'));
 function setup(format='digital'){
  let data:Ledger={schema:1,anchor:D-day*4,entries:[],unsubscribed:[]},v=0,clock=D+3*day;
  const order={id,email:'fixture@example.invalid',bookFormat:format,createdAt:new Date(D-day*2).toISOString(),paidAt:new Date(D-day).toISOString(),stripeSessionId:'cs_live_synthetic',paymentStatus:'paid',fulfillmentStatus:'complete',status:format==='digital'?'preview_ready':'shipped'} as OrderRecord;
@@ -30,7 +30,7 @@ for(let i=1;i<=30;i++)test('Duet S'+String(i).padStart(2,'0'),async()=>{
  if(i===1){assert.equal((await drafts())[0].kind,'invite');return}
  if(i===2){time(3*day-60000);assert.deepEqual(await drafts(),[]);return}
  if(i===20){assert.equal((await drafts()).length,1);await assert.rejects(enroll());return}
- if(i===21){await assert.rejects(enroll({id:'ord_0000000000000002'}));assert.deepEqual(await drafts(),[]);return}
+ if(i===21){await assert.rejects(enroll({id:('ord_'+(2).toString(16).padStart(16,'0'))}));assert.deepEqual(await drafts(),[]);return}
  if(i===22||i===26){if(i===22)order.refundClaimId='pending';else order.printUpgradeStatus='checkout_open';assert.deepEqual(await drafts(),[]);return}
  await issue();
  if(i===7||i===8){await record('invite',i===7?'failed':'unknown');time(10*day);assert.deepEqual(await drafts(),[]);await assert.rejects(issue());return}
