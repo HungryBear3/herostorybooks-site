@@ -25,6 +25,8 @@ export default async function GroupBookFamilyPage() {
         <section className="stack-12" style={{ paddingTop: 32 }}>
           <h1 className="fr-h1 serif">Private storage could not be checked</h1>
           <p className="body">Your submission status could not be read right now. Please reload this page later.</p>
+          <a className="help underline" href="/group-book/family">Check status again</a>
+          <a className="help underline" href="/group-book">Return to private invite entry</a>
         </section>
       </main>
     );
@@ -69,6 +71,7 @@ export default async function GroupBookFamilyPage() {
             <p className="help">Who receives a finished book is set by the group-book terms you agreed to. This page and your source photos are not shared with other families. Withdrawal marks your child to be left out; it does not delete your saved details or photos. Viewing this page requires a valid, unexpired family invite; kept storage is not unconditional access, and an expired or revoked invite must be reissued by the operator.</p>
           </div>
           <WithdrawButton alreadyWithdrawn={withdrawn} />
+          <a className="help underline" href="/group-book">Return to private invite entry</a>
           <p className="help" style={{ textAlign: 'center' }}>This page does not create a payment, send email, generate art, approve a proof, print, or distribute a book.</p>
         </section>
       </main>

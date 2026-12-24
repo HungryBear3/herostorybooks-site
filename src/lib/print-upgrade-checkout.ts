@@ -1,7 +1,8 @@
 /**
  * Customer digital-to-print upgrade — price-locked CHECKOUT and SETTLEMENT.
  *
- * The customer pays exactly one provider-cost quote. This module:
+ * The customer pays exactly one provider-cost quote, or the rechecked customer
+ * bill for that quote when the offer carries a pricing policy. This module:
  *   - opens a Stripe Checkout Session for exactly the quote's components,
  *     with a deterministic per-(order, quote) idempotency key, and binds the
  *     Session durably (`printUpgradeLock`) BEFORE releasing its URL;
@@ -25,6 +26,14 @@ import {
 } from './orders.ts';
 import { normalizeDeliveryPhone } from './print-delivery-contact.ts';
 import {
+  lockedPrintUpgradeTotalCents,
+  pricePrintUpgradeCheckout,
+  printUpgradeLockPricing,
+  type PrintUpgradeLockPricingV1,
+  type PrintUpgradeLockWithPricing,
+  type PrintUpgradeVerifiedRateLookup,
+} from './print-upgrade-bill.ts';
+import {
   authorizePrintUpgradeOffer,
   hasOutstandingLegacyCheckout,
   isPrintUpgradeTargetFormat,
@@ -32,6 +41,7 @@ import {
   type PrintUpgradeTargetFormat,
 } from './print-upgrade-offer.ts';
 import { isPrintUpgradeLockLive } from './print-upgrade-lock.ts';
+import type { PrintUpgradePriceBreakdown } from './print-upgrade-pricing.ts';
 import { isQuoteLive } from './print-upgrade-quote.ts';
 import { hasSettledPrintUpgrade, recordPrintUpgradeSettlementConflict, withAuthoritativeAborts } from './print-upgrades.ts';
 
@@ -134,7 +144,31 @@ function formatLabel(targetFormat: PrintUpgradeTargetFormat): string {
   return targetFormat === 'premium' ? 'Premium hardcover' : 'Classic softcover';
 }
 
-export function buildPrintUpgradeCheckoutLineItems(quote: PrintUpgradeQuoteV1): PrintUpgradeCheckoutLineItem[] {
+const PRICING_METADATA_KEYS = [
+  'pricingVersion',
+  'pricingKind',
+  'pricingRateId',
+  'providerTotalCents',
+  'processingCents',
+  'customerTotalCents',
+] as const;
+
+/** Pricing facts sent to Stripe and required back at settlement. Empty for legacy locks. */
+export function printUpgradePricingMetadata(lock: PrintUpgradeLockV1): Record<string, string> {
+  const pricing = printUpgradeLockPricing(lock);
+  if (!pricing) return {};
+  const { charge } = pricing.bill;
+  return {
+    pricingVersion: String(pricing.version),
+    pricingKind: charge.kind,
+    pricingRateId: charge.rate?.rateId ?? 'none',
+    providerTotalCents: String(charge.providerTotalCents),
+    processingCents: String(charge.processingCents),
+    customerTotalCents: String(charge.customerTotalCents),
+  };
+}
+
+export function buildPrintUpgradeCheckoutLineItems(quote: PrintUpgradeQuoteV1, charge?: PrintUpgradePriceBreakdown | null): PrintUpgradeCheckoutLineItem[] {
   const label = formatLabel(quote.targetFormat);
   const components: Array<{ name: string; description: string; amount: number }> = [
     {
@@ -145,6 +179,7 @@ export function buildPrintUpgradeCheckoutLineItems(quote: PrintUpgradeQuoteV1): 
     { name: 'Shipping and handling — at cost', description: 'Provider shipping and handling to the address you confirmed.', amount: quote.shippingCents },
     { name: 'Provider fulfillment fee — at cost', description: 'Provider order-processing fee, passed through unchanged.', amount: quote.fulfillmentCents },
     { name: 'Sales tax — at cost', description: 'Tax the provider charges on this print order, passed through unchanged.', amount: quote.taxCents },
+    { name: 'Payment processing', description: 'Covers payment processing for this order. This is not a print provider charge.', amount: charge?.processingCents ?? 0 },
   ];
   return components
     .filter((c) => c.amount > 0)
@@ -162,6 +197,8 @@ export interface OpenPrintUpgradeCheckoutInput {
 export interface OpenPrintUpgradeCheckoutDeps {
   createCheckoutSession: CreatePrintUpgradeCheckoutSession;
   baseUrl: string;
+  /** Needed only by offers with a processing-inclusive policy; without it they fail closed. */
+  verifiedRateFor?: PrintUpgradeVerifiedRateLookup;
   now?: string;
 }
 
@@ -174,7 +211,7 @@ export interface OpenCheckoutSummary {
 
 export type OpenPrintUpgradeCheckoutResult =
   | { ok: true; url: string; stripeSessionId: string; lock: PrintUpgradeLockV1; reused: boolean }
-  | { ok: false; reason: PrintUpgradeOfferDenial | 'quote_not_found' | 'quote_expired' | 'delivery_unavailable' | 'order_not_found' | 'provider_failed' | 'checkout_busy' }
+  | { ok: false; reason: PrintUpgradeOfferDenial | 'quote_not_found' | 'quote_expired' | 'delivery_unavailable' | 'order_not_found' | 'provider_failed' | 'checkout_busy' | 'pricing_unavailable' }
   | { ok: false; reason: 'checkout_already_open'; open: OpenCheckoutSummary };
 
 type ClaimOutcome =
@@ -182,6 +219,22 @@ type ClaimOutcome =
   | { kind: 'done'; result: OpenPrintUpgradeCheckoutResult };
 
 
+
+/** Rechecks the customer bill against current terms; any failure blocks checkout. */
+function checkoutPricing(
+  offer: PrintUpgradeOfferV1,
+  quote: PrintUpgradeQuoteV1,
+  verifiedRateFor: PrintUpgradeVerifiedRateLookup | undefined,
+  nowMs: number,
+): { ok: true; pricing: PrintUpgradeLockPricingV1 | null } | { ok: false } {
+  try {
+    return { ok: true, pricing: pricePrintUpgradeCheckout(offer, quote, verifiedRateFor, nowMs) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[print-upgrade] checkout pricing refused for offer ${offer.offerId}: ${message.slice(0, 200)}`);
+    return { ok: false };
+  }
+}
 
 /** Does this lock carry exactly the terms of this offer and this quote? */
 function lockMatchesQuote(orderId: string, lock: PrintUpgradeLockV1, offer: PrintUpgradeOfferV1, quote: PrintUpgradeQuoteV1): boolean {
@@ -194,7 +247,7 @@ function lockMatchesQuote(orderId: string, lock: PrintUpgradeLockV1, offer: Prin
     && lock.quantity === (quote.quantity ?? 1)
     && lock.targetFormat === quote.targetFormat
     && lock.currency === quote.currency
-    && lock.totalCents === quote.totalCents
+    && lock.totalCents === lockedPrintUpgradeTotalCents(offer, quote, lock)
     && lock.recipientName === quote.shippingAddress.name;
 }
 
@@ -336,6 +389,9 @@ export async function openPrintUpgradeCheckout(
           if (!lockMatchesQuote(orderId, existing, offer, quote)) {
             return { abort: { kind: 'done', result: { ok: false, reason: 'checkout_busy' } } };
           }
+          if (checkoutPricing(offer, quote, deps.verifiedRateFor, nowMs).ok === false) {
+            return { abort: { kind: 'done', result: { ok: false, reason: 'pricing_unavailable' } } };
+          }
           // Retry the SAME Stripe idempotency key without extending the
           // original Session expiry or changing its locked parameters. If the
           // earlier attempt did create a Session, Stripe hands back that one;
@@ -357,7 +413,10 @@ export async function openPrintUpgradeCheckout(
         // Session can come of it any more, so a fresh lock supersedes it.
       }
 
-      const lock: PrintUpgradeLockV1 = {
+      const priced = checkoutPricing(offer, quote, deps.verifiedRateFor, nowMs);
+      if (priced.ok === false) return { abort: { kind: 'done', result: { ok: false, reason: 'pricing_unavailable' } } };
+      const customerPricing = priced.pricing;
+      const lock: PrintUpgradeLockWithPricing = {
         version: 1,
         quoteId: quote.quoteId,
         purchaseKind: offer.purchaseKind ?? 'upgrade',
@@ -365,7 +424,7 @@ export async function openPrintUpgradeCheckout(
         approvedSourceSha256: offer.approvedSource.sha256,
         offerId: offer.offerId,
         targetFormat: quote.targetFormat,
-        totalCents: quote.totalCents,
+        totalCents: customerPricing ? customerPricing.bill.charge.customerTotalCents : quote.totalCents,
         currency: 'usd',
         status: 'provisioning',
         stripeSessionId: null,
@@ -377,6 +436,7 @@ export async function openPrintUpgradeCheckout(
         paidAt: null,
         stripePaymentIntentId: null,
         supersededStripeSessionIds: supersededIds(existing),
+        ...(customerPricing ? { customerPricing } : {}),
       };
       return {
         commit: { ...current, printUpgradeLock: lock, updatedAt: now },
@@ -403,9 +463,10 @@ export async function openPrintUpgradeCheckout(
       purchaseKind: lock.purchaseKind,
       quantity: String(lock.quantity),
       approvedSourceSha256: lock.approvedSourceSha256,
+      ...printUpgradePricingMetadata(lock),
     },
-    payment_intent_data: { metadata: { orderId, kind: PRINT_UPGRADE_STRIPE_KIND, quoteId: lock.quoteId, purchaseKind: lock.purchaseKind, quantity: String(lock.quantity) } },
-    line_items: buildPrintUpgradeCheckoutLineItems(quote),
+    payment_intent_data: { metadata: { orderId, kind: PRINT_UPGRADE_STRIPE_KIND, quoteId: lock.quoteId, purchaseKind: lock.purchaseKind, quantity: String(lock.quantity), ...printUpgradePricingMetadata(lock) } },
+    line_items: buildPrintUpgradeCheckoutLineItems(quote, printUpgradeLockPricing(lock)?.bill.charge),
     phone_number_collection: { enabled: true },
     expires_at: Math.floor(Date.parse(lock.expiresAt) / 1000),
     success_url: `${deps.baseUrl}/upgrade/${orderId}/done?sessionId={CHECKOUT_SESSION_ID}`,
@@ -441,7 +502,11 @@ export async function openPrintUpgradeCheckout(
       // a same-key retry can resolve it, or the Session TTL can end it.
       if (hasOutstandingLegacyCheckout(current)) return { abort: { ok: false, reason: 'checkout_busy' } };
       const pending = current.printUpgradeLock ?? null;
-      if (!pending || pending.expiresAt !== lock.expiresAt || !lockMatchesQuote(orderId, pending, access.offer, quote)) {
+      // A customer bill must still match the quote as it is stored now.
+      const boundQuote = printUpgradeLockPricing(lock)
+        ? (current.printUpgradeQuotes ?? []).find((q) => q.quoteId === lock.quoteId && q.offerId === lock.offerId) ?? null
+        : quote;
+      if (!pending || !boundQuote || pending.expiresAt !== lock.expiresAt || !lockMatchesQuote(orderId, pending, access.offer, boundQuote)) {
         return { abort: { ok: false, reason: 'checkout_busy' } };
       }
       if (pending.status === 'open' && pending.stripeSessionId === session.id && pending.checkoutUrl && releasableOpenCheckout(current, access.offer, nowMs)) {
@@ -514,7 +579,8 @@ function withDeliveryPhone(address: ShippingAddress & { name: string }, session:
   };
 }
 
-function settlementMismatch(
+/** Pure: why this Session may not settle, or the exact lock and quote it pays. */
+export function settlementMismatch(
   current: OrderRecord,
   session: PrintUpgradeCheckoutSessionLike,
   orderId: string,
@@ -546,7 +612,9 @@ function settlementMismatch(
   }
   const quote = (current.printUpgradeQuotes ?? []).find((q) => q.quoteId === quoteId && q.offerId === lock.offerId) ?? null;
   if (!quote) return { reason: 'quote_missing' };
-  if (quote.totalCents !== lock.totalCents || quote.targetFormat !== lock.targetFormat) return { reason: 'quote_lock_mismatch' };
+  if (lockedPrintUpgradeTotalCents(offer, quote, lock) !== lock.totalCents || quote.targetFormat !== lock.targetFormat) return { reason: 'quote_lock_mismatch' };
+  const pricingMetadata = printUpgradePricingMetadata(lock);
+  if (PRICING_METADATA_KEYS.some((key) => session.metadata?.[key] !== pricingMetadata[key])) return { reason: 'pricing_mismatch' };
   if ((quote.quantity ?? 1) !== lock.quantity) return { reason: 'quote_quantity_mismatch' };
   const exact =
     session.mode === 'payment'
@@ -590,6 +658,10 @@ export async function settlePrintUpgradeAtCostSession(
       const checked = settlementMismatch(current, session, orderId, quoteId, targetFormat);
       if ('reason' in checked) return { abort: { kind: 'conflict', reason: checked.reason } };
       const { lock, quote } = checked;
+      const customerCharge = printUpgradeLockPricing(lock)?.bill.charge ?? null;
+      const chargeAudit: Record<string, number> = customerCharge
+        ? { providerTotalCents: customerCharge.providerTotalCents, processingCents: customerCharge.processingCents }
+        : {};
       const destination = withDeliveryPhone(quote.shippingAddress, session);
       const purchase = {
         version: 1 as const,
@@ -611,6 +683,8 @@ export async function settlePrintUpgradeAtCostSession(
         paidAt: now,
         printJobId: null,
         printStatus: 'awaiting_files' as const,
+        // `totalCents` is what the customer paid; this keeps the provider part apart.
+        ...(customerCharge ? { customerCharge } : {}),
       };
       const updated: OrderRecord = {
         ...current,
@@ -650,6 +724,7 @@ export async function settlePrintUpgradeAtCostSession(
               shippingCents: quote.shippingCents,
               fulfillmentCents: quote.fulfillmentCents,
               taxCents: quote.taxCents,
+              ...chargeAudit,
               provider: 'lulu',
               printFilesPrepared: false,
               printSubmitted: false,

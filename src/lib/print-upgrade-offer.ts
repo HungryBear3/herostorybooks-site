@@ -20,7 +20,14 @@ import {
   type OrderRecord,
   type PrintUpgradeOfferV1,
 } from './orders.ts';
+import type { PrintUpgradeOfferWithPricing } from './print-upgrade-bill.ts';
 import { isPrintUpgradeLockLive } from './print-upgrade-lock.ts';
+import {
+  PrintUpgradePricingError,
+  bindPrintUpgradeOfferPricing,
+  type PrintUpgradeOfferPricingInput,
+  type PrintUpgradeOfferPricingV1,
+} from './print-upgrade-pricing.ts';
 import { hasSettledPrintUpgrade } from './print-upgrades.ts';
 
 export const PRINT_UPGRADE_OFFER_DEFAULT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -152,13 +159,18 @@ export interface PrepareCustomerPrintUpgradeOfferInput {
   approvedSourceSha256: string;
   approvedSourcePageCount: number;
   approvedSourceLabel?: string | null;
+  /**
+   * Opt-in customer pricing. Trusted server code only; never copy it from a
+   * request body. Omitted means the existing provider-cost offer.
+   */
+  pricing?: PrintUpgradeOfferPricingInput;
   ttlMs?: number;
   now?: string;
 }
 
 export type PrepareCustomerPrintUpgradeOfferResult =
   | { ok: true; order: OrderRecord; token: string; chooserPath: string; offer: PrintUpgradeOfferV1 }
-  | { ok: false; reason: PrintUpgradeOfferIneligibility | 'approved_source_invalid' | 'order_not_found' | 'checkout_already_open' };
+  | { ok: false; reason: PrintUpgradeOfferIneligibility | 'approved_source_invalid' | 'pricing_policy_invalid' | 'order_not_found' | 'checkout_already_open' };
 
 /**
  * Operator action. Mints a fresh bearer token (returned exactly once), stores
@@ -202,6 +214,16 @@ export async function prepareCustomerPrintUpgradeOffer(
     provider: 'lulu',
   };
 
+  let pricing: PrintUpgradeOfferPricingV1 | null = null;
+  if (input.pricing !== undefined) {
+    try {
+      pricing = bindPrintUpgradeOfferPricing(input.pricing, offer.offerId, purchaseKind);
+    } catch (error) {
+      if (error instanceof PrintUpgradePricingError) return { ok: false, reason: 'pricing_policy_invalid' };
+      throw error;
+    }
+  }
+
   return withOrderTransaction<PrepareCustomerPrintUpgradeOfferResult>(
     orderId,
     (current) => {
@@ -216,10 +238,11 @@ export async function prepareCustomerPrintUpgradeOffer(
       if (current.proofVersion && (
         !current.proofApprovedAt || current.proofReviewedVersion !== current.proofVersion
       )) return { abort: { ok: false, reason: 'approved_source_invalid' } };
-      const boundOffer: PrintUpgradeOfferV1 = {
+      const boundOffer: PrintUpgradeOfferWithPricing = {
         ...offer,
         approvedProofVersion: current.proofVersion ?? null,
         approvedProofAt: current.proofApprovedAt ?? null,
+        ...(pricing ? { pricing } : {}),
       };
       const updated: OrderRecord = {
         ...current,

@@ -9,6 +9,7 @@ interface OfferView {
   bookTitle: string;
   pageCount: number;
   purchaseKind: 'upgrade' | 'extra_copy';
+  pricingKind?: 'provider_cost' | 'extra_copy_provider_cost' | 'processing_inclusive_upgrade';
   approvedProofVersion: string | null;
   expiresAt: string;
   formats: Array<{ targetFormat: Format; label: string; pageCount: number }>;
@@ -25,10 +26,30 @@ interface QuoteView {
   shippingCents: number;
   fulfillmentCents: number;
   taxCents: number;
+  providerTotalCents?: number;
+  processingCents?: number;
   totalCents: number;
   estimatedDeliveryStart: string | null;
   estimatedDeliveryEnd: string | null;
   expiresAt: string;
+}
+
+const PRICING_ERROR = 'We cannot verify the full price right now. Please request a new quote before continuing.';
+const CHECKOUT_UNCONFIRMED = 'We could not confirm whether your payment page opened or a payment went through. Do not pay again. Reply to our email with your order reference so we can check the earlier attempt.';
+const EARLIER_CHECKOUT_UNRESOLVED = 'An earlier checkout for this book is still unresolved. Do not pay again. Reply to our email so we can check first.';
+const DELIVERY_UNAVAILABLE = 'We cannot verify the delivery estimate, so this attempt did not open a payment page. Please request a new quote. If you submitted an earlier payment or are unsure, do not pay again; reply to our email first.';
+
+function validBreakdown(offer: OfferView, quote: QuoteView): boolean {
+  if (!quote) return false;
+  const parts = [quote.printCents, quote.shippingCents, quote.fulfillmentCents, quote.taxCents];
+  if (![...parts, quote.totalCents].every(n => Number.isSafeInteger(n) && n >= 0) || !quote.totalCents) return false;
+  const provider = parts.reduce((sum, value) => sum + value, 0);
+  if (offer.pricingKind === undefined) {
+    return quote.processingCents === undefined && quote.providerTotalCents === undefined && provider === quote.totalCents;
+  }
+  const fee = quote.processingCents;
+  return quote.providerTotalCents === provider && Number.isSafeInteger(fee) && fee >= 0 &&
+    (offer.pricingKind === 'processing_inclusive_upgrade' || fee === 0) && provider + fee === quote.totalCents;
 }
 
 interface AddressForm {
@@ -81,6 +102,10 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
   const [quoting, setQuoting] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [openingQuoteId, setOpeningQuoteId] = useState<string | null>(null);
+  const inclusive = offer?.pricingKind === 'processing_inclusive_upgrade';
+  const known = offer && (offer.pricingKind === undefined || (offer.purchaseKind === 'extra_copy'
+    ? offer.pricingKind === 'extra_copy_provider_cost' : inclusive || offer.pricingKind === 'provider_cost'));
+  const validQuotes = known && Array.isArray(quotes) && quotes.length > 0 && quotes.every(q => validBreakdown(offer, q));
 
   useEffect(() => {
     const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''));
@@ -93,6 +118,10 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
     setToken(presented);
     void postJson<OfferView | { error: string }>(`/api/order/${orderId}/print-upgrade/offer`, { token: presented })
       .then(({ status, body }) => {
+        if (status === 409 && 'error' in body && body.error === 'checkout_busy') {
+          setDenied(EARLIER_CHECKOUT_UNRESOLVED);
+          return;
+        }
         if (status !== 200 || !('formats' in body)) {
           setDenied(NEUTRAL_DENIAL);
           return;
@@ -114,8 +143,12 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
         `/api/order/${orderId}/print-upgrade/quote`,
         { token, quantity, shippingAddress: { ...address, country: 'US' } },
       );
-      if (status === 200 && body.quotes) {
+      if (status === 503 && body.error === 'pricing_unavailable') {
+        setQuoteError(PRICING_ERROR);
+      } else if (status === 200 && body.quotes) {
         setQuotes(body.quotes);
+      } else if (status === 409 && body.error === 'checkout_busy') {
+        setQuoteError(CHECKOUT_UNCONFIRMED);
       } else if (status === 400) {
         setQuoteError('Please check the address. We can only ship within the United States right now.');
       } else if (status === 503) {
@@ -154,16 +187,26 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
         return;
       }
       if (status === 409 && body.error === 'checkout_busy') {
-        setCheckoutError('An earlier attempt to open a payment page for the other format is still being confirmed with Stripe. Choose that format again to continue, or wait up to an hour before switching. Nothing has been charged.');
+        setCheckoutError(CHECKOUT_UNCONFIRMED);
         return;
       }
-      if (status === 503) {
-        setCheckoutError('We could not open the payment page just now. Nothing was charged. Please try again in a moment.');
+      if (status === 503 && body.error === 'pricing_unavailable') {
+        setQuotes(null);
+        setQuoteError(PRICING_ERROR);
         return;
       }
-      setDenied(NEUTRAL_DENIAL);
+      if (status === 503 && body.error === 'delivery_unavailable') {
+        setQuotes(null);
+        setQuoteError(DELIVERY_UNAVAILABLE);
+        return;
+      }
+      if (status === 404) {
+        setDenied(NEUTRAL_DENIAL);
+        return;
+      }
+      setCheckoutError(CHECKOUT_UNCONFIRMED);
     } catch {
-      setCheckoutError('We could not reach our server. Nothing was charged.');
+      setCheckoutError(CHECKOUT_UNCONFIRMED);
     } finally {
       setOpeningQuoteId(null);
     }
@@ -173,14 +216,16 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
     <main className="min-h-screen bg-cream px-4 py-12 sm:py-16">
       <div className="max-w-2xl mx-auto space-y-8">
         <header className="text-center space-y-3">
-          <p className="text-xs uppercase tracking-widest text-gray-500">{offer?.purchaseKind === 'extra_copy' ? 'Extra copies at our cost' : 'Printed copy at our cost'}</p>
+          <p className="text-xs uppercase tracking-widest text-gray-500">{!known || inclusive ? 'Printed copy' : offer.purchaseKind === 'extra_copy' ? 'Extra copies at our cost' : 'Printed copy at our cost'}</p>
           <h1 className="font-serif text-3xl sm:text-4xl font-bold text-forest">
             {offer ? offer.bookTitle : 'Your printed keepsake'}
           </h1>
-          <p className="text-base text-gray-600 max-w-lg mx-auto">
-            Choose a softcover or hardcover and pay exactly what our print provider charges us: print, shipping and handling, their fulfillment fee, and any tax they charge. No markup. Prices are quoted live for your address.
-          </p>
+          {known && <p className="text-base text-gray-600 max-w-lg mx-auto">
+            {inclusive ? 'Your total includes printing, shipping, fulfillment, applicable tax and a separate payment processing charge. Review the breakdown before paying.' : 'Choose a softcover or hardcover and pay exactly what our print provider charges us: print, shipping and handling, their fulfillment fee, and any tax they charge. No markup.'} Prices are quoted live for your address.
+          </p>}
         </header>
+
+        {offer && !denied && <p className="text-sm text-gray-600">Order reference · {orderId}</p>}
 
         {denied && (
           <section role="alert" className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6 text-gray-700">
@@ -192,7 +237,8 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
           <section className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6 text-gray-600">Loading your private page…</section>
         )}
 
-        {offer && (
+        {offer && !known && <p role="alert">{PRICING_ERROR}</p>}
+        {known && !denied && (
           <>
             <section className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6 space-y-2 text-sm text-gray-700">
               <p>
@@ -249,10 +295,11 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
               {quoteError && <p role="alert" className="mt-3 text-sm text-red-700">{quoteError}</p>}
             </section>
 
-            {quotes && (
+            {quotes && !validQuotes && <p role="alert">{PRICING_ERROR}</p>}
+            {validQuotes && (
               <section className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6">
                 <h2 className="font-semibold text-forest mb-1">2. Choose your format</h2>
-                <p className="text-sm text-gray-500 mb-4">Live provider prices for your address, valid until {new Date(quotes[0].expiresAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}. The price is locked when you continue to payment.</p>
+                <p className="text-sm text-gray-500 mb-4">Prices for your address, valid until {new Date(quotes[0].expiresAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}. The price is locked when you continue to payment.</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {quotes.map((quote) => (
                     <div key={quote.quoteId} className="rounded-xl border border-gray-200 p-4 flex flex-col">
@@ -263,7 +310,8 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
                         <div className="flex justify-between"><dt className="text-gray-600">Shipping and handling</dt><dd>{dollars(quote.shippingCents)}</dd></div>
                         {quote.fulfillmentCents > 0 && <div className="flex justify-between"><dt className="text-gray-600">Provider fulfillment fee</dt><dd>{dollars(quote.fulfillmentCents)}</dd></div>}
                         <div className="flex justify-between"><dt className="text-gray-600">Tax (provider)</dt><dd>{dollars(quote.taxCents)}</dd></div>
-                        <div className="flex justify-between font-semibold border-t border-gray-200 pt-2 mt-2"><dt>Total — at cost</dt><dd>{dollars(quote.totalCents)}</dd></div>
+                        {inclusive && <div className="flex justify-between"><dt className="text-gray-600">Payment processing</dt><dd>{dollars(quote.processingCents)}</dd></div>}
+                        <div className="flex justify-between font-semibold border-t border-gray-200 pt-2 mt-2"><dt>{inclusive ? 'Total' : 'Total — at cost'}</dt><dd>{dollars(quote.totalCents)}</dd></div>
                       </dl>
                       {quote.estimatedDeliveryStart && quote.estimatedDeliveryEnd ? (
                         <p className="mt-3 text-sm text-gray-600">Estimated delivery: {longDate(quote.estimatedDeliveryStart)}–{longDate(quote.estimatedDeliveryEnd)} if the final print proof is approved promptly. A later approval moves this window.</p>
