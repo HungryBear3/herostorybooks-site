@@ -120,7 +120,10 @@ test('proof builder refuses a partial book before renderer or upload', async () 
   let renderCalls = 0;
   let uploadCalls = 0;
   try {
-    const order = printOrder('ord_synthetic_partial_build', { pageArtifacts: completePages().slice(0, 23) });
+    const order = printOrder('ord_synthetic_partial_build', {
+      reviewStatus: 'in_review', proofReviewedAt: null, proofReviewedVersion: null,
+      pageArtifacts: completePages().slice(0, 23),
+    });
     await persistOrder(order);
     const result = await buildProofArtifactFromPageArtifacts(order.id, {
       buildPdf: async () => { renderCalls += 1; return Buffer.from('%PDF'); },
@@ -128,6 +131,26 @@ test('proof builder refuses a partial book before renderer or upload', async () 
     });
     assert.equal(result.ok, false);
     assert.equal(!result.ok && result.error, 'incomplete_page_set');
+    assert.equal(renderCalls, 0);
+    assert.equal(uploadCalls, 0);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('approval locks even a partial book before validation, rendering or upload', async () => {
+  const dir = makeTmp();
+  let renderCalls = 0;
+  let uploadCalls = 0;
+  try {
+    const order = printOrder('ord_synthetic_partial_locked', { pageArtifacts: completePages().slice(0, 23) });
+    await persistOrder(order);
+    const result = await buildProofArtifactFromPageArtifacts(order.id, {
+      buildPdf: async () => { renderCalls += 1; return Buffer.from('%PDF'); },
+      uploadArtifact: async () => { uploadCalls += 1; return 'https://example.invalid/partial.pdf'; },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(!result.ok && result.error, 'approved_proof_immutable');
     assert.equal(renderCalls, 0);
     assert.equal(uploadCalls, 0);
   } finally {
