@@ -99,7 +99,8 @@ function input(patch: Partial<Parameters<typeof followup>[0]> = {}): Parameters<
 test('invite starts exactly three days after final delivery', () => {
   assert.equal(followup(input({ now: delivered + 3 * DAY - 1 })), null);
   assert.equal(followup(input()), 'invite');
-  assert.equal(followup(input({ now: delivered + 30 * DAY })), 'invite');
+  assert.equal(followup(input({ now: delivered + 30 * DAY - 1 })), 'invite');
+  assert.equal(followup(input({ now: delivered + 30 * DAY })), null);
   assert.equal(followup(input({ now: delivered + 30 * DAY + 1 })), null);
 });
 
