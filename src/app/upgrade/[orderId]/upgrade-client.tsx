@@ -35,6 +35,7 @@ interface QuoteView {
 }
 
 const PRICING_ERROR = 'We cannot verify the full price right now. Please request a new quote before continuing.';
+const CHECKOUT_UNCONFIRMED = 'We could not confirm your payment status. Do not pay again. Reply to our email with your order reference so we can check the earlier attempt.';
 
 function validBreakdown(offer: OfferView, quote: QuoteView): boolean {
   if (!quote) return false;
@@ -178,7 +179,7 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
         return;
       }
       if (status === 409 && body.error === 'checkout_busy') {
-        setCheckoutError('An earlier attempt to open a payment page for the other format is still being confirmed with Stripe. Choose that format again to continue, or wait up to an hour before switching. Nothing has been charged.');
+        setCheckoutError(CHECKOUT_UNCONFIRMED);
         return;
       }
       if (status === 503 && body.error === 'pricing_unavailable') {
@@ -187,12 +188,12 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
         return;
       }
       if (status === 503) {
-        setCheckoutError('We could not open the payment page just now. Nothing was charged. Please try again in a moment.');
+        setCheckoutError(CHECKOUT_UNCONFIRMED);
         return;
       }
       setDenied(NEUTRAL_DENIAL);
     } catch {
-      setCheckoutError('We could not reach our server. Nothing was charged.');
+      setCheckoutError(CHECKOUT_UNCONFIRMED);
     } finally {
       setOpeningQuoteId(null);
     }
