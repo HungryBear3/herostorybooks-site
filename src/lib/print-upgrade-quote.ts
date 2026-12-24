@@ -197,7 +197,7 @@ export interface QuotePrintUpgradeDeps {
 
 export type QuotePrintUpgradeResult =
   | { ok: true; quotes: PrintUpgradeQuoteV1[]; order: OrderRecord }
-  | { ok: false; reason: PrintUpgradeOfferDenial | 'address_invalid' | 'quote_unavailable' | 'order_not_found' };
+  | { ok: false; reason: PrintUpgradeOfferDenial | 'address_invalid' | 'quote_unavailable' | 'pricing_unavailable' | 'order_not_found' };
 
 function isSaneQuote(result: PrintCostQuoteResult): boolean {
   const parts = [result.printCents, result.shippingCents, result.fulfillmentCents, result.taxCents, result.totalCents];
@@ -317,10 +317,8 @@ export async function quotePrintUpgradeAtCost(
       let issued: PrintUpgradeQuoteV1[];
       try {
         issued = priced.map((q) => attachPrintUpgradeBill(currentOffer, q, deps.verifiedRateFor, nowDate.getTime()));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`[print-upgrade] customer bill unavailable for ${orderId}: ${message.slice(0, 200)}`);
-        return { abort: { ok: false, reason: 'quote_unavailable' } };
+      } catch {
+        return { abort: { ok: false, reason: 'pricing_unavailable' } };
       }
       const customerTotals: Record<string, number> = {};
       for (const q of issued) {

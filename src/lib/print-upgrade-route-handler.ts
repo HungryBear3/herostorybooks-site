@@ -164,6 +164,7 @@ export async function handlePrintUpgradeQuotePost<R>(request: Request, orderId: 
   const result = await quotePrintUpgradeAtCost(orderId, { token, shippingAddress: body.shippingAddress, quantity: typeof body.quantity === 'number' ? body.quantity : undefined }, { provider, verifiedRateFor: deps.verifiedRateFor, now: deps.now?.() });
   if (result.ok === false) {
     if (result.reason === 'address_invalid') return deps.json({ error: 'address_invalid' }, 400);
+    if (result.reason === 'pricing_unavailable') return deps.json({ error: 'pricing_unavailable' }, 503);
     if (result.reason === 'quote_unavailable') return deps.json({ error: 'quote_unavailable' }, 503);
     if (isDenial(result.reason)) return notFound(deps);
     return deps.json({ error: 'quote_unavailable' }, 503);
