@@ -233,8 +233,9 @@ export default function ReviewClient({ initial }: { initial: Snapshot }) {
             Review {snapshot.childName}&apos;s storybook
           </h1>
           <p className="mt-1 text-sm text-gray-600">
-            Take your time. You can save your place, come back from your proof email later,
-            and approve only when the whole book feels ready.
+            {snapshot.customerProgress?.stage === 'review'
+              ? 'Take your time. Keep your private link and approve only when the whole book feels ready.'
+              : 'Check your order progress below. Keep your private link for your next visit.'}
           </p>
         </header>
 
@@ -517,7 +518,7 @@ No image yet
               <p className="mt-2 text-xs text-gray-600">
                 {snapshot.isPrint
                   ? `This opens the complete book we plan to print — cover, dedication/title pages, story pages, and any keepsake pages. The ${snapshot.pageArtifacts.length} illustrated story pages above are part of this proof, not the whole book.`
-                  : 'This opens the complete storybook PDF that was emailed to you.'}
+                  : 'This opens the complete storybook PDF available for this order.'}
               </p>
             </div>
           ) : (

@@ -70,6 +70,51 @@ test('self-service regeneration is not mistaken for a pending team wording revis
   assert.equal(customerOrderProgress(pending, true).stage, 'revision');
   assert.equal(customerOrderProgress(pending, false).stage, 'revision');
 });
+test('contradictory approval evidence is a status check, never a new approval invitation', () => {
+  for (const fields of [
+    { proofApprovedAt: '2026-12-01', reviewStatus: 'customer_changes_requested' },
+    { printApprovedAt: '2026-12-01', reviewStatus: 'in_review' },
+    { reviewStatus: 'approved', pageArtifacts: [{ customerReviewStatus: 'changes_requested' }] },
+    { fulfillmentStatus: 'complete', reviewStatus: 'customer_changes_requested' },
+  ]) assert.equal(customerOrderProgress({ ...base, ...fields } as OrderRecord, true).stage, 'support');
+});
+test('unsupported and unbound print states fail closed; canonical approval evidence is recognized', () => {
+  for (const fields of [
+    { status: 'cancelled' }, { status: 'future' }, { reviewStatus: 'future' },
+    { status: 'shipped', bookFormat: 'classic' },
+    { status: 'print_in_production', bookFormat: 'digital', printJobId: 'synthetic-job' },
+    { fulfillmentStatus: 'submitting_to_print' },
+  ]) assert.equal(customerOrderProgress({ ...base, ...fields } as OrderRecord, false).stage, 'support');
+  assert.equal(customerOrderProgress({ ...base, fulfillmentStatus: 'proof_approved' }, false).stage, 'approved');
+});
+test('hub delivery and tracking wording never asserts a notification was sent', () => {
+  for (const stage of ['delivery', 'production', 'shipped']) {
+    const html = renderToStaticMarkup(Hub({ progress: { stage, printUpgrade: 'not_available' } }));
+    assert.match(html, /does not confirm.*email|does not confirm.*notification/);
+    assert.doesNotMatch(html, /Use the (delivery|tracking) link in your .*email|tracking follows/);
+  }
+});
+test('paid upgrade guidance prevents duplicate checkout without promising dispatch', () => {
+  const progress = customerOrderProgress({ ...base, printUpgradeStatus: 'paid' }, false);
+  assert.equal(progress.printUpgrade, 'already_paid');
+  const html = renderToStaticMarkup(Hub({ progress }));
+  assert.match(html, /print-upgrade payment is recorded/);
+  assert.match(html, /not confirmation of printing or shipping/);
+  assert.match(html, /Do not pay again/);
+});
+test('paid upgrade guidance follows durable settlement even after format or summary changes', () => {
+  for (const fields of [
+    { bookFormat: 'classic', printUpgradeStatus: 'paid' },
+    { bookFormat: 'premium', printUpgradeStatus: 'offered', auditEvents: [{ type: 'print_upgrade_paid' }] },
+  ]) assert.equal(customerOrderProgress({ ...base, ...fields } as OrderRecord, false).printUpgrade, 'already_paid');
+  assert.equal(customerOrderProgress({ ...base, printUpgradeStatus: 'paid', refundedAt: '2026-12-01' }, false).printUpgrade, 'not_available');
+});
+test('post-review header does not invite another approval or claim email delivery', () => {
+  for (const fields of [{ reviewStatus: 'approved' }, { refundedAt: '2026-12-01' }, { fulfillmentStatus: 'complete' }]) {
+    const html = renderToStaticMarkup(createElement(Client, { initial: reviewSnapshotFromOrder({ ...base, ...fields } as OrderRecord) }));
+    assert.doesNotMatch(html, /approve only when the whole book feels ready|PDF that was emailed to you/);
+  }
+});
 test('home navigation explicitly suppresses the private referrer', () => {
   assert.match(renderToStaticMarkup(Hub({})), /href="\/"[^>]*rel="noreferrer"/);
 });

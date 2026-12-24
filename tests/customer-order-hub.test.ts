@@ -22,8 +22,8 @@ for (const [name, input, expected] of [
   ['self-service revision pending proof', { reviewStatus: 'customer_changes_requested' }, 'waiting'],
   ['approved', { reviewStatus: 'approved' }, 'approved'],
   ['digital delivery', { fulfillmentStatus: 'complete', reviewStatus: 'approved' }, 'delivery'],
-  ['print production', { bookFormat: 'classic', status: 'print_in_production' }, 'production'],
-  ['shipped', { bookFormat: 'classic', status: 'shipped' }, 'shipped'],
+  ['print production', { bookFormat: 'classic', status: 'print_in_production', printJobId: 'synthetic-job' }, 'production'],
+  ['shipped', { bookFormat: 'classic', status: 'shipped', printJobId: 'synthetic-job' }, 'shipped'],
   ['ambiguous print', { printSubmissionAttemptedAt: '2026-12-01', reviewStatus: 'approved' }, 'support'],
   ['refund', { refundedAt: '2026-12-01', fulfillmentStatus: 'complete' }, 'support'],
   ['unpaid', { paymentStatus: 'pending' }, 'support'],
@@ -32,7 +32,7 @@ for (const [name, input, expected] of [
   test(`hub next action: ${name}`, () => assert.equal(hub(input as Partial<OrderRecord>)?.stage, expected));
 }
 test('print upgrade guidance fails closed for print, refunded and already paid upgrades', () => {
-  for (const input of [{ bookFormat: 'classic' }, { refundedAt: '2026-12-01' }, { printUpgradeStatus: 'paid' }, { paymentStatus: 'pending' }]) {
+  for (const input of [{ bookFormat: 'classic' }, { refundedAt: '2026-12-01' }, { paymentStatus: 'pending' }]) {
     assert.equal(hub(input as Partial<OrderRecord>)?.printUpgrade, 'not_available');
   }
 });
