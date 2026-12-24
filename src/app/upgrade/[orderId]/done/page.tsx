@@ -32,12 +32,12 @@ export default async function UpgradeDonePage({
   return (
     <main className="min-h-screen bg-cream px-4 py-12 sm:py-16">
       <div className="max-w-xl mx-auto space-y-6 text-center">
-        <p className="text-xs uppercase tracking-widest text-gray-500">Printed copy at our cost</p>
+        <p className="text-xs uppercase tracking-widest text-gray-500">Printed copy payment status</p>
         {view.status === 'paid' && (
           <>
             <h1 className="font-serif text-3xl sm:text-4xl font-bold text-forest">Payment received — thank you</h1>
             <p className="text-gray-700">
-              We received {dollars(view.amountTotalCents)} for your {formatName} copy. That is exactly our print provider&apos;s cost for print, shipping and handling, fulfillment and tax.
+              We received a total of {dollars(view.amountTotalCents)} for your {formatName} copy, under the terms shown at checkout.
             </p>
             <p className="text-gray-700">
               Next, we prepare the print files for the {formatName} and check them by hand. Nothing is printed automatically: you will get an email with the final print proof to confirm, then another when it goes to print and when it ships.
@@ -53,14 +53,17 @@ export default async function UpgradeDonePage({
         {view.status === 'expired' && (
           <>
             <h1 className="font-serif text-3xl font-bold text-forest">That payment page expired</h1>
-            <p className="text-gray-700">Nothing was charged. Open the link from our email again to get a fresh live price.</p>
+            <p className="text-gray-700">This payment page is no longer active. Expiry alone does not confirm whether a payment went through.</p>
           </>
         )}
         {view.status === 'unknown' && (
           <>
             <h1 className="font-serif text-3xl font-bold text-forest">We could not match this payment page</h1>
-            <p className="text-gray-700">If you just paid, give it a minute and open the confirmation from Stripe again. Otherwise, use the private link from our email.</p>
+            <p className="text-gray-700">If you just paid, give it a minute and open the confirmation from Stripe again.</p>
           </>
+        )}
+        {(view.status === 'expired' || view.status === 'unknown') && (
+          <p className="text-gray-700">If you submitted payment or are unsure, do not start another checkout. Contact <a className="underline" href="mailto:support@herostorybooks.com">support@herostorybooks.com</a> with the order ID below so we can check first.</p>
         )}
         <p className="text-xs text-gray-400 pt-2">Order ID · {orderId}</p>
       </div>
