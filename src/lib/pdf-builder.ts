@@ -1148,7 +1148,8 @@ export type DigitalProducerObservationErrorCode =
   | 'unsupported_format'
   | 'unsupported_anatomy'
   | 'unexpected_physical_page'
-  | 'page_census_mismatch';
+  | 'page_census_mismatch'
+  | 'asynchronous_observer';
 
 /** Evidence-mode refusal. Carries only a fixed code, never customer text. */
 export class DigitalProducerObservationError extends Error {
@@ -1164,6 +1165,43 @@ interface ProducerDrawContext {
   readonly role: DigitalProducerPageRole | 'printed_filler';
   readonly kind: DigitalProducerPageKind | 'keepsake';
   readonly storyIndex?: number;
+}
+
+/** Most objects followed for one observer return. Bounds thenables that keep
+ *  producing fresh thenables, which cycle detection alone cannot stop. */
+const MAX_ABSORBED_OBJECTS = 100;
+
+/**
+ * True when an observer returned a Promise or thenable. Its settlement is
+ * absorbed, never awaited, so a refused observer does not also surface as an
+ * unhandled rejection. Whatever it settles with, returns from `then` or throws
+ * is absorbed the same way, visiting each object once. A `then` that throws
+ * when read or called counts as asynchronous: fail closed.
+ */
+function absorbAsynchronousReturn(value: unknown, visited: Set<unknown> = new Set()): boolean {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  // Only nested values can stop here; their result is not used.
+  if (visited.has(value) || visited.size >= MAX_ABSORBED_OBJECTS) return true;
+  visited.add(value);
+  const absorbNested = (nested: unknown): void => {
+    absorbAsynchronousReturn(nested, visited);
+  };
+  try {
+    // Handles a genuine Promise whatever its own `then` property says.
+    Reflect.apply(Promise.prototype.then, value, [absorbNested, absorbNested]);
+    return true;
+  } catch {
+    // Not a genuine Promise; it may still be a thenable.
+  }
+  try {
+    const then: unknown = (value as { then?: unknown }).then;
+    if (typeof then !== 'function') return false;
+    absorbNested(Reflect.apply(then, value, [absorbNested, absorbNested]));
+  } catch (error) {
+    // Refused below; the thenable's own error is not reported.
+    absorbNested(error);
+  }
+  return true;
 }
 
 /** Validate the book and snapshot its expected page order. Synchronous, so the
@@ -1271,7 +1309,8 @@ function createDigitalProducerObserver(
         independentMeasurement: false,
         authorization: false,
       };
-      callback(Object.freeze(evidence));
+      const returned: unknown = callback(Object.freeze(evidence));
+      if (absorbAsynchronousReturn(returned)) throw refuse('asynchronous_observer');
     },
   };
 }
@@ -1286,9 +1325,13 @@ export interface BuildPdfOptions {
    *  image is supplied. */
   backCoverTagline?: string | null;
   /** Opt-in evidence mode for native digital books. Called synchronously, once,
-   *  just before the described Buffer is resolved; its return value is ignored
-   *  and anything it throws rejects the build. Unsupported books, overflow
-   *  pages and page-order differences are refused without calling it. */
+   *  just before the described Buffer is resolved. Anything it throws rejects
+   *  the build with that same error. It must finish synchronously: TypeScript
+   *  accepts an async function here, but a returned Promise or thenable is never
+   *  awaited and rejects the build with `asynchronous_observer`, whether or not
+   *  it would have fulfilled. Any other return value is ignored. Unsupported
+   *  books, overflow pages and page-order differences are refused without
+   *  calling it. */
   onProducerObservation?: (evidence: DigitalProducerObservationV1) => void;
 }
 

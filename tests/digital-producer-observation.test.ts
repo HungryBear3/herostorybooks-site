@@ -6,12 +6,17 @@
  * bytes and NOT approval, custody or authorization of any kind.
  *
  * Everything is fictional and in memory: no files written, no sockets (images
- * are data: URLs), no renderer or PDFKit mocks.
+ * are data: URLs), no renderer or PDFKit mocks. Fault tests wrap real PDFKit
+ * prototype methods and restore them; rejecting observers run in a child process.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { deflateSync } from 'node:zlib';
+
+import PDFDocumentStandalone from 'pdfkit/js/pdfkit.standalone.js';
 
 import { buildPdf, ModernLayoutMetadataError, UnknownLayoutVersionError } from '../src/lib/pdf-builder.ts';
 import type { BuildPdfOptions } from '../src/lib/pdf-builder.ts';
@@ -352,4 +357,357 @@ test('a throwing observer rejects the build with its own error', LIMIT, async ()
     (error: unknown) => error === failure,
   );
   assert.equal(calls, 1, 'observer is not retried');
+});
+
+// --- The observer contract is synchronous ---
+
+test('refuses every promise or thenable the observer returns, without awaiting it', LIMIT, async () => {
+  const handlers: string[][] = [];
+  let reads = 0;
+  const record = (...args: unknown[]): void => { handlers.push(args.map((arg) => typeof arg)); };
+  const cases: [string, () => unknown][] = [
+    ['async observer', async () => 'done'],
+    ['fulfilled promise', () => Promise.resolve()],
+    ['never-settling promise', () => new Promise(() => {})],
+    ['custom thenable that never settles', () => ({ then: record })],
+    ['callable thenable', () => Object.assign(() => {}, { then: record })],
+    ['thenable that settles immediately', () => ({ then(resolve: (value: unknown) => void) { resolve('done'); } })],
+    ['throwing then getter', () => Object.defineProperty({}, 'then', {
+      get() {
+        reads += 1;
+        throw new Error('synthetic then getter failure');
+      },
+    })],
+    ['throwing then invocation', () => ({ then() { throw new Error('synthetic then invocation failure'); } })],
+  ];
+  for (const [label, observer] of cases) {
+    let calls = 0;
+    await assert.rejects(
+      buildPdf(makeStory(1), makeOrder(), slots(1, null), observing(() => {
+        calls += 1;
+        return observer();
+      })),
+      refusal('asynchronous_observer'),
+      label,
+    );
+    assert.equal(calls, 1, `${label}: observer is called once`);
+  }
+  assert.deepEqual(handlers, [['function', 'function'], ['function', 'function']], 'both settlements are absorbed');
+  assert.equal(reads, 1, 'the then property is read once');
+});
+
+test('follows each nested thenable once, even in a cycle', LIMIT, async () => {
+  const reads = { first: 0, second: 0 };
+  const calls = { first: 0, second: 0 };
+  const first: object = {
+    get then() {
+      reads.first += 1;
+      return (resolve: (value: unknown) => void): unknown => {
+        calls.first += 1;
+        resolve(second);
+        return second;
+      };
+    },
+  };
+  const second: object = {
+    get then() {
+      reads.second += 1;
+      return (resolve: (value: unknown) => void): unknown => {
+        calls.second += 1;
+        resolve(first);
+        return first;
+      };
+    },
+  };
+  await assert.rejects(
+    buildPdf(makeStory(1), makeOrder(), slots(1, null), observing(() => first)),
+    refusal('asynchronous_observer'),
+  );
+  assert.deepEqual(reads, { first: 1, second: 1 }, 'each then property is read once');
+  assert.deepEqual(calls, { first: 1, second: 1 }, 'each then method is called once');
+});
+
+test('still ignores ordinary non-thenable return values', LIMIT, async () => {
+  const neverCalled = (): never => { throw new Error('a returned function must not be called'); };
+  const values: unknown[] = [undefined, null, 0, 'text', true, {}, [], neverCalled, { then: 'text' }, { then: null }];
+  for (const [index, value] of values.entries()) {
+    let calls = 0;
+    const pdf = await buildPdf(makeStory(1), makeOrder(), slots(1, null), observing(() => {
+      calls += 1;
+      return value;
+    }));
+    assert.ok(Buffer.isBuffer(pdf), `value ${index}: build resolves its Buffer`);
+    assert.equal(calls, 1, `value ${index}: observer is called once`);
+  }
+});
+
+test('absorbs rejections from refused observers', LIMIT, async () => {
+  // Isolated, because node:test does its own unhandledRejection accounting.
+  const source = `
+    const { buildPdf } = await import(${JSON.stringify(new URL('../src/lib/pdf-builder.ts', import.meta.url).href)});
+    const story = ${JSON.stringify(makeStory(1))};
+    const order = ${JSON.stringify(makeOrder())};
+    const unhandled = [];
+    process.on('unhandledRejection', (reason) => { unhandled.push(String(reason?.message ?? reason)); });
+    const fail = () => new Error('synthetic async failure');
+    const wrap = (value) => ({ then: (resolve) => { resolve(value); } });
+    const hide = (promise) => Object.defineProperty(promise, 'then', { value: undefined });
+    const observers = {
+      control: () => { void Promise.reject(fail()); },
+      'async observer': async () => { throw fail(); },
+      'later rejection': () => new Promise((_, reject) => { setImmediate(() => reject(fail())); }),
+      'rejected promise with a throwing then getter': () =>
+        Object.defineProperty(Promise.reject(fail()), 'then', { get() { throw fail(); } }),
+      'rejected promise hiding then': () =>
+        Object.defineProperty(Promise.reject(fail()), 'then', { value: undefined }),
+      'thenable over a rejected promise': () => {
+        const inner = Promise.reject(fail());
+        return { then: (a, b) => inner.then(a, b) };
+      },
+      'thenable whose then rejects': () => ({ then: async () => { throw fail(); } }),
+      'thenable fulfilled with a rejected promise': () => ({ then: (resolve) => { resolve(Promise.reject(fail())); } }),
+      // Nested rejections are created eagerly, so ignoring any layer leaves one unhandled.
+      'nested thenable over a rejected promise': () => wrap(wrap(Promise.reject(fail()))),
+      'thenable rejected with a nested thenable': () =>
+        ({ then: (_, reject) => { reject(wrap(Promise.reject(fail()))); } }),
+      'later nested thenable': () =>
+        ({ then: (resolve) => { setImmediate(() => resolve(wrap(Promise.reject(fail())))); } }),
+      'then returning a thenable over a rejected promise': () => ({ then: () => wrap(Promise.reject(fail())) }),
+      'then throwing a rejected promise': () => ({ then: () => { throw Promise.reject(fail()); } }),
+      'promise rejected with a rejected promise': () => Promise.reject(Promise.reject(fail())),
+      'promise fulfilled with a rejected promise hiding then': () =>
+        new Promise((resolve) => { resolve(hide(Promise.reject(fail()))); }),
+      'self-resolving thenable': () => {
+        const rejected = Promise.reject(fail());
+        const self = { then: (resolve, reject) => { resolve(self); reject(rejected); return self; } };
+        return self;
+      },
+      'thenable cycle over a rejected promise': () => {
+        const rejected = Promise.reject(fail());
+        const first = { then: (resolve) => { resolve(second); } };
+        const second = { then: (resolve, reject) => { resolve(first); reject(rejected); } };
+        return first;
+      },
+      'promise cycle hiding then': () => {
+        const settle = [];
+        const first = hide(new Promise((resolve) => { settle.push(resolve); }));
+        const second = hide(new Promise((resolve) => { settle.push(resolve); }));
+        settle[0](second);
+        settle[1](first);
+        return first;
+      },
+      'endless fresh thenables': () => {
+        const fresh = () => ({ then: (resolve) => { resolve(fresh()); return fresh(); } });
+        return fresh();
+      },
+    };
+    const results = {};
+    for (const [label, observer] of Object.entries(observers)) {
+      let calls = 0;
+      let outcome = 'resolved';
+      try {
+        await buildPdf(story, order, [], { onProducerObservation: () => { calls += 1; return observer(); } });
+      } catch (error) {
+        outcome = error?.name + ':' + error?.code;
+      }
+      for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+      results[label] = { outcome, calls, unhandled: unhandled.splice(0) };
+    }
+    process.stdout.write(JSON.stringify(results));
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', source], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  const { control, ...observers } = JSON.parse(String(stdout));
+  assert.deepEqual(
+    control,
+    { outcome: 'resolved', calls: 1, unhandled: ['synthetic async failure'] },
+    'control: the child does detect an unhandled rejection',
+  );
+  assert.equal(Object.keys(observers).length, 18);
+  for (const [label, result] of Object.entries(observers)) {
+    assert.deepEqual(
+      result,
+      { outcome: 'DigitalProducerObservationError:asynchronous_observer', calls: 1, unhandled: [] },
+      label,
+    );
+  }
+});
+
+// --- Faults injected at the real PDFKit boundary ---
+
+/** `real` runs the genuine PDFKit method; `call` is 1-based within one build. */
+type Seam = (doc: any, real: () => unknown, call: number) => unknown;
+
+/** Wraps real PDFKit prototype methods for one run, then restores the exact originals. */
+async function withSeams(seams: Record<string, Seam>, run: () => Promise<void>): Promise<void> {
+  const prototype = (PDFDocumentStandalone as unknown as { prototype: object }).prototype;
+  const wrapped = Object.entries(seams).map(([name, seam]) => {
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, name) as PropertyDescriptor;
+    assert.equal(typeof descriptor?.value, 'function', `PDFKit method ${name} exists`);
+    return { name, seam, descriptor };
+  });
+  try {
+    for (const { name, seam, descriptor } of wrapped) {
+      let call = 0;
+      Object.defineProperty(prototype, name, {
+        ...descriptor,
+        value: new Proxy(descriptor.value, {
+          apply: (target: any, doc: any, args: any[]) => {
+            call += 1;
+            return seam(doc, () => Reflect.apply(target, doc, args), call);
+          },
+        }),
+      });
+    }
+    await run();
+  } finally {
+    for (const { name, descriptor } of wrapped) Object.defineProperty(prototype, name, descriptor);
+  }
+}
+
+/**
+ * One observed two-story build that must reject. Its image calls are: 1 cover,
+ * 2 and 3 story pages, 4 back cover. `addPageCalls` includes dropped calls, and
+ * `finishedOutputs` counts PDF streams whose end event the renderer has handled.
+ */
+async function buildWithFaults(
+  seams: Record<string, Seam>,
+  story: StoryContent = makeStory(2),
+  order: OrderRecord = makeOrder(),
+) {
+  let error: any;
+  let addPageCalls = 0;
+  let evidenceCalls = 0;
+  const outputs: Promise<void>[] = [];
+  const { addPage, end, ...others } = seams;
+  await withSeams({
+    ...others,
+    addPage: (doc, real, call) => {
+      addPageCalls = call;
+      return addPage ? addPage(doc, real, call) : real();
+    },
+    end: (doc, real, call) => {
+      // Registered after the renderer's own end listener, so it settles after it.
+      outputs.push(new Promise<void>((resolve) => { doc.once('end', () => resolve()); }));
+      return end ? end(doc, real, call) : real();
+    },
+  }, async () => {
+    await guarded(() => assert.rejects(
+      buildPdf(story, order, slots(2, ART), observing(() => { evidenceCalls += 1; }, { backCoverUrl: ART })),
+      (thrown: unknown) => {
+        error = thrown;
+        return true;
+      },
+    ));
+    await Promise.all(outputs);
+  });
+  return { error, counts: { addPageCalls, finishedOutputs: outputs.length, evidenceCalls } };
+}
+
+test('the first failure stays sticky when the renderer swallows the thrown refusal', LIMIT, async () => {
+  const thrown: unknown[] = [];
+  const { error, counts } = await buildWithFaults({
+    image: (doc, real, call) => {
+      if (call !== 2) return real();
+      for (let stray = 0; stray < 2; stray += 1) {
+        try {
+          doc.addPage();
+        } catch (failure) {
+          thrown.push(failure);
+        }
+      }
+      throw thrown[0]; // swallowed by the renderer's own broken-image fallback
+    },
+  });
+  assert.equal(thrown.length, 2, 'both stray page events were refused');
+  assert.equal(thrown[1], thrown[0], 'a later page event rethrows the first failure');
+  assert.equal(error, thrown[0], 'the build rejects with the first failure');
+  refusal('unexpected_physical_page')(error);
+  // Four planned pages and two stray ones: the next planned page is never added.
+  assert.deepEqual(counts, { addPageCalls: 6, finishedOutputs: 0, evidenceCalls: 0 });
+});
+
+test('a refusal swallowed on the last page still prevents evidence at the end', LIMIT, async () => {
+  const { error, counts } = await buildWithFaults({
+    image: (doc, real, call) => {
+      if (call === 4) doc.addPage(); // throws; swallowed by the back-cover fallback
+      return real();
+    },
+  });
+  refusal('unexpected_physical_page')(error);
+  assert.deepEqual(counts, { addPageCalls: 11, finishedOutputs: 1, evidenceCalls: 0 });
+});
+
+test('a stream error while drawing stops the remaining planned pages', LIMIT, async () => {
+  const failure = new Error('synthetic stream failure');
+  const { error, counts } = await buildWithFaults({
+    image: (doc, real, call) => {
+      if (call === 2) doc.emit('error', failure);
+      return real();
+    },
+  });
+  assert.equal(error, failure);
+  assert.deepEqual(counts, { addPageCalls: 4, finishedOutputs: 0, evidenceCalls: 0 });
+});
+
+test('a stream error after the last page prevents evidence even though output ends', LIMIT, async () => {
+  const failure = new Error('synthetic stream failure');
+  const { error, counts } = await buildWithFaults({
+    end: (doc, real) => {
+      doc.emit('error', failure);
+      return real();
+    },
+  });
+  assert.equal(error, failure);
+  assert.deepEqual(counts, { addPageCalls: 10, finishedOutputs: 1, evidenceCalls: 0 });
+});
+
+test('refuses a planned page whose page event never arrives', LIMIT, async () => {
+  const dropPage = (dropped: number): Record<string, Seam> => ({
+    addPage: (doc, real, call) => (call === dropped ? doc : real()),
+  });
+
+  const middle = await buildWithFaults(dropPage(2));
+  refusal('page_census_mismatch')(middle.error);
+  assert.deepEqual(
+    middle.counts,
+    { addPageCalls: 2, finishedOutputs: 0, evidenceCalls: 0 },
+    'refused by the next planned page',
+  );
+
+  const last = await buildWithFaults(dropPage(10));
+  refusal('page_census_mismatch')(last.error);
+  assert.deepEqual(
+    last.counts,
+    { addPageCalls: 10, finishedOutputs: 1, evidenceCalls: 0 },
+    'refused when output ends',
+  );
+});
+
+test('refuses a print filler page and a skipped story index', LIMIT, async () => {
+  // Only the filler calculation (the second read) sees a print format.
+  const order = makeOrder();
+  let reads = 0;
+  Object.defineProperty(order, 'bookFormat', {
+    get: () => {
+      reads += 1;
+      return reads === 2 ? 'classic' : 'digital';
+    },
+  });
+  const filler = await buildWithFaults({}, makeStory(2), order);
+  refusal('page_census_mismatch')(filler.error);
+  assert.deepEqual(filler.counts, { addPageCalls: 10, finishedOutputs: 0, evidenceCalls: 0 });
+
+  const story = makeStory(2);
+  const skipped = await buildWithFaults({
+    addPage: (_doc, real, call) => {
+      if (call === 1) Reflect.deleteProperty(story.pages, 0); // the renderer's forEach skips the hole
+      return real();
+    },
+  }, story);
+  refusal('page_census_mismatch')(skipped.error);
+  assert.deepEqual(skipped.counts, { addPageCalls: 4, finishedOutputs: 0, evidenceCalls: 0 });
 });
