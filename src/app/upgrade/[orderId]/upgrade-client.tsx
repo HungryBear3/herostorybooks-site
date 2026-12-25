@@ -242,7 +242,7 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
           <>
             <section className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6 space-y-2 text-sm text-gray-700">
               <p>
-                <strong>Your approved book:</strong> {offer.pageCount} pages. The softcover is printed as {offer.formats.find((f) => f.targetFormat === 'classic')?.pageCount} interior pages and the hardcover as {offer.formats.find((f) => f.targetFormat === 'premium')?.pageCount}, because of the provider&apos;s minimum page counts; extra pages are blank end pages.
+                <strong>Your approved book:</strong> {offer.pageCount} pages. For pricing, the softcover is planned at {offer.formats.find((f) => f.targetFormat === 'classic')?.pageCount} interior pages per copy and the hardcover at {offer.formats.find((f) => f.targetFormat === 'premium')?.pageCount}. These planned counts do not describe the exact final interior. The final interior may include added pages with printed content. Approving your book or paying does not approve any added pages.
               </p>
               <p>This private link expires on {longDate(offer.expiresAt)}.</p>
               {offer.approvedProofVersion && <p>Approved proof version: {offer.approvedProofVersion}</p>}
@@ -304,7 +304,7 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
                   {quotes.map((quote) => (
                     <div key={quote.quoteId} className="rounded-xl border border-gray-200 p-4 flex flex-col">
                       <h3 className="font-serif text-xl text-forest">{quote.label}</h3>
-                      <p className="text-xs text-gray-500 mb-3">{quote.quantity} {quote.quantity === 1 ? 'copy' : 'copies'} · {quote.pageCount} interior pages each</p>
+                      <p className="text-xs text-gray-500 mb-3">{quote.quantity} {quote.quantity === 1 ? 'copy' : 'copies'} · {quote.pageCount} planned interior pages per copy</p>
                       <dl className="text-sm space-y-1 flex-1">
                         <div className="flex justify-between"><dt className="text-gray-600">Print (provider cost)</dt><dd>{dollars(quote.printCents)}</dd></div>
                         <div className="flex justify-between"><dt className="text-gray-600">Shipping and handling</dt><dd>{dollars(quote.shippingCents)}</dd></div>
@@ -329,7 +329,7 @@ export default function UpgradeClient({ orderId }: { orderId: string }) {
             )}
 
             <section className="text-sm text-gray-600 space-y-2">
-              <p><strong>What happens after you pay:</strong> we prepare the print files for the format you choose and check them by hand. Nothing is printed automatically. We email you a final print proof to confirm, then confirm again before it goes to print and when it ships.</p>
+              <p><strong>What happens after you pay:</strong> we prepare the print files for the format you choose and check them by hand. Nothing is printed automatically. The complete final interior, including any added pages, must be approved by you before printing.</p>
               <p>Your digital book stays yours either way. Payment is handled by Stripe on a secure page.</p>
             </section>
           </>
