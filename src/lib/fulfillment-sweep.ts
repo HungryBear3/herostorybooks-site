@@ -2,6 +2,7 @@ import { listOrdersAuthoritative } from './orders.ts';
 import type { OrderRecord } from './orders.ts';
 import { triggerFulfillment, type TriggerResult } from './fulfillment.ts';
 import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
+import { redispatchHold } from './order-incident.ts';
 
 export interface FulfillmentSweepEligibilityConfig {
   nowMs: number;
@@ -19,7 +20,8 @@ export type FulfillmentSweepIneligibleReason =
   | 'below_grace'
   | 'fulfillment_not_startable'
   | 'run_lease_active'
-  | 'approved_proof_immutable';
+  | 'approved_proof_immutable'
+  | 'physical_or_refund_hold';
 
 export type FulfillmentSweepEligibility =
   | { eligible: true; ageMs: number }
@@ -70,6 +72,10 @@ export function evaluateFulfillmentSweepEligibility(
       return { eligible: false, reason: 'run_lease_active' };
     }
   }
+
+  // The kickoff would refuse these; excluding them here keeps a held order from
+  // consuming the bounded start budget.
+  if (redispatchHold(order)) return { eligible: false, reason: 'physical_or_refund_hold' };
 
   if (!order.paidAt) return { eligible: false, reason: 'missing_paidat' };
   const paidAtMs = Date.parse(order.paidAt);

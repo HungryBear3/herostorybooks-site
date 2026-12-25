@@ -70,6 +70,8 @@ async function seed(
   const order: OrderRecord = {
     ...base,
     paymentStatus: 'paid',
+    paidAt: '2026-04-29T10:05:00Z',
+    settledAmountCents: base.priceCents,
     fulfillmentStatus: 'proof_ready',
     storyArtifactUrl: 'https://example.com/legacy-proof.pdf',
     printInteriorArtifactUrl: 'https://example.com/legacy-interior.pdf',
@@ -134,6 +136,8 @@ test('checkRebuildSafety: paid + classic + proof_ready → null (allowed)', () =
     paymentStatus: 'paid',
     status: 'order_received',
     fulfillmentStatus: 'proof_ready',
+    paidAt: '2026-04-29T10:05:00Z',
+    settledAmountCents: 5900,
   } as unknown) as OrderRecord), null);
 });
 

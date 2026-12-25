@@ -595,6 +595,11 @@ const CONFIRMATION_REF_READER_ALLOWLIST = new Set([
   'src/lib/confirmation-email-reconciliation.ts',
   // A3-7: the inert retention planner validates the ref and reads its tombstone.
   'src/lib/confirmation-envelope-retention.ts',
+  // Print rebuild: treats a recorded ref as unresolved evidence. Honoured only
+  // while the file is its exact pinned bytes (REBUILD_PRINT_ORDER_SHA256).
+  'src/lib/rebuild-print-order.ts',
+  // Its fixture suite seeds a synthetic ref. This exact path only.
+  'tests/rebuild-mutation-boundary.test.mjs',
   ...CANDIDATE_TESTS,
 ]);
 
@@ -639,7 +644,40 @@ const RECORD_FIELD_GRANTS: Record<string, readonly string[]> = {
     'confirmationEmailAcceptedAt',
     'confirmationEmailRetentionHoldUntil',
   ],
+  // Print rebuild: reads these to refuse while a confirmation is unresolved.
+  // Honoured only while the file is its exact pinned bytes (see below). The
+  // retired inline envelope and the retention hold stay out of its reach.
+  'src/lib/rebuild-print-order.ts': [
+    'confirmationEmailState',
+    'confirmationEmailFirstDispatchIntentAt',
+    'confirmationEmailAttemptId',
+    'confirmationEmailDispatchDeadlineAt',
+    'confirmationEmailProviderMessageId',
+    'confirmationEmailAcceptedAt',
+    'confirmationEmailAttempts',
+    'confirmationEmailHoldReason',
+  ],
+  // The rebuild's fixture suite seeds the same fields. This exact path only; it
+  // is deliberately not in CANDIDATE_TESTS, which would clear every field.
+  'tests/rebuild-mutation-boundary.test.mjs': [
+    'confirmationEmailState',
+    'confirmationEmailFirstDispatchIntentAt',
+    'confirmationEmailAttemptId',
+    'confirmationEmailDispatchDeadlineAt',
+    'confirmationEmailProviderMessageId',
+    'confirmationEmailAcceptedAt',
+    'confirmationEmailAttempts',
+    'confirmationEmailHoldReason',
+  ],
 };
+
+/**
+ * The print rebuild is cleared as a reviewed read-only reader, not as a path.
+ * Any byte change, including whitespace, withdraws its field and ref grants
+ * until the new bytes are reviewed and this digest is moved deliberately.
+ */
+const REBUILD_PRINT_ORDER = 'src/lib/rebuild-print-order.ts';
+const REBUILD_PRINT_ORDER_SHA256 = 'eba0beb1ac58e1274fa9282dd8590c0e1af4d82835bf6012f3070fdfc82f9c8d';
 
 /**
  * A3-3. Does `source` name `field` as a whole identifier?
@@ -662,15 +700,25 @@ function namesRecordField(source: string, field: string): boolean {
  * file is in `FIELD_READER_ALLOWLIST`), and the ref field outside
  * `CONFIRMATION_REF_READER_ALLOWLIST`. Whole-identifier match (A3-3).
  */
-function fieldNameOffenders(file: string, source: string): string[] {
+function fieldNameOffenders(file: string, source: string, rebuildPin: string = REBUILD_PRINT_ORDER_SHA256): string[] {
   const offenders: string[] = [];
+  const drifted = file === REBUILD_PRINT_ORDER
+    && createHash('sha256').update(source, 'utf8').digest('hex') !== rebuildPin;
+  if (drifted) {
+    // One offender per projection (see isRefOffender), whatever the drifted
+    // source names, so neither real-tree assertion can pass on changed bytes.
+    offenders.push(
+      `${file} is not its pinned bytes: no field grant applies`,
+      `${file} is not its pinned bytes: no grant for references ${CONFIRMATION_REF_FIELD}`,
+    );
+  }
   if (!FIELD_READER_ALLOWLIST.has(file)) {
-    const grant = RECORD_FIELD_GRANTS[file] ?? [];
+    const grant: readonly string[] = drifted ? [] : RECORD_FIELD_GRANTS[file] ?? [];
     for (const field of NEW_RECORD_FIELDS) {
       if (!grant.includes(field) && namesRecordField(source, field)) offenders.push(`${file} references ${field}`);
     }
   }
-  if (!CONFIRMATION_REF_READER_ALLOWLIST.has(file) && namesRecordField(source, CONFIRMATION_REF_FIELD)) {
+  if ((drifted || !CONFIRMATION_REF_READER_ALLOWLIST.has(file)) && namesRecordField(source, CONFIRMATION_REF_FIELD)) {
     offenders.push(`${file} references ${CONFIRMATION_REF_FIELD}`);
   }
   return offenders;
@@ -2486,4 +2534,208 @@ test('A3-7 RT-4/RT-5 synthetic: a purge schedule and a store import are seen', (
   const store = ['./confirmation-envelope', 'store.ts'].join('-');
   assert.notDeepEqual(storeImporterOffenders(RETENTION, `import { createConfirmationEnvelopeStore } from '${store}';`), []);
   assert.notDeepEqual(storeImporterOffenders(PURGE_ROUTE, `import { createConfirmationEnvelopeStore } from '../../../../lib/${store.slice(2)}';`), []);
+});
+
+// ══ Print rebuild — a read-only field reader, pinned by exact bytes (RB-1 … RB-8) ══
+//
+// The rebuild refuses while a confirmation dispatch is unresolved, so it must
+// name the transition fields. It may do so only at its exact path and only as
+// its exact reviewed bytes. Its fixture suite gets the same named fields at its
+// own exact path. Every mutant below is an inert string and is never executed.
+
+const REBUILD_READER = 'src/lib/rebuild-print-order.ts';
+const REBUILD_FIXTURE = 'tests/rebuild-mutation-boundary.test.mjs';
+/** Restated on purpose: moving the scanner's pin takes a second edit here. */
+const REBUILD_READER_SHA256 = 'eba0beb1ac58e1274fa9282dd8590c0e1af4d82835bf6012f3070fdfc82f9c8d';
+const REBUILD_NAMED_FIELDS: readonly string[] = [
+  'confirmationEmailState',
+  'confirmationEmailFirstDispatchIntentAt',
+  'confirmationEmailAttemptId',
+  'confirmationEmailDispatchDeadlineAt',
+  'confirmationEmailProviderMessageId',
+  'confirmationEmailAcceptedAt',
+  'confirmationEmailAttempts',
+  'confirmationEmailHoldReason',
+];
+
+/** What an uncleared path must report for source naming exactly those fields and the ref. */
+const unclearedRebuildOffenders = (file: string) =>
+  [...NEW_RECORD_FIELDS.filter((field) => REBUILD_NAMED_FIELDS.includes(field)), CONFIRMATION_REF_FIELD]
+    .map((field) => `${file} references ${field}`);
+
+/** Both real-tree projections must see the problem, each on its own. */
+function assertBothProjectionsRefuse(offenders: string[], label: string): void {
+  assert.ok(offenders.some((offender) => !isRefOffender(offender)), `${label}: the field projection passed`);
+  assert.ok(offenders.some(isRefOffender), `${label}: the ref projection passed`);
+}
+
+test('RB-1: the exact production reader and the exact fixture path are cleared', () => {
+  const production = readRepoFile(REBUILD_READER);
+  assert.equal(createHash('sha256').update(production, 'utf8').digest('hex'), REBUILD_READER_SHA256);
+  assert.deepEqual(fieldNameOffenders(REBUILD_READER, production), []);
+  assert.deepEqual(fieldNameOffenders(REBUILD_FIXTURE, readRepoFile(REBUILD_FIXTURE)), []);
+});
+
+test('RB-2: each grant is exactly the fields that file names, and neither file is cleared any other way', () => {
+  for (const file of [REBUILD_READER, REBUILD_FIXTURE]) {
+    const source = readRepoFile(file);
+    const named = NEW_RECORD_FIELDS.filter((field) => namesRecordField(source, field));
+    assert.deepEqual([...named].sort(), [...REBUILD_NAMED_FIELDS].sort(), `${file}: named fields`);
+    assert.equal(namesRecordField(source, CONFIRMATION_REF_FIELD), true, `${file}: names the ref`);
+    assert.equal(CANDIDATE_TESTS.has(file), false, `${file}: no candidate exemption`);
+    assert.equal(FIELD_READER_ALLOWLIST.has(file), false, `${file}: no all-fields exemption`);
+    assert.equal(Object.hasOwn(RUNTIME_IMPORT_ALLOWLIST, file), false, `${file}: no runtime import rule`);
+    assert.equal(TYPE_IMPORT_ALLOWLIST.has(file), false, `${file}: no type import exemption`);
+    assert.deepEqual([...(RECORD_FIELD_GRANTS[file] ?? [])].sort(), [...REBUILD_NAMED_FIELDS].sort(), `${file}: grant`);
+  }
+});
+
+test('RB-3: any change to the production bytes withdraws both the field and the ref grant', () => {
+  const source = readRepoFile(REBUILD_READER);
+  const mutants: Array<[string, string]> = [
+    ['trailing space', `${source} `],
+    ['trailing newline', `${source}\n`],
+    ['leading space', ` ${source}`],
+    ['byte order mark', `\uFEFF${source}`],
+    ['line endings', source.replace(/\n/g, '\r\n')],
+    ['comment only', `${source}// reviewed\n`],
+    ['same-field write', `${source}\nfunction w(order: OrderRecord) { order.confirmationEmailState = null; }\n`],
+    ['same-field commit key', `${source}\nconst patch = { confirmationEmailHoldReason: null };\n`],
+    ['exported predicate', variant(source, 'function confirmationRefusal(', 'export function confirmationRefusal(')],
+    ['value leak', variant(source, 'detail: `evidence=${field}`,', 'detail: `evidence=${field}:${String(order[field])}`,')],
+    ['ref export', `${source}\nexport const leakedRef = (order: OrderRecord) => order.confirmationEmailEnvelopeRef;\n`],
+    ['retired inline envelope', `${source}\nconst retired = 'confirmationEmailEnvelope';\n`],
+    ['every field removed', 'export {};\n'],
+    ['emptied', ''],
+    ['fixture bytes at the production path', readRepoFile(REBUILD_FIXTURE)],
+  ];
+  for (const [label, mutant] of mutants) {
+    assert.notEqual(mutant, source, `${label}: the mutation must change the bytes`);
+    assertBothProjectionsRefuse(fieldNameOffenders(REBUILD_READER, mutant), label);
+  }
+});
+
+test('RB-4: a cleared, malformed or different pin clears nothing', () => {
+  const source = readRepoFile(REBUILD_READER);
+  for (const pin of [
+    '',
+    ' ',
+    'not-a-digest',
+    REBUILD_READER_SHA256.slice(0, 63),
+    `${REBUILD_READER_SHA256}\n`,
+    REBUILD_READER_SHA256.toUpperCase(),
+    '0'.repeat(64),
+  ]) {
+    assertBothProjectionsRefuse(fieldNameOffenders(REBUILD_READER, source, pin), `pin ${JSON.stringify(pin)}`);
+  }
+  assert.deepEqual(fieldNameOffenders(REBUILD_READER, source, REBUILD_READER_SHA256), [], 'control: the exact pin');
+});
+
+test('RB-5: the same bytes at any other path are refused, field by field and for the ref', () => {
+  const production = readRepoFile(REBUILD_READER);
+  const fixture = readRepoFile(REBUILD_FIXTURE);
+  const elsewhere: Array<[string, string]> = [
+    ['src/lib/rebuild-print-order.tsx', production],
+    ['src/lib/rebuild-print-order-copy.ts', production],
+    ['src/lib/nested/rebuild-print-order.ts', production],
+    ['./src/lib/rebuild-print-order.ts', production],
+    ['../src/lib/rebuild-print-order.ts', production],
+    ['scripts/rebuild-print-order.ts', production],
+    ['tests/rebuild-mutation-boundary.test.ts', fixture],
+    ['tests/rebuild-print-order.test.ts', fixture],
+    ['tests/nested/rebuild-mutation-boundary.test.mjs', fixture],
+    ['src/lib/rebuild-mutation-boundary.test.mjs', fixture],
+  ];
+  for (const [file, source] of elsewhere) {
+    assert.deepEqual(fieldNameOffenders(file, source), unclearedRebuildOffenders(file), file);
+  }
+  for (const file of ['scripts/rebuild-print-order.ts', 'tests/rebuild-print-order.test.ts']) {
+    for (const field of [...REBUILD_NAMED_FIELDS, CONFIRMATION_REF_FIELD]) {
+      assert.deepEqual(fieldNameOffenders(file, `void order.${field};`), [`${file} references ${field}`], 'read');
+      assert.deepEqual(fieldNameOffenders(file, `order.${field} = null;`), [`${file} references ${field}`], 'write');
+    }
+  }
+});
+
+test('RB-6: the fixture grant excludes the retired envelope and the retention hold', () => {
+  const fixture = readRepoFile(REBUILD_FIXTURE);
+  for (const field of ['confirmationEmailEnvelope', 'confirmationEmailRetentionHoldUntil']) {
+    assert.deepEqual(
+      fieldNameOffenders(REBUILD_FIXTURE, `${fixture}\nvoid '${field}';\n`),
+      [`${REBUILD_FIXTURE} references ${field}`],
+    );
+  }
+});
+
+test('RB-7: the clearances are a closed list, every other file is still refused, and no module reach was added', () => {
+  assert.deepEqual(Object.keys(RECORD_FIELD_GRANTS).sort(), [
+    'src/lib/confirmation-email-dispatch.ts',
+    'src/lib/confirmation-email-reconciliation.ts',
+    'src/lib/confirmation-envelope-producer.ts',
+    'src/lib/confirmation-envelope-retention.ts',
+    REBUILD_READER,
+    REBUILD_FIXTURE,
+  ]);
+  assert.deepEqual([...CONFIRMATION_REF_READER_ALLOWLIST].filter((file) => !CANDIDATE_TESTS.has(file)).sort(), [
+    'src/lib/admin-order-dto.ts',
+    'src/lib/confirmation-email-dispatch.ts',
+    'src/lib/confirmation-email-reconciliation.ts',
+    'src/lib/confirmation-envelope-producer.ts',
+    'src/lib/confirmation-envelope-retention.ts',
+    'src/lib/orders.ts',
+    REBUILD_READER,
+    REBUILD_FIXTURE,
+  ]);
+
+  const cleared = new Set<string>([
+    ...FIELD_READER_ALLOWLIST, ...CONFIRMATION_REF_READER_ALLOWLIST, ...Object.keys(RECORD_FIELD_GRANTS),
+  ]);
+  const everyField = [...NEW_RECORD_FIELDS, CONFIRMATION_REF_FIELD];
+  const probe = everyField.map((field) => `void order.${field};`).join('\n');
+  let probed = 0;
+  for (const file of listSourceFiles()) {
+    if (cleared.has(file)) continue;
+    probed += 1;
+    assert.deepEqual(fieldNameOffenders(file, probe), everyField.map((field) => `${file} references ${field}`));
+  }
+  assert.ok(probed > 0, 'the full-repository probe must have run');
+
+  for (const file of [REBUILD_READER, REBUILD_FIXTURE]) {
+    assert.deepEqual(findModuleReferences(file), [], `${file}: no edge to the model modules`);
+    for (const edge of [
+      "import { isConfirmationEmailHeldState } from './confirmation-email-state.ts';",
+      "import { digestConfirmationRequest } from './confirmation-email-envelope.ts';",
+      "import type { ConfirmationEmailState } from './confirmation-email-state.ts';",
+      "const m = await import('./confirmation-email-state.ts');",
+    ]) {
+      assert.notDeepEqual(runtimeReachOffenders(file, findModuleReferencesIn(file, edge)), [], `${file}: ${edge}`);
+    }
+  }
+});
+
+test('RB-8: the pinned reader only reads the fields and reports names, and drift diagnostics quote no source', () => {
+  const source = readRepoFile(REBUILD_READER);
+  // No assignment to, or object key for, any confirmation field.
+  assert.doesNotMatch(source, /\bconfirmationEmail\w*['"]?\]?\s*(?::|=(?!=))/);
+  assert.doesNotMatch(source, /\bconsole\./);
+  assert.equal(countOf(source, /\bconfirmationEmailEnvelopeRef\b/), 1, 'the ref is named once, as evidence');
+  assert.deepEqual(
+    [...source.matchAll(/^export\s+(?:async\s+)?function\s+(\w+)/gm)].map((match) => match[1]).sort(),
+    ['checkRebuildSafety', 'defaultUploadArtifact', 'planRebuildPrintOrder', 'rebuildPrintOrder'],
+  );
+  assert.doesNotMatch(source, /^export\s+(?:const|let|var|default|\{|\*)/m);
+  // The only value either helper interpolates is the field's name.
+  const declarations = moduleLevelDeclarations(source);
+  for (const name of ['confirmationRefusal', 'refuseIfRecorded']) {
+    const body = declarations.get(name) ?? '';
+    assert.deepEqual([...body.matchAll(/\$\{([^}]*)\}/g)].map((match) => match[1]), ['field'], name);
+  }
+
+  const marker = 'SYNTHETIC-RECORD-VALUE';
+  const offenders = fieldNameOffenders(REBUILD_READER, `${source}\nconst x = { confirmationEmailState: '${marker}' };\n`);
+  assertBothProjectionsRefuse(offenders, 'marker');
+  for (const offender of offenders) {
+    assert.ok(offender.startsWith(REBUILD_READER), offender);
+    assert.equal(offender.includes(marker), false, 'a diagnostic quoted the scanned source');
+  }
 });

@@ -9,10 +9,12 @@
  * any evidence form is present automatic regeneration is refused for every
  * format, digital and print alike.
  *
- * PURE: type-only imports, no I/O, no environment, no node builtins. This
+ * PURE: no I/O, no environment, no node builtins; the only runtime import is the
+ * equally pure order-incident.ts, which has no runtime imports itself. This
  * module is reachable from order-stage.ts, which the admin client imports.
  */
 import type { OrderRecord } from './orders.ts';
+import { redispatchHold } from './order-incident.ts';
 
 /** Fixed refusal code shared by every immutable boundary. */
 export const APPROVED_PROOF_IMMUTABLE = 'approved_proof_immutable' as const;
@@ -80,16 +82,11 @@ export type AutomaticRetryRefusal =
 /** Why automatic regeneration is not admissible, or null when it is. */
 export function automaticRetryRefusal(order: OrderRecord): AutomaticRetryRefusal | null {
   if (order.paymentStatus !== 'paid' || order.refundedAt || order.stripeRefundId) return 'not_paid';
-  if (order.refundClaimId) return 'refund_in_progress';
+  const hold = redispatchHold(order);
+  if (hold === 'refund_in_progress') return hold;
   if (order.internalDisposition != null) return 'internal_disposition';
   if (hasApprovalEvidence(order)) return APPROVED_PROOF_IMMUTABLE;
-  if (
-    order.fulfillmentStatus === 'submitting_to_print'
-    || order.printSubmissionAttemptedAt
-    || order.printJobId
-    || order.status === 'print_in_production'
-    || order.status === 'shipped'
-  ) return 'print_submission_unreconciled';
+  if (hold) return hold;
   if (order.fulfillmentKickoffId) return 'fulfillment_claim_held';
   const status = order.fulfillmentStatus ?? 'not_started';
   if (status !== 'not_started' && status !== 'failed_manual_review') return 'not_retryable_status';

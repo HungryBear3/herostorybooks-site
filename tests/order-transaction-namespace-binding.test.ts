@@ -36,6 +36,13 @@ import { applyBlobNamespace } from '../src/lib/blob-namespace.ts';
 import { finalizationFingerprint, intakeAssetPath, type FinalizedSelectionEntry } from '../src/lib/checkout-intake.ts';
 import * as orders from '../src/lib/orders.ts';
 import { PRINT_FENCE_LAYERS, withoutPrintFenceLayer } from './helpers/print-fence-inverse.ts';
+import {
+  invertPhysicalPrintHunk,
+  PHYSICAL_PRINT_RULES,
+  physicalPrintLocator,
+  replayPhysicalPrintLayer,
+  withoutPhysicalPrintLayer,
+} from './helpers/physical-print-source-inverse.ts';
 import type {
   BoundOrderTransactionResult,
   OrderNamespaceBinding,
@@ -1565,9 +1572,48 @@ function withoutInitialShippingProvenanceAddition(source: string): string {
   return withoutBlock.replace(IS_PROVENANCE_IMPORT_ANCHOR + IS_PROVENANCE_IMPORT, () => IS_PROVENANCE_IMPORT_ANCHOR);
 }
 
+test('physical print order additions peel off before the historical proofs and reject unauthorized mutations', () => {
+  const file = 'src/lib/orders.ts';
+  assert.equal(sha(ORDERS_SOURCE), '9989513d4783c72c7fb8e5d6493045c4839388bc16f683c60694a99c651e03ba',
+    'the file-level source stays the current bytes');
+  const beforePhysical = withoutPhysicalPrintLayer(file, ORDERS_SOURCE);
+  assert.equal(sha(beforePhysical), '34933af1b11ec4f540115e28848db8b0449a4dc754e50232de3c7a8c82334af8');
+  assert.equal(replayPhysicalPrintLayer(file, beforePhysical), ORDERS_SOURCE, 'forward replay restores the current bytes');
+  for (const head of UNCHANGED_DECLARATIONS) {
+    assert.equal(declarationText(ORDERS_SOURCE, head), declarationText(beforePhysical, head), `${head} is untouched by the physical delta`);
+  }
+
+  // A historical mutation on reconstructed bytes reaches its original guard.
+  assert.throws(() => withoutApprovalRetryGuard(beforePhysical.replace(APPROVAL_GUARD_LINES, '')),
+    { code: 'ERR_ASSERTION', message: /approval predicate imported once and used exactly once/ });
+
+  for (const rule of PHYSICAL_PRINT_RULES[file]) {
+    const locator = physicalPrintLocator(rule);
+    assert.notEqual(invertPhysicalPrintHunk(ORDERS_SOURCE, rule), ORDERS_SOURCE, `${rule.id}: positive first`);
+    for (const [label, replacement] of [
+      ['missing', ''], ['duplicate', locator + locator], ['altered', '!' + locator.slice(1)],
+    ]) {
+      const mutant = ORDERS_SOURCE.replace(locator, () => replacement);
+      assert.notEqual(mutant, ORDERS_SOURCE, `${rule.id} ${label}: mutation must actually change bytes`);
+      assert.throws(() => invertPhysicalPrintHunk(mutant, rule),
+        { code: 'ERR_ASSERTION', message: new RegExp(`physical print ${rule.id}: exact occurrence`) }, `${rule.id} ${label}`);
+      assert.throws(() => withoutPhysicalPrintLayer(file, mutant),
+        { code: 'ERR_ASSERTION', message: /physical print accepted whole bytes/ }, `${rule.id} ${label} (whole)`);
+    }
+  }
+
+  // An edit inside the bound substrate is outside every hunk and still refused.
+  const target = 'const orderNamespaceBindings = new WeakSet<object>();';
+  assert.equal(ORDERS_SOURCE.split(target).length - 1, 1, 'unique substrate anchor');
+  assert.throws(() => withoutPhysicalPrintLayer(file, ORDERS_SOURCE.replace(target, () => target + ' ')),
+    { code: 'ERR_ASSERTION', message: /physical print accepted whole bytes/ });
+});
+
 test('print fence order additions have a full-identity inverse and reject unauthorized mutations', () => {
   const { acceptedSha256, priorSha256, rules } = PRINT_FENCE_LAYERS['src/lib/orders.ts'];
-  const ORDERS_SOURCE = withoutApprovalRetryGuard(readFileSync(path.join(REPO_ROOT, 'src/lib/orders.ts'), 'utf8'));
+  const ORDERS_SOURCE = withoutApprovalRetryGuard(
+    withoutPhysicalPrintLayer('src/lib/orders.ts', readFileSync(path.join(REPO_ROOT, 'src/lib/orders.ts'), 'utf8')),
+  );
   assert.equal(sha(ORDERS_SOURCE), acceptedSha256, 'complete approved bytes');
   assert.equal(sha(withoutPrintFenceLayer('src/lib/orders.ts', ORDERS_SOURCE)), priorSha256, 'complete prior bytes');
   const cases: Array<[string, string]> = [
@@ -1590,7 +1636,9 @@ test('initial shipping provenance addition has an exact inverse and rejects unau
   // on the exact bytes that preceded the approved print-fence release.
   const ORDERS_SOURCE = withoutPrintFenceLayer(
     'src/lib/orders.ts',
-    withoutApprovalRetryGuard(readFileSync(path.join(REPO_ROOT, 'src/lib/orders.ts'), 'utf8')),
+    withoutApprovalRetryGuard(
+      withoutPhysicalPrintLayer('src/lib/orders.ts', readFileSync(path.join(REPO_ROOT, 'src/lib/orders.ts'), 'utf8')),
+    ),
   );
   const oracle = (source: string) => {
     assert.equal(sha(withoutInitialShippingProvenanceAddition(source)), IS_PROVENANCE_PRE_ADDITION_SHA256);
@@ -1649,6 +1697,12 @@ test('initial shipping provenance addition has an exact inverse and rejects unau
 });
 
 test('approval retry guard addition has an exact inverse and rejects unauthorized mutations', () => {
+  // Shadows the file-level current source with the bytes that preceded the
+  // physical-print delta, so each mutation reaches the approval guard itself.
+  const ORDERS_SOURCE = withoutPhysicalPrintLayer(
+    'src/lib/orders.ts',
+    readFileSync(path.join(REPO_ROOT, 'src/lib/orders.ts'), 'utf8'),
+  );
   const oracle = (source: string) => {
     source = withoutPrintFenceLayer('src/lib/orders.ts', withoutApprovalRetryGuard(source));
     assert.equal(sha(withoutInitialShippingProvenanceAddition(source)), IS_PROVENANCE_PRE_ADDITION_SHA256);
@@ -1676,7 +1730,8 @@ test('approval retry guard addition has an exact inverse and rejects unauthorize
 
 test('NT-20: every existing declaration is source-identical to base; the four bound helpers differ only by the permitted hunks', () => {
   const actual: Record<string, string> = {};
-  const prior = withoutPrintFenceLayer('src/lib/orders.ts', withoutApprovalRetryGuard(ORDERS_SOURCE));
+  const beforePhysical = withoutPhysicalPrintLayer('src/lib/orders.ts', ORDERS_SOURCE);
+  const prior = withoutPrintFenceLayer('src/lib/orders.ts', withoutApprovalRetryGuard(beforePhysical));
   const normalized = withoutPrintCommerceAdditions(withoutInitialShippingProvenanceAddition(prior));
   for (const head of UNCHANGED_DECLARATIONS) actual[head] = sha(declarationText(normalized, head));
   for (const [head, hunks] of BOUND_HELPERS) actual[head] = sha(revertHunks(declarationText(normalized, head), hunks));

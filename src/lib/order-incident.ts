@@ -28,8 +28,8 @@ import type { OrderRecord } from './orders.ts';
 // ── Taxonomy ─────────────────────────────────────────────────────────────────
 
 export type IncidentClass =
-  /** `submitting_to_print` past the durable pre-POST fence with no provider
-   *  job. A physical book may already exist. Never retryable; an operator must
+  /** Past the durable pre-POST fence with no provider job and no shipment,
+   *  whatever later labels say. A physical book may already exist. Never retryable; an operator must
    *  reconcile against the provider. */
   | 'print_submission_ambiguous'
   /** Artifacts exist and are correct; only the customer notification failed. */
@@ -161,18 +161,113 @@ const PRINT_AMBIGUOUS_ERROR_PREFIX = 'print_submission_ambiguous';
  * came back. `fulfillment.ts` deliberately parks these at `submitting_to_print`
  * rather than failing them, because a retry could create a second physical job.
  *
+ * Only a job identity or a recorded shipment resolves it. Payment state,
+ * disposition, the mutable fulfillment label and a provider status with no job
+ * identity never do: none of them says whether a physical job exists.
+ *
  * Deliberately independent of `storyArtifactUrl`: the artifact existing is what
  * previously hid this case from paid-order diagnostics entirely.
  */
 export function isPrintSubmissionAmbiguous(order: OrderRecord): boolean {
-  if ((order.fulfillmentStatus ?? 'not_started') !== 'submitting_to_print') return false;
-  // A known provider job means the submission is reconciled, not ambiguous.
-  if (order.printJobId) return false;
-  if (order.printJobStatus) return false;
-  if ((order.fulfillmentLastError ?? '').startsWith(PRINT_AMBIGUOUS_ERROR_PREFIX)) return true;
+  if (hasPrintJobIdentity(order) || hasShipmentRecord(order)) return false;
   // The durable pre-POST fence was crossed and no job was recorded: the first
-  // provider response may simply have been lost.
+  // provider response may simply have been lost. Legacy records may carry only
+  // the explicit error.
+  // A terminal payment write replaces that error and latches a boolean instead.
+  return hasPrintAttemptRecord(order) || hasLegacyPrintAmbiguity(order);
+}
+
+/**
+ * A usable provider job id: a non-blank string, or a positive finite integer.
+ * Says nothing about printing, cancellation or delivery.
+ */
+export function hasPrintJobIdentity(order: OrderRecord): boolean {
+  const jobId: unknown = order.printJobId;
+  if (typeof jobId === 'string') return jobId.trim() !== '';
+  return typeof jobId === 'number' && Number.isInteger(jobId) && jobId > 0;
+}
+
+/** A shipment recorded on the order itself, separate from any provider status. */
+export function hasShipmentRecord(order: OrderRecord): boolean {
+  const shippedAt: unknown = order.shippedAt;
+  return typeof shippedAt === 'string' && Number.isFinite(Date.parse(shippedAt));
+}
+
+/** The durable pre-POST fence. An unparseable value still proves an attempt. */
+export function hasPrintAttemptRecord(order: OrderRecord): boolean {
   return Boolean(order.printSubmissionAttemptedAt);
+}
+
+/** The explicit legacy ambiguity error, while it is still on the record. */
+export function hasPrintAmbiguityError(order: Partial<OrderRecord>): boolean {
+  const error: unknown = order.fulfillmentLastError;
+  return typeof error === 'string' && error.startsWith(PRINT_AMBIGUOUS_ERROR_PREFIX);
+}
+
+/** Null and undefined mean "never recorded". Every other value is evidence. */
+function isRecorded(value: unknown): boolean {
+  return value !== null && value !== undefined;
+}
+
+/**
+ * Ambiguity known without a recorded attempt: the explicit error, or the latch
+ * left when that error was replaced. A malformed latch counts as set.
+ */
+function hasLegacyPrintAmbiguity(order: Partial<OrderRecord>): boolean {
+  const latch: unknown = order.printLegacyAmbiguityObserved;
+  return hasPrintAmbiguityError(order) || (isRecorded(latch) && latch !== false);
+}
+
+export type RedispatchHold = 'refund_in_progress' | 'print_submission_unreconciled';
+
+const REFUND_CLAIM_FIELDS = ['refundClaimId', 'refundClaimAt', 'refundPaymentIntent'] as const;
+
+const PHYSICAL_EVIDENCE_FIELDS = [
+  'printSubmissionAttemptedAt',
+  'printSubmissionProofVersion',
+  'printSubmittedAt',
+  'printJobId',
+  'printJobStatus',
+  'printJobReconciliation',
+  'trackingNumber',
+  'trackingUrl',
+  'shippedAt',
+  'shippedEmailSentAt',
+] as const;
+
+/**
+ * Whether the record carries any sign of an earlier print submission.
+ *
+ * Presence alone decides. Empty, malformed, unsupported and unbound values all
+ * count, and no provider status, including a rejection or cancellation, is ever
+ * read as permission to submit. `submitting_to_print` is deliberately not
+ * evidence: it is the claim a first submission must hold.
+ */
+export function hasPriorPrintEvidence(order: Partial<OrderRecord>): boolean {
+  return PHYSICAL_EVIDENCE_FIELDS.some((field) => isRecorded(order[field]))
+    || hasLegacyPrintAmbiguity(order)
+    || order.status === 'print_in_production'
+    || order.status === 'shipped';
+}
+
+/**
+ * Why a print must not be released, from recorded evidence only. An authorized
+ * claim with no other evidence is not held.
+ */
+export function printReleaseEvidenceHold(order: Partial<OrderRecord>): RedispatchHold | null {
+  if (REFUND_CLAIM_FIELDS.some((field) => isRecorded(order[field]))) return 'refund_in_progress';
+  return hasPriorPrintEvidence(order) ? 'print_submission_unreconciled' : null;
+}
+
+/**
+ * Why automatic work must not be dispatched again, or null when nothing on the
+ * record suggests a physical job or an open refund. The same evidence as the
+ * print-release hold, plus the claim state itself: automatic work never owns a
+ * print claim, so to it a standing claim is always a hold.
+ */
+export function redispatchHold(order: Partial<OrderRecord>): RedispatchHold | null {
+  return printReleaseEvidenceHold(order)
+    ?? (order.fulfillmentStatus === 'submitting_to_print' ? 'print_submission_unreconciled' : null);
 }
 
 /**
@@ -204,7 +299,7 @@ function isTerminalOrExcluded(order: OrderRecord): boolean {
   if (order.stripeRefundId) return true;
   if (order.refundClaimId) return true;
   if (order.shippedAt || order.status === 'shipped') return true;
-  const printJobStatus = (order.printJobStatus ?? '').toLowerCase();
+  const printJobStatus = typeof order.printJobStatus === 'string' ? order.printJobStatus.toLowerCase() : '';
   if (printJobStatus === 'shipped' || printJobStatus === 'delivered') return true;
   if ((order.fulfillmentStatus ?? 'not_started') === 'complete') return true;
   return false;
@@ -265,6 +360,15 @@ function buildFingerprint(
   incidentClass: IncidentClass,
   stateEntryAt: string | null,
 ): string {
+  // Physical identity is the submission attempt alone, so a refund, dispute or
+  // replaced fulfillment error cannot make the same incident look new.
+  if (incidentClass === 'print_submission_ambiguous') {
+    return opaqueHash(JSON.stringify([
+      incidentClass,
+      order.printSubmissionAttemptedAt || ['legacy', order.fulfillmentKickoffAt ?? null],
+      order.printSubmissionProofVersion ?? null,
+    ]));
+  }
   return opaqueHash([
     incidentClass,
     order.fulfillmentStatus ?? 'not_started',
@@ -370,14 +474,13 @@ export function classifyOrderIncident(order: OrderRecord, ctx: ClassifyContext):
     const entryMs = attempted.kind === 'ok'
       ? attempted.ms
       : fallback.kind === 'ok' ? fallback.ms : Number.NaN;
-    const errorCode = safeErrorCode(order.fulfillmentLastError);
     return buildIncident({
       order,
       incidentClass: 'print_submission_ambiguous',
       ageMs: Number.isFinite(entryMs) ? Math.max(0, nowMs - entryMs) : null,
       thresholdMs: 0,
       retryable: false,
-      detailCode: errorCode === 'none' ? 'pre_post_fence_unreconciled' : errorCode,
+      detailCode: hasLegacyPrintAmbiguity(order) ? 'print_submission_ambiguous' : 'pre_post_fence_unreconciled',
       stateEntryAt: entryIso,
     });
   }

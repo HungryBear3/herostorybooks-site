@@ -47,6 +47,21 @@ import {
   type ConfirmationEmailOperatorView,
 } from './confirmation-envelope-ref.ts';
 import { isAutomaticRetryAvailable } from './approved-proof-policy.ts';
+import { projectPhysicalPrint, type PhysicalPrintProjection } from './physical-print-evidence.ts';
+
+/**
+ * Sanitized physical print evidence. Closed codes and booleans only: never a
+ * provider job id, a raw provider status, or a timestamp.
+ */
+export interface AdminOrderPhysicalPrint {
+  submission: PhysicalPrintProjection['submission'];
+  attemptRecorded: boolean;
+  jobKnown: boolean;
+  shipmentRecorded: boolean;
+  providerState: PhysicalPrintProjection['providerState'];
+  providerStateBound: boolean;
+  reconciliationRequired: boolean;
+}
 
 /**
  * Re-exported so the operator view's shape is reachable from the module that
@@ -122,6 +137,9 @@ export interface AdminOrderListItem {
    * and never falls back to the stored object.
    */
   confirmation?: ConfirmationEmailOperatorView;
+  /** Present ONLY when the record carries physical print evidence. Optional for
+   *  the same exact-key reason as `confirmation`. */
+  physicalPrint?: AdminOrderPhysicalPrint;
 }
 
 /**
@@ -166,6 +184,9 @@ export interface AdminOrderDetail {
    * and never falls back to the stored object.
    */
   confirmation?: ConfirmationEmailOperatorView;
+  /** Present ONLY when the record carries physical print evidence. Optional for
+   *  the same exact-key reason as `confirmation`. */
+  physicalPrint?: AdminOrderPhysicalPrint;
 }
 
 /**
@@ -288,6 +309,21 @@ function projectConfirmation(order: OrderRecord): ConfirmationEmailOperatorView 
   return projectConfirmationEmailEnvelopeRefIfValid(stored, { orderId: order.id });
 }
 
+/** Rebuild the physical projection field by field, or report no evidence. */
+function projectPhysicalPrintEvidence(order: OrderRecord): AdminOrderPhysicalPrint | null {
+  const physical = projectPhysicalPrint(order);
+  if (physical.submission === 'none' && physical.providerState === 'absent') return null;
+  return {
+    submission: physical.submission,
+    attemptRecorded: physical.attemptRecorded,
+    jobKnown: physical.jobKnown,
+    shipmentRecorded: physical.shipmentRecorded,
+    providerState: physical.providerState,
+    providerStateBound: physical.providerStateBound,
+    reconciliationRequired: physical.reconciliationRequired,
+  };
+}
+
 /**
  * Project one order for the admin list.
  *
@@ -321,6 +357,8 @@ export function toAdminOrderListItem(order: OrderRecord): AdminOrderListItem {
   // unless a positively validated ref produced a complete view.
   const confirmation = projectConfirmation(order);
   if (confirmation) projected.confirmation = confirmation;
+  const physicalPrint = projectPhysicalPrintEvidence(order);
+  if (physicalPrint) projected.physicalPrint = physicalPrint;
   return projected;
 }
 
@@ -357,5 +395,7 @@ export function toAdminOrderDetail(order: OrderRecord): AdminOrderDetail {
   // unless a positively validated ref produced a complete view.
   const confirmation = projectConfirmation(order);
   if (confirmation) projected.confirmation = confirmation;
+  const physicalPrint = projectPhysicalPrintEvidence(order);
+  if (physicalPrint) projected.physicalPrint = physicalPrint;
   return projected;
 }

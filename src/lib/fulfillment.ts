@@ -23,6 +23,14 @@ import { printDeliveryContactRefusal } from './print-delivery-contact.ts';
 import { sendDigitalDeliveryEmail, sendProofReadyEmail, sendLifecycleEmail, sendOperatorFailureAlert } from './order-email.ts';
 import { proofRenderSourceFingerprint, proofStoryFromPageArtifacts } from './review-source-identity.ts';
 import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
+import {
+  hasPrintAmbiguityError,
+  hasPrintAttemptRecord,
+  hasPrintJobIdentity,
+  hasPriorPrintEvidence,
+  printReleaseEvidenceHold,
+  redispatchHold,
+} from './order-incident.ts';
 
 // ── Per-page artifact selection (proof rebuild) ───────────────────────────────
 
@@ -355,14 +363,8 @@ export function proofPublishPrintFenceRefusal(
     'printSubmissionAttemptedAt' | 'printJobId' | 'fulfillmentStatus' | 'status' | 'refundClaimId'
   >,
 ): 'print_submission_in_progress' | null {
-  return order.printSubmissionAttemptedAt
-    || order.printJobId
-    || order.fulfillmentStatus === 'submitting_to_print'
-    || order.status === 'print_in_production'
-    || order.status === 'shipped'
-    || order.refundClaimId
-    ? 'print_submission_in_progress'
-    : null;
+  // The shared predicate also reads the wider physical evidence on the record.
+  return redispatchHold(order) ? 'print_submission_in_progress' : null;
 }
 
 type ProofPublishOutcome = 'published' | 'source_changed' | 'print_submission_in_progress';
@@ -654,7 +656,8 @@ async function runWithRetry(
           await releaseApprovedFulfillmentClaim(orderId, claimId);
           return APPROVED_PROOF_IMMUTABLE;
         }
-        if (stillPaid && current) {
+        // A null cleanup means a hold or another owner kept the record as it was.
+        if (cleanup && stillPaid && current) {
           sendOperatorFailureAlert(current, errMsg).catch(e =>
             console.error(`[fulfillment] operator alert failed for ${orderId}:`, e),
           );
@@ -675,6 +678,8 @@ async function runWithRetry(
           await releaseApprovedFulfillmentClaim(orderId, claimId);
           return APPROVED_PROOF_IMMUTABLE;
         }
+        // A hold or another owner kept the record: nothing moved, so no alert.
+        if (!exhausted) return;
         console.error(`[fulfillment] orderId=${orderId} moved to failed_manual_review after ${attempt} attempts`);
         const failedOrder = await getOrder(orderId);
         if (failedOrder) {
@@ -696,6 +701,18 @@ async function runWithRetry(
       }
       if (!between) throw new Error('fulfillment_claim_lost_or_policy_blocked');
       await _sleep(backoffMs(attempt));
+
+      // The record may have changed during the backoff. Re-prove the claim and
+      // every hold in a CAS before spending another generation attempt.
+      const resumed = await claimedFulfillmentTransition(orderId, claimId, {});
+      if (resumed === APPROVED_PROOF_IMMUTABLE) {
+        await releaseApprovedFulfillmentClaim(orderId, claimId);
+        return APPROVED_PROOF_IMMUTABLE;
+      }
+      if (!resumed) {
+        console.warn(`[fulfillment] orderId=${orderId} held or reclaimed during backoff; stopping without another attempt`);
+        return;
+      }
     }
   }
 }
@@ -1110,9 +1127,13 @@ function printReleaseRefusal(
   if (order.paymentStatus !== 'paid') return 'order_not_paid';
   if (order.refundedAt) return 'order_refunded';
   if (order.refundClaimId) return 'refund_in_progress';
-  if (order.printJobId || order.status === 'print_in_production' || order.status === 'shipped') {
+  if (hasPrintJobIdentity(order) || order.status === 'print_in_production' || order.status === 'shipped') {
     return 'print_already_submitted';
   }
+  // Any other sign of an earlier submission or refund claim. The current
+  // submitting_to_print claim is not evidence and is checked by status below.
+  const evidenceHold = printReleaseEvidenceHold(order);
+  if (evidenceHold) return evidenceHold;
   const fulfillmentStatus = order.fulfillmentStatus ?? 'not_started';
   if (!allowedFulfillmentStatuses.includes(fulfillmentStatus)) return 'proof_not_ready';
   if (order.reviewStatus !== 'approved') return 'whole_book_not_approved';
@@ -1793,7 +1814,7 @@ export async function approvePrintProof(
         if (
           order.fulfillmentStatus === 'submitting_to_print' ||
           order.fulfillmentStatus === 'complete' ||
-          order.printJobId
+          hasPrintJobIdentity(order)
         ) {
           return { abort: { claimed: false, ok: true } };
         }
@@ -1845,30 +1866,38 @@ export async function approvePrintProof(
     const message = expedited
       ? (/^shipping_hold:(dispatch_[a-z_]+|metadata_malformed|refund_or_terminal)$/.test(raw) ? raw : 'shipping_dispatch_requires_operator_review')
       : error instanceof Error ? error.message : String(error);
-    const current = await getOrder(orderId, expedited ? { logFailures: false } : {});
-    const ambiguous = Boolean(current?.printSubmissionAttemptedAt);
-    await withOrderTransaction(
+    // Decided from the record inside the transaction, again on every CAS retry:
+    // evidence that landed after the failure must not be relabelled as a
+    // submission that never happened.
+    const ambiguous = await withOrderTransaction<boolean>(
       orderId,
       (fresh) => {
+        const unreconciled = hasPriorPrintEvidence(fresh);
         if (fresh.printJobId || fresh.fulfillmentStatus !== 'submitting_to_print') {
-          return { abort: null };
+          return { abort: unreconciled };
+        }
+        // Evidence without a recorded attempt, or an ambiguity error already on
+        // the record, is kept exactly as its writer left it.
+        if (unreconciled && (!hasPrintAttemptRecord(fresh) || hasPrintAmbiguityError(fresh))) {
+          return { abort: true };
         }
         // Standard-lane detail is a fixed refusal code or a Lulu phase/HTTP class:
         // provider and transport text can echo the delivery contact.
-        const detail = expedited || /^(?:Refusing print: (?:not_print_order|order_not_paid|order_refunded|refund_in_progress|print_already_submitted|proof_not_ready|whole_book_not_approved|pages_not_accepted|incomplete_page_set|proof_unavailable|proof_stale|proof_ack_missing|proof_ack_stale|print_artifacts_missing|print_interior_stale|shipping_address_missing|shipping_contact_missing|order_not_found|submission_attempt_fence_failed)|print_job_binding_requires_reconciliation|Lulu (?:auth failed [1-5]\d\d|auth unavailable|API error [1-5]\d\d|print-job transport failed|print-job response unreadable|API success response missing print job id; outcome requires reconciliation))$/.test(message)
+        const detail = expedited || /^(?:Refusing print: (?:not_print_order|order_not_paid|order_refunded|refund_in_progress|print_already_submitted|print_submission_unreconciled|proof_not_ready|whole_book_not_approved|pages_not_accepted|incomplete_page_set|proof_unavailable|proof_stale|proof_ack_missing|proof_ack_stale|print_artifacts_missing|print_interior_stale|shipping_address_missing|shipping_contact_missing|order_not_found|submission_attempt_fence_failed)|print_job_binding_requires_reconciliation|Lulu (?:auth failed [1-5]\d\d|auth unavailable|API error [1-5]\d\d|print-job transport failed|print-job response unreadable|API success response missing print job id; outcome requires reconciliation))$/.test(message)
           ? message
           : 'print_error_detail_withheld';
         const next: OrderRecord = {
           ...fresh,
-          fulfillmentStatus: ambiguous ? 'submitting_to_print' : 'failed_manual_review',
-          fulfillmentLastError: ambiguous
+          fulfillmentStatus: unreconciled ? 'submitting_to_print' : 'failed_manual_review',
+          fulfillmentLastError: unreconciled
             ? `print_submission_ambiguous: ${detail.slice(0, 500)}`
             : `print_submission_failed_before_attempt: ${detail.slice(0, 500)}`,
           updatedAt: new Date().toISOString(),
         };
-        return { commit: next, result: next };
+        return { commit: next, result: unreconciled };
       },
-      { notFound: () => null },
+      // A record that disappeared cannot prove that nothing was submitted.
+      { notFound: () => true },
     );
     return { ok: false, error: ambiguous ? 'print_submission_ambiguous' : 'print_submission_failed' };
   }

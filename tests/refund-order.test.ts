@@ -14,8 +14,136 @@ import {
   __resetOrderStoreAdapterFactoryForTests,
   getOrder,
   persistOrder,
+  withOrderTransaction,
+  recordStripeTerminalPaymentState,
+  prepareOrderForAdminFulfillmentRetry,
   type OrderRecord,
 } from '../src/lib/orders.ts';
+
+import { classifyOrderIncident, isPrintSubmissionAmbiguous, redispatchHold } from '../src/lib/order-incident.ts';
+import { deriveOrderAttention } from '../src/lib/order-stage.ts';
+
+const LEGACY_ERROR = 'print_submission_ambiguous: synthetic private provider detail';
+const REFUND_NOW = '2026-04-29T06:00:00.000Z';
+
+async function patchOrder(id: string, patch: Partial<OrderRecord>) {
+  await withOrderTransaction(id, (current) => ({ commit: { ...current, ...patch }, result: true }), { notFound: () => false });
+}
+
+async function durableRefundOrder(dir: string): Promise<OrderRecord> {
+  __resetOrderStoreAdapterFactoryForTests();
+  const order = await getOrder('ord_r');
+  assert.ok(order);
+  assert.deepEqual(order, JSON.parse(readFileSync(path.join(dir, 'ord_r.json'), 'utf8')));
+  return order;
+}
+
+async function assertPhysicalHold(order: OrderRecord) {
+  assert.equal(isPrintSubmissionAmbiguous(order), true);
+  assert.equal(deriveOrderAttention(order).reason, 'print_submission_ambiguous');
+  const incident = classifyOrderIncident(order, { nowMs: Date.parse(REFUND_NOW) });
+  assert.equal(incident?.incidentClass, 'print_submission_ambiguous');
+  assert.equal(incident?.retryable, false);
+  assert.ok(redispatchHold(order));
+  assert.equal(await prepareOrderForAdminFulfillmentRetry(order.id, () => true), null);
+  assert.deepEqual(await getOrder(order.id), order, 'retry cannot mutate or lose a claim');
+}
+
+for (const scenario of ['legacy', 'claim-race', 'finalization-race', 'existing-latch', 'durable-attempt', 'ordinary'] as const) {
+  test(`refundOrder preserves physical evidence: ${scenario}`, { concurrency: false }, async () => {
+    const dir = makeTmp();
+    try {
+      const before = await seed({
+        fulfillmentStatus: 'failed_manual_review', settledAmountCents: 3900,
+        ...(scenario === 'legacy' ? { fulfillmentLastError: LEGACY_ERROR } : {}),
+        ...(scenario === 'existing-latch' ? { printLegacyAmbiguityObserved: true } : {}),
+        ...(scenario === 'durable-attempt' ? { printSubmissionAttemptedAt: '2026-04-29T01:00:00Z' } : {}),
+      });
+      assert.equal(preprintRefundRefusalReason(before), null);
+      let calls = 0;
+      const stripe: StripeRefundClient = {
+        retrieveSession: async (sessionId) => {
+          assert.equal(sessionId, before.stripeSessionId);
+          if (scenario === 'claim-race') await patchOrder('ord_r', { fulfillmentLastError: LEGACY_ERROR });
+          return { payment_intent: 'synthetic-refund-intent' };
+        },
+        createRefund: async (intent, reason, key) => {
+          calls++;
+          const claimed = await durableRefundOrder(dir);
+          assert.ok(claimed.refundClaimId);
+          assert.equal(claimed.refundClaimAt, REFUND_NOW);
+          assert.equal(claimed.refundPaymentIntent, intent);
+          assert.equal(key, `admin-refund-ord_r-${claimed.refundClaimId}`);
+          assert.equal(reason, 'synthetic reason');
+          if (scenario === 'legacy' || scenario === 'claim-race') {
+            assert.equal(claimed.printLegacyAmbiguityObserved, true, 'claim must latch fresh evidence');
+            await patchOrder('ord_r', { fulfillmentLastError: 'synthetic concurrent diagnostic' });
+          }
+          if (scenario === 'finalization-race') await patchOrder('ord_r', { fulfillmentLastError: LEGACY_ERROR });
+          return { id: 'synthetic-refund-receipt' };
+        },
+      };
+      assert.equal((await refundOrder('ord_r', 'synthetic reason', { getStripe: () => stripe, now: () => REFUND_NOW })).ok, true);
+      const after = await durableRefundOrder(dir);
+      assert.equal(calls, 1);
+      assert.equal(after.paymentStatus, 'refunded');
+      assert.equal(after.settledAmountCents, 3900);
+      assert.equal(after.refundedAt, REFUND_NOW);
+      assert.equal(after.stripeRefundId, 'synthetic-refund-receipt');
+      assert.equal(after.refundClaimId, null);
+      assert.equal(after.refundClaimAt, null);
+      assert.equal(after.refundPaymentIntent, null);
+      assert.equal(after.refundReason, 'synthetic reason');
+      assert.equal(after.auditEvents?.filter((e) => e.type === 'refund_issued').length, 1);
+      assert.equal(after.printSubmissionAttemptedAt, before.printSubmissionAttemptedAt, 'no invented attempt');
+      if (scenario === 'ordinary') {
+        assert.equal(after.printLegacyAmbiguityObserved, before.printLegacyAmbiguityObserved);
+        assert.equal(after.fulfillmentLastError, 'refunded_pre_print: synthetic reason');
+        assert.equal(isPrintSubmissionAmbiguous(after), false);
+      } else {
+        if (scenario !== 'durable-attempt') assert.equal(after.printLegacyAmbiguityObserved, true);
+        else assert.equal(after.printLegacyAmbiguityObserved, before.printLegacyAmbiguityObserved);
+        assert.equal(after.fulfillmentLastError, 'refunded_print_reconciliation_required');
+        await assertPhysicalHold(after);
+        await recordStripeTerminalPaymentState('ord_r', {
+          stripeEventId: 'synthetic-later-refund-event', eventType: 'charge.refunded',
+          providerObjectId: 'synthetic-charge', paymentIntentId: null,
+          identitySource: 'payment_intent_index', refundKind: 'full', refundedAmountCents: 3900,
+          reversalId: 'synthetic-refund-receipt', occurredAt: REFUND_NOW,
+        });
+        await assertPhysicalHold(await durableRefundOrder(dir));
+      }
+      assert.equal((await refundOrder('ord_r', 'duplicate', { getStripe: () => stripe })).ok, false);
+      assert.equal(calls, 1, 'no duplicate refund');
+    } finally { cleanup(dir); }
+  });
+}
+
+test('refundOrder latches legacy ambiguity before an uncertain provider outcome without losing its claim', { concurrency: false }, async () => {
+  const dir = makeTmp();
+  try {
+    await seed({ fulfillmentStatus: 'failed_manual_review', fulfillmentLastError: LEGACY_ERROR });
+    let claim: string | null | undefined;
+    const result = await refundOrder('ord_r', 'synthetic', { getStripe: () => ({
+      retrieveSession: async () => ({ payment_intent: 'synthetic-uncertain-intent' }),
+      createRefund: async () => {
+        claim = (await getOrder('ord_r'))?.refundClaimId;
+        await patchOrder('ord_r', { fulfillmentLastError: 'synthetic concurrent diagnostic' });
+        throw new Error('synthetic lost acknowledgement');
+      },
+    }) });
+    assert.equal(result.ok, false);
+    const after = await durableRefundOrder(dir);
+    assert.ok(claim);
+    assert.equal(after.refundClaimId, claim);
+    assert.equal(after.refundPaymentIntent, 'synthetic-uncertain-intent');
+    assert.equal(after.paymentStatus, 'paid');
+    assert.equal(after.printLegacyAmbiguityObserved, true);
+    assert.equal(after.stripeRefundId ?? null, null);
+    assert.equal(after.auditEvents?.filter((e) => e.type === 'refund_issued').length ?? 0, 0);
+    await assertPhysicalHold(after);
+  } finally { cleanup(dir); }
+});
 
 function makeTmp() {
   __resetOrderStoreAdapterFactoryForTests();

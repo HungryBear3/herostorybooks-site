@@ -27,6 +27,7 @@ import {
   sendDigitalDeliveryEmail,
 } from './order-email.ts';
 import { prepareCustomerReviewLink } from './page-review.ts';
+import { hasPrintAmbiguityError, isPrintSubmissionAmbiguous } from './order-incident.ts';
 
 function absoluteReviewUrl(reviewPath: string): string {
   const base = (process.env.NEXT_PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, '');
@@ -569,6 +570,8 @@ export async function refundOrder(
       const updated: OrderRecord = {
         ...current,
         refundClaimId: claimId,
+        // Preserve legacy evidence before the provider call or any raced diagnostic overwrite.
+        ...(hasPrintAmbiguityError(current) ? { printLegacyAmbiguityObserved: true } : {}),
         refundClaimAt: now,
         refundPaymentIntent: paymentIntent,
         refundReason: trimmedReason,
@@ -613,6 +616,8 @@ export async function refundOrder(
       const updated: OrderRecord = {
         ...current,
         paymentStatus: 'refunded',
+        // Re-read evidence inside finalization: it may have arrived after the claim.
+        ...(hasPrintAmbiguityError(current) ? { printLegacyAmbiguityObserved: true } : {}),
         refundedAt: now,
         refundReason: trimmedReason,
         stripeRefundId: refundId,
@@ -620,7 +625,9 @@ export async function refundOrder(
         refundClaimAt: null,
         refundPaymentIntent: null,
         fulfillmentStatus: 'failed_manual_review',
-        fulfillmentLastError: `refunded_pre_print: ${trimmedReason}`,
+        fulfillmentLastError: isPrintSubmissionAmbiguous(current)
+          ? 'refunded_print_reconciliation_required'
+          : `refunded_pre_print: ${trimmedReason}`,
       };
       return { commit: updated, result: updated };
     },
