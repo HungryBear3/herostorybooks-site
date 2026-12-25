@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -1113,6 +1114,168 @@ function drawBackPage(
 
 // ── Main export ────────────────────────────────────────────────────────────────
 
+export type DigitalProducerPageRole = 'cover' | 'front_matter' | 'story' | 'back_matter';
+export type DigitalProducerPageKind = 'front_cover' | MatterPage['kind'] | 'story' | 'back_cover';
+
+export interface DigitalProducerObservedPage {
+  /** 1-based physical position in the produced PDF. */
+  readonly sourcePage: number;
+  readonly role: DigitalProducerPageRole;
+  readonly kind: DigitalProducerPageKind;
+  /** 0-based; present on story rows only. */
+  readonly storyIndex?: number;
+}
+
+/**
+ * What the renderer's own page events did while producing one exact Buffer.
+ * This is producer self-observation: not an independent measurement of the
+ * final bytes, and not approval or authorization of any kind.
+ */
+export interface DigitalProducerObservationV1 {
+  readonly schemaVersion: 'hsb.digital-producer-observation/1';
+  readonly sourceTemplateVersion: 'hsb.native-digital-proof/1';
+  readonly observationMethod: 'pdfkit_page_added_event';
+  /** Lowercase hex SHA-256 of the exact Buffer buildPdf resolves. */
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly observedPageCount: number;
+  readonly pages: readonly DigitalProducerObservedPage[];
+  readonly independentMeasurement: false;
+  readonly authorization: false;
+}
+
+export type DigitalProducerObservationErrorCode =
+  | 'unsupported_format'
+  | 'unsupported_anatomy'
+  | 'unexpected_physical_page'
+  | 'page_census_mismatch';
+
+/** Evidence-mode refusal. Carries only a fixed code, never customer text. */
+export class DigitalProducerObservationError extends Error {
+  readonly code: DigitalProducerObservationErrorCode;
+  constructor(code: DigitalProducerObservationErrorCode) {
+    super(`Digital producer observation refused: ${code}`);
+    this.name = 'DigitalProducerObservationError';
+    this.code = code;
+  }
+}
+
+interface ProducerDrawContext {
+  readonly role: DigitalProducerPageRole | 'printed_filler';
+  readonly kind: DigitalProducerPageKind | 'keepsake';
+  readonly storyIndex?: number;
+}
+
+/** Validate the book and snapshot its expected page order. Synchronous, so the
+ *  snapshot is taken before any image loading can yield to the caller. */
+function snapshotDigitalAnatomy(story: StoryContent, order: OrderRecord): ProducerDrawContext[] {
+  if (order.bookFormat !== 'digital') throw new DigitalProducerObservationError('unsupported_format');
+  const pages: unknown = story.pages;
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new DigitalProducerObservationError('unsupported_anatomy');
+  }
+  const anatomy: ProducerDrawContext[] = [
+    { role: 'cover', kind: 'front_cover' },
+    { role: 'front_matter', kind: 'title' },
+    { role: 'front_matter', kind: 'dedication' },
+  ];
+  for (let storyIndex = 0; storyIndex < pages.length; storyIndex += 1) {
+    // An indexed loop also visits the holes of a sparse array.
+    if (!pages[storyIndex] || typeof pages[storyIndex] !== 'object') {
+      throw new DigitalProducerObservationError('unsupported_anatomy');
+    }
+    anatomy.push({ role: 'story', kind: 'story', storyIndex });
+  }
+  anatomy.push(
+    { role: 'back_matter', kind: 'end' },
+    { role: 'back_matter', kind: 'copyright' },
+    { role: 'back_matter', kind: 'belongs' },
+    { role: 'back_matter', kind: 'closing' },
+    { role: 'cover', kind: 'back_cover' },
+  );
+  return anatomy;
+}
+
+/**
+ * Records one row per real page event. Each planned page announces a one-shot
+ * draw context first; a page event without one (such as text overflow) is
+ * refused. The first failure is sticky, so it still prevents success if a
+ * drawing helper swallows the thrown error.
+ */
+function createDigitalProducerObserver(
+  story: StoryContent,
+  order: OrderRecord,
+  callback: (evidence: DigitalProducerObservationV1) => void,
+) {
+  const anatomy = snapshotDigitalAnatomy(story, order);
+  const observed: DigitalProducerObservedPage[] = [];
+  let pending: ProducerDrawContext | null = null;
+  let failure: { error: unknown } | null = null;
+
+  const refuse = (code: DigitalProducerObservationErrorCode): unknown => {
+    failure ??= { error: new DigitalProducerObservationError(code) };
+    return failure.error;
+  };
+
+  return {
+    noteFailure(error: unknown): void {
+      failure ??= { error };
+    },
+    expectPage(
+      role: ProducerDrawContext['role'],
+      kind: ProducerDrawContext['kind'],
+      storyIndex?: number,
+    ): void {
+      if (failure) throw failure.error;
+      // The format can change while images load without altering the page order,
+      // so it is rechecked before every planned page, including the first.
+      if (pending || order.bookFormat !== 'digital') throw refuse('page_census_mismatch');
+      pending = { role, kind, storyIndex };
+    },
+    onPageAdded(): void {
+      if (failure) throw failure.error;
+      const context = pending;
+      pending = null;
+      if (!context) throw refuse('unexpected_physical_page');
+      const { role, kind, storyIndex } = context;
+      const expected = anatomy[observed.length];
+      if (
+        role === 'printed_filler' ||
+        kind === 'keepsake' ||
+        !expected ||
+        expected.role !== role ||
+        expected.kind !== kind ||
+        expected.storyIndex !== storyIndex
+      ) {
+        throw refuse('page_census_mismatch');
+      }
+      const sourcePage = observed.length + 1;
+      const row: DigitalProducerObservedPage = storyIndex === undefined
+        ? { sourcePage, role, kind }
+        : { sourcePage, role, kind, storyIndex };
+      observed.push(Object.freeze(row));
+    },
+    finish(pdf: Buffer): void {
+      if (failure) throw failure.error;
+      if (pending || order.bookFormat !== 'digital' || observed.length !== anatomy.length) {
+        throw refuse('page_census_mismatch');
+      }
+      const evidence: DigitalProducerObservationV1 = {
+        schemaVersion: 'hsb.digital-producer-observation/1',
+        sourceTemplateVersion: 'hsb.native-digital-proof/1',
+        observationMethod: 'pdfkit_page_added_event',
+        sha256: createHash('sha256').update(pdf).digest('hex'),
+        byteLength: pdf.length,
+        observedPageCount: observed.length,
+        pages: Object.freeze(observed),
+        independentMeasurement: false,
+        authorization: false,
+      };
+      callback(Object.freeze(evidence));
+    },
+  };
+}
+
 export interface BuildPdfOptions {
   /** Optional URL/path for a back-cover illustration. When provided, the
    *  back page renders the image full-bleed with the tagline (if any) in a
@@ -1122,6 +1285,11 @@ export interface BuildPdfOptions {
   /** Optional tagline typeset on the back cover. Ignored if no back-cover
    *  image is supplied. */
   backCoverTagline?: string | null;
+  /** Opt-in evidence mode for native digital books. Called synchronously, once,
+   *  just before the described Buffer is resolved; its return value is ignored
+   *  and anything it throws rejects the build. Unsupported books, overflow
+   *  pages and page-order differences are refused without calling it. */
+  onProducerObservation?: (evidence: DigitalProducerObservationV1) => void;
 }
 
 export async function buildPdf(
@@ -1130,6 +1298,12 @@ export async function buildPdf(
   imageUrls: (string | null)[],
   options: BuildPdfOptions = {},
 ): Promise<Buffer> {
+  // Evidence mode only: read the callback once and preflight before any await.
+  const onProducerObservation = options.onProducerObservation;
+  const producer = onProducerObservation
+    ? createDigitalProducerObserver(story, order, onProducerObservation)
+    : null;
+
   // Fetch all images in parallel (gracefully skip failures)
   const imageBuffers = await Promise.all(
     imageUrls.map(url => (url ? fetchImageBuffer(url) : Promise.resolve(null))),
@@ -1155,13 +1329,30 @@ export async function buildPdf(
     const chunks: Buffer[] = [];
     doc.on('data', (chunk: Buffer) => chunks.push(chunk));
     doc.on('end', () => {
+      if (producer) {
+        // Every evidence-mode failure here, including the callback's, rejects.
+        try {
+          const observedPdf = Buffer.concat(chunks);
+          assertPdfEmbedsFonts(observedPdf, 'proof PDF');
+          producer.finish(observedPdf);
+          resolve(observedPdf);
+        } catch (error) {
+          reject(error);
+        }
+        return;
+      }
       const pdf = Buffer.concat(chunks);
       assertPdfEmbedsFonts(pdf, 'proof PDF');
       resolve(pdf);
     });
     doc.on('error', reject);
+    if (producer) {
+      doc.on('error', producer.noteFailure);
+      doc.on('pageAdded', producer.onPageAdded);
+    }
 
-    const drawProofMatterPage = (page: MatterPage, pageNumber: number) => {
+    const drawProofMatterPage = (page: MatterPage, pageNumber: number, role: 'front_matter' | 'back_matter') => {
+      producer?.expectPage(role, page.kind);
       doc.addPage();
       doc.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT).fill(CREAM);
       drawWatercolorFlourish(doc, PAGE_WIDTH, 58);
@@ -1190,35 +1381,39 @@ export async function buildPdf(
     };
 
     // Cover
+    producer?.expectPage('cover', 'front_cover');
     doc.addPage();
     drawCover(doc, story, order, imageBuffers[0] ?? null);
 
     let renderedPageNumber = 1;
 
     frontMatter.forEach((page) => {
-      drawProofMatterPage(page, renderedPageNumber);
+      drawProofMatterPage(page, renderedPageNumber, 'front_matter');
       renderedPageNumber += 1;
     });
 
     // Story pages
     story.pages.forEach((page, i) => {
+      producer?.expectPage('story', 'story', i);
       doc.addPage();
       drawStoryPage(doc, renderedPageNumber, page.sceneTitle, page.story, imageBuffers[i + 1] ?? null, page.textLayout, order.layoutVersion, i, page.proofCardOverride ?? null);
       renderedPageNumber += 1;
     });
 
     backMatter.forEach((page) => {
-      drawProofMatterPage(page, renderedPageNumber);
+      drawProofMatterPage(page, renderedPageNumber, 'back_matter');
       renderedPageNumber += 1;
     });
 
     fillerPages.forEach((page) => {
+      producer?.expectPage('printed_filler', 'keepsake');
       doc.addPage();
       drawKeepsakePage(doc, renderedPageNumber, page);
       renderedPageNumber += 1;
     });
 
     // Back page
+    producer?.expectPage('cover', 'back_cover');
     doc.addPage();
     drawBackPage(doc, story, order, backCoverBuffer, options.backCoverTagline ?? null);
 
