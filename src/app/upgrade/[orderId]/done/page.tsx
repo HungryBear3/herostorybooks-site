@@ -42,7 +42,7 @@ export default async function UpgradeDonePage({
               We received a total of {dollars(view.amountTotalCents)} for your {formatName} copy, under the terms shown at checkout.
             </p>
             <p className="text-gray-700">
-              Next, we prepare the print files for the {formatName} and check them by hand. Nothing is printed automatically: you will get an email with the final print proof to confirm, then another when it goes to print and when it ships.
+              Next, we prepare the print files for the {formatName} and check them by hand. Nothing is printed automatically. The final interior may include added pages with printed content. Approving your book or paying does not approve any added pages. The complete final interior, including any added pages, must be approved by you before printing. Your approval alone does not release the book to print: our print-readiness check and the release to print are separate steps.
             </p>
           </>
         )}
