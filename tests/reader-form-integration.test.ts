@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import {randomBytes} from 'node:crypto';
 import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -10,7 +11,7 @@ import type {OrderRecord} from '../src/lib/orders.ts';
 
 // No server, browser, SDK or provider: shipped HTML/script -> actual Request
 // handler -> disk-backed synthetic CAS store. This is not browser/layout QA.
-const hour=3600000,D=Date.UTC(2026,11,10),id='ord_0000000000000247';
+const hour=3600000,D=Date.UTC(2026,11,10),id='ord_'+randomBytes(8).toString('hex');
 const origin='https://herostorybooks.com';
 class Element {
   value='';checked=false;disabled=false;hidden=false;inert=false;textContent='';
