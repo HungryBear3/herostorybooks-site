@@ -56,6 +56,9 @@ async function customer(f:ReturnType<typeof fixture>,path:string){
   assert.doesNotMatch(html,/<textarea|<script[^>]+src=/);
   const nodes:Record<string,Element>={};
   for(const match of html.matchAll(/\bid="([^"]+)"/g))nodes[match[1]]=new Element();
+  // Match the shipped button's initial state before executing its reveal path.
+  assert.match(html,/<button\b[^>]*\bid="lateWithdraw"[^>]*\shidden(?:\s|>)/);
+  nodes.lateWithdraw.hidden=true;
   const form=nodes.reviewForm as Element & {elements:any;reset:()=>void;querySelector:()=>Element};
   const radio=new Element();radio.name='rating';form.elements={rating:radio};
   form.reset=()=>{radio.value='';nodes.allowWebsite.checked=false;};form.querySelector=()=>radio;
@@ -94,7 +97,10 @@ for(const rating of [1,5])test(`shipped form -> private ${rating}/5 -> separate 
   await reloaded.unsubscribe();entry=(await f.read()).entries[0];assert.equal(entry.value!.allowWebsite,true);assert.equal(entry.decision,'approved');
   assert.equal((await f.read()).unsubscribed.length,1);assert.deepEqual((await f.ok(f.admin('drafts'))).drafts,[]);
   await reloaded.withdraw();entry=(await f.read()).entries[0];assert.equal(entry.value!.allowWebsite,false);assert.equal(entry.decision,'pending');
-  assert.equal((await f.admin('approve',{token:row.token})).status,409);
+  assert.equal((await f.admin('approve',{token:row.token})).status,409); // stale owner decision
+  [row]=await f.ok(f.admin('list'));assert.equal(row.state,'Private');
+  assert.equal((await f.admin('approve',{token:row.token})).status,403); // fresh token, withdrawn consent
+  assert.deepEqual((await f.read()).entries[0],entry);
 });
 test('actual form ambiguous save is held without replay; reopening reads durable private rating',async t=>{
   const f=fixture(t);await f.enroll();const {path}=await f.issue();const p=await customer(f,path);
@@ -118,6 +124,27 @@ for(const outcome of ['unknown','failed'])test(`uncertain or failed invitation $
   assert.equal((await f.read()).entries[0].mailHold,outcome);assert.deepEqual((await f.ok(f.admin('drafts'))).drafts,[]);
   assert.equal((await f.admin('record',{kind:'invite',outcome:'confirmed',at:Date.now()})).status,409);assert.equal((await f.admin('issue')).status,409);
 });
+test('expired link reveals withdrawal button and withdraws a consented approved rating durably',async t=>{
+  const f=fixture(t);await f.enroll();const {path}=await f.issue();const page=await customer(f,path);
+  assert.equal(page.nodes.lateWithdraw.hidden,true);
+  await page.rate(5);await page.consent();await page.submit();
+  const [row]=await f.ok(f.admin('list'));assert.equal(row.state,'Needs review');
+  await f.ok(f.admin('approve',{token:row.token}));
+  const approved=(await f.read()).entries[0];
+  assert.deepEqual(approved.value,{rating:5,comment:'',allowWebsite:true});assert.equal(approved.decision,'approved');
+  f.time((approved.expires-D)/hour+1/3600000);assert.ok(Date.now()>approved.expires);
+  const expired=await customer(f,path);
+  assert.equal(expired.form.hidden,true);assert.equal(expired.nodes.lateWithdraw.hidden,false);
+  assert.equal(typeof expired.nodes.lateWithdraw.onclick,'function');
+  expired.nodes.lateWithdraw.onclick!();await flush();
+  assert.deepEqual(expired.calls.map(x=>x.op),['exchange','load','revoke']);
+  const withdrawn=(await f.read()).entries[0];
+  assert.deepEqual(withdrawn.value,{rating:5,comment:'',allowWebsite:false});assert.equal(withdrawn.decision,'pending');
+  assert.equal(withdrawn.rev,approved.rev+1);
+  assert.equal(expired.nodes.privacyNotice.textContent,'Website permission withdrawn.');
+  await customer(f,path);assert.deepEqual((await f.read()).entries[0],withdrawn);
+});
+
 test('late invitation cannot extend contact deadline; expired link preserves privacy controls',async t=>{
   const f=fixture(t);await f.enroll();f.time(551);const {path}=await f.issue();await f.ok(f.admin('record',{kind:'invite',outcome:'confirmed',at:Date.now()}));
   f.time(720-1/3600000);assert.equal((await f.ok(f.admin('drafts'))).drafts[0].kind,'reminder');
