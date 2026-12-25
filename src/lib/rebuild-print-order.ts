@@ -18,7 +18,14 @@
  *
  * Safety contract: rebuild is allowed ONLY when the order is print
  * format, paid, and not yet submitted to Lulu / in production /
- * shipped. Anything else is refused with a structured reason.
+ * shipped. Approval, refund, claim, hold or unsettled-payment evidence
+ * also refuses. Anything else is refused with a structured reason.
+ *
+ * The order is re-read immediately before each upload and before the
+ * single CAS; any version change refuses without rebase or retry. There is
+ * no atomic fence across the artifact store and the order store: an upload
+ * already in flight when evidence changes can still finish, leaving an
+ * unreferenced immutable artifact, but no later upload or commit follows.
  */
 
 import crypto from 'node:crypto';
@@ -55,6 +62,7 @@ import { NEW_PROOF_LAYOUT_VERSION, withRecommendedPageMetadata } from './fulfill
 import { assertStoryPageSet } from './story-page-contract.ts';
 import { newProofVersion, proofArtifactPath } from './fulfillment.ts';
 import { proofRenderSourceFingerprint } from './review-source-identity.ts';
+import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
 
 export type RebuildRefusalReason =
   | 'order_not_found'
@@ -65,7 +73,15 @@ export type RebuildRefusalReason =
   | 'already_shipped'
   | 'order_refunded'
   | 'media_story_manual_review_required'
-  | 'order_changed_during_rebuild';
+  | 'order_changed_during_rebuild'
+  | typeof APPROVED_PROOF_IMMUTABLE
+  | 'print_submission_unreconciled'
+  | 'refund_in_progress'
+  | 'internal_disposition'
+  | 'manual_hold'
+  | 'fulfillment_claim_held'
+  | 'audit_evidence_malformed'
+  | 'payment_unsettled';
 
 export interface RebuildPlan {
   orderId: string;
@@ -119,11 +135,12 @@ export interface RebuildDeps {
   now?: () => Date;
 }
 
-// ── Pure helpers (testable without storage) ─────────────────────────────────
+// ── Helpers testable without storage ─────────────────────────────────
 
 /**
  * Returns null when the order is safe to rebuild, or a structured
- * refusal reason otherwise. Pure — no I/O.
+ * refusal reason otherwise. No I/O and no mutation, but not timeless: the
+ * payment time is compared with the wall clock, read afresh on every call.
  */
 export function checkRebuildSafety(order: OrderRecord): RebuildRefusal | null {
   if (!isPrintFormat(order.bookFormat)) {
@@ -152,12 +169,260 @@ export function checkRebuildSafety(order: OrderRecord): RebuildRefusal | null {
       detail: `printJobId=${order.printJobId ?? 'null'} fulfillmentStatus=${order.fulfillmentStatus ?? 'null'}`,
     };
   }
+  const physicalRefusal = physicalPrintRefusal(order);
+  if (physicalRefusal) return physicalRefusal;
   if (hasMediaBackedCustomStorySource(order)) {
     return {
       ok: false,
       reason: 'media_story_manual_review_required',
       detail: 'Audio/document-backed Custom Stories require operator-authored prose; automated rebuild is disabled.',
     };
+  }
+  return authorityRefusal(order);
+}
+
+// Refusal details below name the evidence field only, never its value.
+
+const SHIPPING_EVIDENCE_FIELDS: readonly (keyof OrderRecord)[] = [
+  'shippedAt',
+  'trackingNumber',
+  'trackingUrl',
+  'shippedEmailSentAt',
+];
+
+const SUBMISSION_EVIDENCE_FIELDS: readonly (keyof OrderRecord)[] = [
+  'printJobId',
+  'printJobStatus',
+  'printSubmittedAt',
+  'printSubmissionAttemptedAt',
+  'printSubmissionProofVersion',
+  'printJobReconciliation',
+];
+
+const REFUND_EVIDENCE_FIELDS: readonly (keyof OrderRecord)[] = [
+  'refundedAt',
+  'stripeRefundId',
+  'refundReason',
+];
+
+const REFUND_CLAIM_FIELDS: readonly (keyof OrderRecord)[] = [
+  'refundClaimId',
+  'refundClaimAt',
+  'refundPaymentIntent',
+];
+
+const DISPOSITION_FIELDS: readonly (keyof OrderRecord)[] = [
+  'internalDisposition',
+  'internalDispositionAt',
+  'internalDispositionNote',
+];
+
+const CLAIM_FIELDS: readonly (keyof OrderRecord)[] = [
+  'fulfillmentKickoffId',
+  'fulfillmentKickoffAt',
+  'emailResendClaimId',
+  'emailResendClaimKind',
+  'emailResendClaimArtifact',
+  'emailResendClaimAt',
+];
+
+/** Cleared by every settled confirmation receipt, so any value is unresolved. */
+const CONFIRMATION_UNRESOLVED_FIELDS: readonly (keyof OrderRecord)[] = [
+  'confirmationEmailDispatchDeadlineAt',
+  'confirmationEmailHoldReason',
+];
+
+/** Evidence that is unexplained when the record has no confirmation state. */
+const CONFIRMATION_ATTEMPT_FIELDS: readonly (keyof OrderRecord)[] = [
+  'confirmationEmailAttemptId',
+  'confirmationEmailFirstDispatchIntentAt',
+  'confirmationEmailAttempts',
+  'confirmationEmailProviderMessageId',
+  'confirmationEmailAcceptedAt',
+  'confirmationEmailEnvelopeRef',
+];
+
+const CONFIRMATION_RECEIPT_TIMES: readonly (keyof OrderRecord)[] = [
+  'confirmationEmailFirstDispatchIntentAt',
+  'confirmationEmailSentAt',
+  'confirmationEmailAcceptedAt',
+];
+
+const CONFIRMATION_RECEIPT_IDS: readonly (keyof OrderRecord)[] = [
+  'confirmationEmailAttemptId',
+  'confirmationEmailProviderMessageId',
+];
+
+const REBUILDABLE_ORDER_STATUSES: ReadonlySet<unknown> = new Set(['order_received', 'preview_ready']);
+
+const REBUILDABLE_FULFILLMENT_STATUSES: ReadonlySet<unknown> = new Set([
+  'not_started',
+  'proof_ready',
+  'delivery_email_failed',
+  'failed_manual_review',
+]);
+
+const PAYMENT_CONFLICT_EVENTS: ReadonlySet<unknown> = new Set([
+  'payment_settlement_conflict',
+  'payment_terminal_state_recorded',
+  'print_upgrade_settlement_conflict',
+]);
+
+/** Only null/undefined is absent. Empty or malformed values count as evidence. */
+function isRecorded(value: unknown): boolean {
+  return value !== undefined && value !== null;
+}
+
+function refuseIfRecorded(
+  order: OrderRecord,
+  fields: readonly (keyof OrderRecord)[],
+  reason: RebuildRefusalReason,
+): RebuildRefusal | null {
+  const field = fields.find((name) => isRecorded(order[name]));
+  return field ? { ok: false, reason, detail: `evidence=${field}` } : null;
+}
+
+/** Any sign that a physical book was, or may have been, submitted or shipped. */
+function physicalPrintRefusal(order: OrderRecord): RebuildRefusal | null {
+  const recorded = refuseIfRecorded(order, SHIPPING_EVIDENCE_FIELDS, 'already_shipped')
+    ?? refuseIfRecorded(order, SUBMISSION_EVIDENCE_FIELDS, 'print_submission_unreconciled');
+  if (recorded) return recorded;
+  if (order.emailResendClaimKind === 'shipped') {
+    return { ok: false, reason: 'already_shipped', detail: 'evidence=emailResendClaimKind' };
+  }
+  // Optional latch that outlives the error text it was derived from. Only
+  // absent or exactly false is clear; null and other malformed values refuse.
+  const ambiguityObserved: unknown = (
+    order as OrderRecord & { printLegacyAmbiguityObserved?: unknown }
+  ).printLegacyAmbiguityObserved;
+  if (ambiguityObserved !== undefined && ambiguityObserved !== false) {
+    return { ok: false, reason: 'print_submission_unreconciled', detail: 'evidence=printLegacyAmbiguityObserved' };
+  }
+  const lastError: unknown = order.fulfillmentLastError;
+  if (isRecorded(lastError)
+    && (typeof lastError !== 'string' || lastError.includes('print_submission_ambiguous'))) {
+    return { ok: false, reason: 'print_submission_unreconciled', detail: 'evidence=fulfillmentLastError' };
+  }
+  if (!REBUILDABLE_ORDER_STATUSES.has(order.status)) {
+    return { ok: false, reason: 'print_submission_unreconciled', detail: 'evidence=status' };
+  }
+  return null;
+}
+
+function isTimestamp(value: unknown): boolean {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+/**
+ * Confirmation-email dispatch that is active, held, pending or unexplained.
+ *
+ * An accepted receipt keeps its attempt id as history, so that id alone does
+ * not mean a dispatch is active. ACCEPTED passes only with a complete receipt
+ * whose attempt history agrees. Every other recorded state refuses.
+ */
+function confirmationRefusal(order: OrderRecord): RebuildRefusal | null {
+  const refuse = (field: keyof OrderRecord): RebuildRefusal => ({
+    ok: false,
+    reason: 'fulfillment_claim_held',
+    detail: `evidence=${field}`,
+  });
+
+  const unresolved = refuseIfRecorded(order, CONFIRMATION_UNRESOLVED_FIELDS, 'fulfillment_claim_held');
+  if (unresolved) return unresolved;
+
+  if (!isRecorded(order.confirmationEmailState)) {
+    // Records older than the state model may carry only the sent receipt.
+    if (isRecorded(order.confirmationEmailSentAt) && !isTimestamp(order.confirmationEmailSentAt)) {
+      return refuse('confirmationEmailSentAt');
+    }
+    return refuseIfRecorded(order, CONFIRMATION_ATTEMPT_FIELDS, 'fulfillment_claim_held');
+  }
+  if (order.confirmationEmailState !== 'ACCEPTED') return refuse('confirmationEmailState');
+
+  const badTime = CONFIRMATION_RECEIPT_TIMES.find((field) => !isTimestamp(order[field]));
+  if (badTime) return refuse(badTime);
+  const badId = CONFIRMATION_RECEIPT_IDS.find((field) => typeof order[field] !== 'string' || order[field] === '');
+  if (badId) return refuse(badId);
+
+  const attempts: unknown = order.confirmationEmailAttempts;
+  const receiptMatches = Array.isArray(attempts) && attempts.some((attempt) =>
+    attempt?.attemptId === order.confirmationEmailAttemptId
+    && attempt.outcome === 'accepted'
+    && attempt.providerMessageId === order.confirmationEmailProviderMessageId);
+  return receiptMatches ? null : refuse('confirmationEmailAttempts');
+}
+
+/** Approval, refund, hold, claim and settlement evidence that forbids a rebuild. */
+function authorityRefusal(order: OrderRecord): RebuildRefusal | null {
+  if (hasApprovalEvidence(order) || isRecorded(order.proofApprovedAt) || isRecorded(order.printApprovedAt)) {
+    return { ok: false, reason: APPROVED_PROOF_IMMUTABLE };
+  }
+
+  const recorded = refuseIfRecorded(order, REFUND_EVIDENCE_FIELDS, 'order_refunded')
+    ?? refuseIfRecorded(order, REFUND_CLAIM_FIELDS, 'refund_in_progress')
+    ?? refuseIfRecorded(order, DISPOSITION_FIELDS, 'internal_disposition')
+    ?? refuseIfRecorded(order, CLAIM_FIELDS, 'fulfillment_claim_held')
+    ?? refuseIfRecorded(order, ['qaBlockedReason'], 'manual_hold');
+  if (recorded) return recorded;
+  if (isRecorded(order.stripeRefundedAmountCents) && order.stripeRefundedAmountCents !== 0) {
+    return { ok: false, reason: 'order_refunded', detail: 'evidence=stripeRefundedAmountCents' };
+  }
+  if (order.fulfillmentMode === 'manual_hold') {
+    return { ok: false, reason: 'manual_hold', detail: 'evidence=fulfillmentMode' };
+  }
+  if (isRecorded(order.manualInterventionRequired) && order.manualInterventionRequired !== false) {
+    return { ok: false, reason: 'manual_hold', detail: 'evidence=manualInterventionRequired' };
+  }
+  // An in-progress or unknown lifecycle state may still have an owner.
+  if (isRecorded(order.fulfillmentStatus) && !REBUILDABLE_FULFILLMENT_STATUSES.has(order.fulfillmentStatus)) {
+    return { ok: false, reason: 'fulfillment_claim_held', detail: 'evidence=fulfillmentStatus' };
+  }
+
+  const confirmation = confirmationRefusal(order);
+  if (confirmation) return confirmation;
+
+  const audit: unknown = order.auditEvents ?? [];
+  if (!Array.isArray(audit) || audit.some((event) => typeof event?.type !== 'string')) {
+    return { ok: false, reason: 'audit_evidence_malformed', detail: 'evidence=auditEvents' };
+  }
+  if (audit.some((event) => event.type === 'refund_issued')) {
+    return { ok: false, reason: 'order_refunded', detail: 'evidence=auditEvents' };
+  }
+  if (audit.some((event) => PAYMENT_CONFLICT_EVENTS.has(event.type))) {
+    return { ok: false, reason: 'payment_unsettled', detail: 'evidence=auditEvents' };
+  }
+
+  // Uses the real wall clock, never deps.now, which only stamps audit times.
+  const paidAtMs = typeof order.paidAt === 'string' ? Date.parse(order.paidAt) : Number.NaN;
+  const nowMs = Date.now();
+  if (!Number.isFinite(nowMs)) {
+    return { ok: false, reason: 'payment_unsettled', detail: 'evidence=wallClock' };
+  }
+  if (!Number.isFinite(paidAtMs) || paidAtMs > nowMs) {
+    return { ok: false, reason: 'payment_unsettled', detail: 'evidence=paidAt' };
+  }
+  // The amount is not compared with the retail price: discounts are valid.
+  if (!Number.isSafeInteger(order.settledAmountCents) || Number(order.settledAmountCents) <= 0) {
+    return { ok: false, reason: 'payment_unsettled', detail: 'evidence=settledAmountCents' };
+  }
+  return null;
+}
+
+/**
+ * Re-read the order right before an irreversible step. Refuses when it is gone,
+ * no longer eligible, or at any version other than the one the rebuild started
+ * from. Read failures propagate, so they also stop the rebuild.
+ */
+async function recheckRebuildBoundary(
+  orderId: string,
+  startingVersion: string,
+): Promise<RebuildRefusal | null> {
+  const current = await readOrderVersioned(orderId);
+  if (!current) return { ok: false, reason: 'order_not_found', detail: orderId };
+  const refusal = checkRebuildSafety(current.order);
+  if (refusal) return refusal;
+  if (current.version !== startingVersion) {
+    return { ok: false, reason: 'order_changed_during_rebuild' };
   }
   return null;
 }
@@ -211,7 +476,10 @@ export async function rebuildPrintOrder(
   if (!versioned) {
     return { ok: false, reason: 'order_not_found', detail: orderId };
   }
-  const { order, version: startingVersion } = versioned;
+  const startingVersion = versioned.version;
+  // Private snapshot: dependencies only ever receive copies of it, because the
+  // final commit is built from it.
+  const order: OrderRecord = structuredClone(versioned.order);
 
   const refusal = checkRebuildSafety(order);
   if (refusal) return refusal;
@@ -229,7 +497,9 @@ export async function rebuildPrintOrder(
   const _upload = deps.uploadArtifact ?? defaultUploadArtifact;
   const now = (deps.now ?? (() => new Date()))();
 
-  const { story: rawStory, meta: storyMeta } = await _generateStoryWithMeta(order);
+  const { story: rawStory, meta: storyMeta } = structuredClone(
+    await _generateStoryWithMeta(structuredClone(order)),
+  );
   // Guarantee valid recommended per-page metadata before seeding artifacts or
   // rendering, so the (modern) rebuild never fails closed on missing metadata.
   const story = withRecommendedPageMetadata(rawStory);
@@ -254,10 +524,10 @@ export async function rebuildPrintOrder(
   );
   const referenceImageUrl = getOrderPhotoUrl(order);
   const imageResults = requireCompleteImageResults(
-    await _generateImageResults(imagePrompts, {
+    structuredClone(await _generateImageResults([...imagePrompts], {
       referenceImageUrl,
       referenceImageRequired: orderRequiresReferenceImage(order),
-    }),
+    })),
     story.pages.length,
     'print_rebuild',
   );
@@ -314,14 +584,25 @@ export async function rebuildPrintOrder(
   // set now aborts the rebuild instead of shipping.
   assertStoryPageSet(newPageArtifacts, order.bookFormat, NEW_PROOF_LAYOUT_VERSION);
   const orderForBuild = { ...order, layoutVersion: NEW_PROOF_LAYOUT_VERSION };
-  const proofBuffer = await _buildPdf(story, orderForBuild, allUrls);
-  const interiorBuffer = await _buildPrintInteriorPdf(story, orderForBuild, allUrls);
+  const proofBuffer = Buffer.from(
+    await _buildPdf(structuredClone(story), structuredClone(orderForBuild), [...allUrls]),
+  );
+  const interiorBuffer = Buffer.from(
+    await _buildPrintInteriorPdf(structuredClone(story), structuredClone(orderForBuild), [...allUrls]),
+  );
+  // Hash before the uploader sees the buffer.
+  const interiorMd5 = md5Hex(interiorBuffer);
+  const proofSourceFingerprint = proofRenderSourceFingerprint({ story, order: orderForBuild, imageUrls: allUrls });
 
   const proofVersion = newProofVersion();
-  const proofUrl = await _upload(order.id, proofBuffer, proofArtifactPath(proofVersion));
+  const proofPath = proofArtifactPath(proofVersion);
+  const proofUploadRefusal = await recheckRebuildBoundary(orderId, startingVersion);
+  if (proofUploadRefusal) return proofUploadRefusal;
+  const proofUrl = await _upload(order.id, proofBuffer, proofPath);
+
+  const interiorUploadRefusal = await recheckRebuildBoundary(orderId, startingVersion);
+  if (interiorUploadRefusal) return interiorUploadRefusal;
   const interiorUrl = await _upload(order.id, interiorBuffer, `interiors/${proofVersion}.pdf`);
-  const proofSourceFingerprint = proofRenderSourceFingerprint({ story, order: orderForBuild, imageUrls: allUrls });
-  const interiorMd5 = md5Hex(interiorBuffer);
   const interiorPageCount = getPrintInteriorPageCount(story, order);
 
   const proofApprovalToken = crypto.randomBytes(24).toString('hex');
@@ -380,6 +661,8 @@ export async function rebuildPrintOrder(
     ],
     updatedAt: now.toISOString(),
   };
+  const commitRefusal = await recheckRebuildBoundary(orderId, startingVersion);
+  if (commitRefusal) return commitRefusal;
   const committed = await commitOrderConditional(updated, startingVersion);
   if (!committed.ok) {
     return { ok: false, reason: 'order_changed_during_rebuild' };
