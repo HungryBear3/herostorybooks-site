@@ -137,12 +137,13 @@ test('deriveOrderAttention: print order paid without shipping is blocked', () =>
   });
 });
 
-test('deriveOrderStage: delivered provider status wins over earlier shipped timestamp', () => {
+test('deriveOrderStage: delivered provider status bound to a known job wins over earlier shipped timestamp', () => {
   const o = order({
     bookFormat: 'classic',
     paymentStatus: 'paid',
     shippingAddress: { line1: '1 Test St', city: 'Chicago', state: 'IL', zip: '60601', country: 'US' },
     shippedAt: '2026-07-02T12:10:00.000Z',
+    printJobId: 'synthetic-print-job',
     printJobStatus: 'delivered',
   });
 
@@ -155,6 +156,7 @@ test('deriveOrderAttention: terminal print order without legacy shipping is not 
     paymentStatus: 'paid',
     shippingAddress: null,
     shippedAt: '2026-07-02T12:10:00.000Z',
+    printJobId: 'synthetic-print-job',
     printJobStatus: 'delivered',
   });
 

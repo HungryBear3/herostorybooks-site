@@ -1,5 +1,6 @@
 import type { OrderRecord } from './orders.ts';
 import { isPrintSubmissionAmbiguous } from './order-incident.ts';
+import { printProviderConcern, projectPhysicalPrint } from './physical-print-evidence.ts';
 import { fulfillmentClaimState, isApprovedRetryRefusedHold } from './approved-proof-policy.ts';
 
 function isPrintFormatForStage(bookFormat: string): boolean {
@@ -76,10 +77,15 @@ export function deriveOrderStage(order: OrderRecord): DerivedOrderStage {
   if (order.internalDisposition) return 'cancelled';
   if (order.paymentStatus !== 'paid') return 'payment_pending';
 
-  if (order.printJobStatus === 'delivered') return 'delivered';
-  if (order.shippedAt || order.printJobStatus === 'shipped') return 'shipped';
-  if (order.printJobStatus && !['created', 'queued', 'shipped', 'delivered'].includes(order.printJobStatus)) return 'in_print_production';
-  if (order.printJobId || order.printSubmittedAt) return 'print_submitted';
+  // A provider status advances the stage only when it belongs to a known job. A
+  // recorded shipment proves shipment, not delivery, and does not bind a status.
+  // `in_print_production` means the provider handed the job to its printer, not
+  // that printing is confirmed.
+  const physical = projectPhysicalPrint(order);
+  if (physical.jobKnown && physical.providerState === 'delivered') return 'delivered';
+  if (physical.shipmentRecorded || (physical.jobKnown && physical.providerState === 'shipped')) return 'shipped';
+  if (physical.jobKnown && physical.providerState === 'submitted_to_printer') return 'in_print_production';
+  if (physical.jobKnown || order.printSubmittedAt) return 'print_submitted';
   if (order.proofApprovedAt || order.printApprovedAt) return 'proof_approved';
   if (order.reviewStatus && CHANGES.has(order.reviewStatus)) return 'changes_requested';
   if (hasReleasedProofEmail(order)) return 'proof_sent';
@@ -112,6 +118,19 @@ export function deriveOrderAttention(order: OrderRecord, options: DeriveOrderSta
 
   if (order.refundedAt || order.paymentStatus === 'refunded' || order.internalDisposition) {
     return { severity: 'none', reason: 'none', queue: 'none', nextActionOwner: 'none' };
+  }
+
+  // A known job settles identity, not outcome: a rejected, canceled, errored or
+  // unrecognised job must not read as quiet progress.
+  const physical = projectPhysicalPrint(order);
+  if (physical.jobKnown && !physical.shipmentRecorded) {
+    const concern = printProviderConcern(physical.providerState);
+    if (concern === 'exception') {
+      return { severity: 'blocked', reason: 'print_job_exception', queue: 'print_ops', nextActionOwner: 'print_ops' };
+    }
+    if (concern === 'unsupported') {
+      return { severity: 'warn', reason: 'print_status_unsupported', queue: 'print_ops', nextActionOwner: 'print_ops' };
+    }
   }
 
   const stage = deriveOrderStage(order);

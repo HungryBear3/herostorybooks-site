@@ -6,6 +6,11 @@
 import type { OrderRecord, ReviewAuditEvent } from './orders.ts';
 import { isPrintFormat } from './orders.ts';
 import { isPrintSubmissionAmbiguous } from './order-incident.ts';
+import {
+  printProviderConcern,
+  projectPhysicalPrint,
+  type PhysicalPrintProjection,
+} from './physical-print-evidence.ts';
 
 export type DiagnosticSeverity = 'ok' | 'info' | 'warn' | 'fail';
 
@@ -114,6 +119,8 @@ export interface OrderDiagnostics {
     shippedAt: string | null;
     hasShippingAddress: boolean;
   };
+  /** Sanitized physical evidence, independent of payment state and format. */
+  physicalPrint: PhysicalPrintProjection;
   /** Top-level boolean shortcuts that summarize "what's wrong" at a glance. */
   flags: {
     isPaid: boolean;
@@ -136,6 +143,10 @@ export interface OrderDiagnostics {
 }
 
 export const PAID_ARTIFACT_STALE_AFTER_MS = 15 * 60 * 1000;
+
+/** Shared by the paid-order issue and the payment-independent check. */
+const PRINT_UNRECONCILED_LABEL = 'Print submission unreconciled — a physical job may exist';
+const PRINT_UNRECONCILED_DETAIL = 'The irreversible print submission was attempted and no provider job id came back. Do NOT retry: a retry can create a second physical book. Reconcile against the print provider, then record the outcome on the order.';
 
 /** The subset of issue kinds that really do mean "no customer artifact exists".
  *  `paid_print_submission_ambiguous` is deliberately excluded: those orders
@@ -190,8 +201,8 @@ export function classifyPaidOrderOpsIssue(
     return {
       kind: 'paid_print_submission_ambiguous',
       severity: 'fail',
-      label: 'Print submission unreconciled — a physical job may exist',
-      detail: 'The irreversible print submission was attempted and no provider job id came back. Do NOT retry: a retry can create a second physical book. Reconcile against the print provider, then record the outcome on the order.',
+      label: PRINT_UNRECONCILED_LABEL,
+      detail: PRINT_UNRECONCILED_DETAIL,
       minutesSinceUpdate,
     };
   }
@@ -352,6 +363,7 @@ export function buildOrderDiagnostics(order: OrderRecord): OrderDiagnostics {
       shippedAt: order.shippedAt ?? null,
       hasShippingAddress: Boolean(order.shippingAddress),
     },
+    physicalPrint: projectPhysicalPrint(order),
     flags: {
       isPaid,
       isFailed,
@@ -452,14 +464,22 @@ function buildChecks(order: OrderRecord, d: OrderDiagnostics): DiagnosticCheck[]
     }
   }
 
-  // Proof presence
-  if (d.paidOrderOpsIssue) {
+  // Physical submission risk follows the durable attempt, not payment state or
+  // book format, so a refund or dispute cannot remove this check.
+  if (d.physicalPrint.reconciliationRequired) {
     checks.push({
-      // The ambiguous-print issue is not an artifact-presence problem, so it
-      // gets its own check id rather than masquerading as one.
-      id: d.paidOrderOpsIssue.kind === 'paid_print_submission_ambiguous'
-        ? 'print-submission-ambiguous'
-        : 'paid-artifact',
+      id: 'print-submission-ambiguous',
+      label: PRINT_UNRECONCILED_LABEL,
+      severity: 'fail',
+      detail: PRINT_UNRECONCILED_DETAIL,
+    });
+  }
+
+  // Proof presence. The ambiguous-print issue is not an artifact problem and is
+  // already reported above.
+  if (d.paidOrderOpsIssue && d.paidOrderOpsIssue.kind !== 'paid_print_submission_ambiguous') {
+    checks.push({
+      id: 'paid-artifact',
       label: d.paidOrderOpsIssue.label,
       severity: d.paidOrderOpsIssue.severity,
       detail: d.paidOrderOpsIssue.detail,
@@ -489,11 +509,20 @@ function buildChecks(order: OrderRecord, d: OrderDiagnostics): DiagnosticCheck[]
     );
   }
 
-  // Print job + shipping (print only)
+  // Print job (any format, so evidence on a digital order stays visible)
+  if (d.physicalPrint.jobKnown) {
+    const concern = printProviderConcern(d.physicalPrint.providerState);
+    checks.push({
+      id: 'print-job',
+      label: `Print job ${d.print.printJobId}`,
+      severity: concern === 'exception' ? 'fail' : concern === 'unsupported' ? 'warn' : 'ok',
+      detail: `status=${d.physicalPrint.providerState}`,
+    });
+  }
+
+  // Missing job + shipping (print only)
   if (isPrint) {
-    if (d.print.printJobId) {
-      checks.push({ id: 'print-job', label: `Print job ${d.print.printJobId}`, severity: 'ok', detail: `status=${d.print.printJobStatus ?? '—'}` });
-    } else if (d.flags.approved) {
+    if (!d.physicalPrint.jobKnown && d.flags.approved) {
       checks.push({ id: 'print-job', label: 'Approved but no print job id', severity: 'warn', detail: 'submitToPrint may not have completed.' });
     }
     if (d.flags.shipped) {

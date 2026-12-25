@@ -1,3 +1,4 @@
+import { isPrintSubmissionAmbiguous } from '../src/lib/order-incident.ts';
 import { listOrders, type OrderRecord } from '../src/lib/orders.ts';
 import { deriveOrderAttention, deriveOrderStage, type DerivedOrderAttention, type DerivedOrderStage } from '../src/lib/order-stage.ts';
 
@@ -27,7 +28,9 @@ export interface PaidOrderExceptionsReport {
 }
 
 function makeException(order: OrderRecord, now: string): PaidOrderException | null {
-  if (order.paymentStatus !== 'paid' && !order.refundedAt) return null;
+  // An unresolved physical submission is reported whatever the payment state: a
+  // partial refund is neither `paid` nor stamped with `refundedAt`.
+  if (order.paymentStatus !== 'paid' && !order.refundedAt && !isPrintSubmissionAmbiguous(order)) return null;
   const attention = deriveOrderAttention(order, { now });
   if (attention.severity === 'none') return null;
   return {
