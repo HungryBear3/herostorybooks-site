@@ -23,7 +23,14 @@ import { printDeliveryContactRefusal } from './print-delivery-contact.ts';
 import { sendDigitalDeliveryEmail, sendProofReadyEmail, sendLifecycleEmail, sendOperatorFailureAlert } from './order-email.ts';
 import { proofRenderSourceFingerprint, proofStoryFromPageArtifacts } from './review-source-identity.ts';
 import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
-import { redispatchHold } from './order-incident.ts';
+import {
+  hasPrintAmbiguityError,
+  hasPrintAttemptRecord,
+  hasPrintJobIdentity,
+  hasPriorPrintEvidence,
+  printReleaseEvidenceHold,
+  redispatchHold,
+} from './order-incident.ts';
 
 // ── Per-page artifact selection (proof rebuild) ───────────────────────────────
 
@@ -1120,9 +1127,13 @@ function printReleaseRefusal(
   if (order.paymentStatus !== 'paid') return 'order_not_paid';
   if (order.refundedAt) return 'order_refunded';
   if (order.refundClaimId) return 'refund_in_progress';
-  if (order.printJobId || order.status === 'print_in_production' || order.status === 'shipped') {
+  if (hasPrintJobIdentity(order) || order.status === 'print_in_production' || order.status === 'shipped') {
     return 'print_already_submitted';
   }
+  // Any other sign of an earlier submission or refund claim. The current
+  // submitting_to_print claim is not evidence and is checked by status below.
+  const evidenceHold = printReleaseEvidenceHold(order);
+  if (evidenceHold) return evidenceHold;
   const fulfillmentStatus = order.fulfillmentStatus ?? 'not_started';
   if (!allowedFulfillmentStatuses.includes(fulfillmentStatus)) return 'proof_not_ready';
   if (order.reviewStatus !== 'approved') return 'whole_book_not_approved';
@@ -1803,7 +1814,7 @@ export async function approvePrintProof(
         if (
           order.fulfillmentStatus === 'submitting_to_print' ||
           order.fulfillmentStatus === 'complete' ||
-          order.printJobId
+          hasPrintJobIdentity(order)
         ) {
           return { abort: { claimed: false, ok: true } };
         }
@@ -1855,30 +1866,38 @@ export async function approvePrintProof(
     const message = expedited
       ? (/^shipping_hold:(dispatch_[a-z_]+|metadata_malformed|refund_or_terminal)$/.test(raw) ? raw : 'shipping_dispatch_requires_operator_review')
       : error instanceof Error ? error.message : String(error);
-    const current = await getOrder(orderId, expedited ? { logFailures: false } : {});
-    const ambiguous = Boolean(current?.printSubmissionAttemptedAt);
-    await withOrderTransaction(
+    // Decided from the record inside the transaction, again on every CAS retry:
+    // evidence that landed after the failure must not be relabelled as a
+    // submission that never happened.
+    const ambiguous = await withOrderTransaction<boolean>(
       orderId,
       (fresh) => {
+        const unreconciled = hasPriorPrintEvidence(fresh);
         if (fresh.printJobId || fresh.fulfillmentStatus !== 'submitting_to_print') {
-          return { abort: null };
+          return { abort: unreconciled };
+        }
+        // Evidence without a recorded attempt, or an ambiguity error already on
+        // the record, is kept exactly as its writer left it.
+        if (unreconciled && (!hasPrintAttemptRecord(fresh) || hasPrintAmbiguityError(fresh))) {
+          return { abort: true };
         }
         // Standard-lane detail is a fixed refusal code or a Lulu phase/HTTP class:
         // provider and transport text can echo the delivery contact.
-        const detail = expedited || /^(?:Refusing print: (?:not_print_order|order_not_paid|order_refunded|refund_in_progress|print_already_submitted|proof_not_ready|whole_book_not_approved|pages_not_accepted|incomplete_page_set|proof_unavailable|proof_stale|proof_ack_missing|proof_ack_stale|print_artifacts_missing|print_interior_stale|shipping_address_missing|shipping_contact_missing|order_not_found|submission_attempt_fence_failed)|print_job_binding_requires_reconciliation|Lulu (?:auth failed [1-5]\d\d|auth unavailable|API error [1-5]\d\d|print-job transport failed|print-job response unreadable|API success response missing print job id; outcome requires reconciliation))$/.test(message)
+        const detail = expedited || /^(?:Refusing print: (?:not_print_order|order_not_paid|order_refunded|refund_in_progress|print_already_submitted|print_submission_unreconciled|proof_not_ready|whole_book_not_approved|pages_not_accepted|incomplete_page_set|proof_unavailable|proof_stale|proof_ack_missing|proof_ack_stale|print_artifacts_missing|print_interior_stale|shipping_address_missing|shipping_contact_missing|order_not_found|submission_attempt_fence_failed)|print_job_binding_requires_reconciliation|Lulu (?:auth failed [1-5]\d\d|auth unavailable|API error [1-5]\d\d|print-job transport failed|print-job response unreadable|API success response missing print job id; outcome requires reconciliation))$/.test(message)
           ? message
           : 'print_error_detail_withheld';
         const next: OrderRecord = {
           ...fresh,
-          fulfillmentStatus: ambiguous ? 'submitting_to_print' : 'failed_manual_review',
-          fulfillmentLastError: ambiguous
+          fulfillmentStatus: unreconciled ? 'submitting_to_print' : 'failed_manual_review',
+          fulfillmentLastError: unreconciled
             ? `print_submission_ambiguous: ${detail.slice(0, 500)}`
             : `print_submission_failed_before_attempt: ${detail.slice(0, 500)}`,
           updatedAt: new Date().toISOString(),
         };
-        return { commit: next, result: next };
+        return { commit: next, result: unreconciled };
       },
-      { notFound: () => null },
+      // A record that disappeared cannot prove that nothing was submitted.
+      { notFound: () => true },
     );
     return { ok: false, error: ambiguous ? 'print_submission_ambiguous' : 'print_submission_failed' };
   }

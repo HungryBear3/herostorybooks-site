@@ -236,24 +236,38 @@ const PHYSICAL_EVIDENCE_FIELDS = [
 ] as const;
 
 /**
- * Why automatic work must not be dispatched again, or null when nothing on the
- * record suggests a physical job or an open refund.
+ * Whether the record carries any sign of an earlier print submission.
  *
  * Presence alone decides. Empty, malformed, unsupported and unbound values all
- * hold, and no provider status, including a rejection or cancellation, is ever
- * read as permission to retry. This is not a print-release gate: the first print
- * submission and the recording of its outcome have their own checks.
+ * count, and no provider status, including a rejection or cancellation, is ever
+ * read as permission to submit. `submitting_to_print` is deliberately not
+ * evidence: it is the claim a first submission must hold.
+ */
+export function hasPriorPrintEvidence(order: Partial<OrderRecord>): boolean {
+  return PHYSICAL_EVIDENCE_FIELDS.some((field) => isRecorded(order[field]))
+    || hasLegacyPrintAmbiguity(order)
+    || order.status === 'print_in_production'
+    || order.status === 'shipped';
+}
+
+/**
+ * Why a print must not be released, from recorded evidence only. An authorized
+ * claim with no other evidence is not held.
+ */
+export function printReleaseEvidenceHold(order: Partial<OrderRecord>): RedispatchHold | null {
+  if (REFUND_CLAIM_FIELDS.some((field) => isRecorded(order[field]))) return 'refund_in_progress';
+  return hasPriorPrintEvidence(order) ? 'print_submission_unreconciled' : null;
+}
+
+/**
+ * Why automatic work must not be dispatched again, or null when nothing on the
+ * record suggests a physical job or an open refund. The same evidence as the
+ * print-release hold, plus the claim state itself: automatic work never owns a
+ * print claim, so to it a standing claim is always a hold.
  */
 export function redispatchHold(order: Partial<OrderRecord>): RedispatchHold | null {
-  if (REFUND_CLAIM_FIELDS.some((field) => isRecorded(order[field]))) return 'refund_in_progress';
-  if (
-    PHYSICAL_EVIDENCE_FIELDS.some((field) => isRecorded(order[field]))
-    || hasLegacyPrintAmbiguity(order)
-    || order.fulfillmentStatus === 'submitting_to_print'
-    || order.status === 'print_in_production'
-    || order.status === 'shipped'
-  ) return 'print_submission_unreconciled';
-  return null;
+  return printReleaseEvidenceHold(order)
+    ?? (order.fulfillmentStatus === 'submitting_to_print' ? 'print_submission_unreconciled' : null);
 }
 
 /**
