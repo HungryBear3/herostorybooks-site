@@ -14,6 +14,16 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { withoutApprovalLayer } from './helpers/approval-fence-inverse.ts';
+import {
+  invertPhysicalPrintHunk,
+  PHYSICAL_PRINT_PATHS,
+  PHYSICAL_PRINT_PINS,
+  PHYSICAL_PRINT_RULES,
+  physicalPrintLocator,
+  replayPhysicalPrintLayer,
+  withoutPhysicalPrintLayer,
+  type PhysicalPrintRule,
+} from './helpers/physical-print-source-inverse.ts';
 import { HISTORICAL_ORDERS_BRIDGE_SPANS_V2, type HistoricalOrdersBridgeHunk } from './support/initial-shipping-historical-orders-bridge.ts';
 import {
   invertPrintFenceHunk,
@@ -38,7 +48,9 @@ const BASE_SHA = '6aef22c36e9f9b897ce7d7fae51660af46e45c8a';
  * guard and mutation therefore still runs on its own original input.
  */
 function src(path: string): string {
-  const source = withoutApprovalLayer(path, readFileSync(path, 'utf8'));
+  // Outermost layer first: the physical-print delta, pinned on both sides.
+  const beforePhysicalPrint = withoutPhysicalPrintLayer(path, readFileSync(path, 'utf8'));
+  const source = withoutApprovalLayer(path, beforePhysicalPrint);
   return isPrintFencePath(path) ? withoutPrintFenceLayer(path, source) : source;
 }
 
@@ -750,9 +762,165 @@ const FREEZE_NORMALIZERS: Readonly<Record<string, (source: string) => string>> =
   'src/lib/fulfillment.ts': withoutInitialShippingFulfillment,
 };
 
+/** Repeated here on purpose: neither this file nor the helper can move a pin alone. */
+const PHYSICAL_PRINT_EXPECTED_PINS = {
+  'src/lib/orders.ts': {
+    acceptedSha256: '9989513d4783c72c7fb8e5d6493045c4839388bc16f683c60694a99c651e03ba',
+    priorSha256: '34933af1b11ec4f540115e28848db8b0449a4dc754e50232de3c7a8c82334af8',
+  },
+  'src/lib/fulfillment.ts': {
+    acceptedSha256: '885972812be5e0018508098b06ebcc841626dafe329a9c1e6915423261aee1d3',
+    priorSha256: 'ec160ce13d85d98137151c4c44422d3c2e8e8fdde741cc43cb58dc076f05d7c4',
+  },
+  'src/lib/order-incident.ts': {
+    acceptedSha256: '28b7c437753010f43876d371f277156a16a4f0bd7e67f14b6bffdc7fc6c10ba4',
+    priorSha256: '045bfadd7bcce15f5df5cccdfa334600b3369e43da4ae71e1a97ee1089edc471',
+  },
+} as const;
+
+/** The same rule, located by text that carries an extra unapproved comment. */
+function driftedPhysicalRule(rule: PhysicalPrintRule): PhysicalPrintRule {
+  const drift = (text: string) => text.slice(0, -1) + ' // coordinated drift\n';
+  return rule.anchor
+    ? { ...rule, anchor: { ...rule.anchor, before: drift(rule.anchor.before) } }
+    : { ...rule, candidate: drift(rule.candidate) };
+}
+
+function rejectsPhysical(run: () => unknown, guard: string, label: string): void {
+  assert.throws(run, { code: 'ERR_ASSERTION', message: new RegExp(guard) }, `${label}: must be rejected by "${guard}"`);
+}
+
+for (const path of PHYSICAL_PRINT_PATHS) {
+  const rules = PHYSICAL_PRINT_RULES[path];
+  const pins = PHYSICAL_PRINT_EXPECTED_PINS[path];
+
+  test(`physical print layer ${path}: fixed identities, exact inverse and forward round trip`, () => {
+    const current = readFileSync(path, 'utf8');
+    assert.deepEqual(PHYSICAL_PRINT_PINS[path], pins, 'helper pins equal the pins fixed in this file');
+    assert.ok(Object.isFrozen(PHYSICAL_PRINT_PINS) && Object.isFrozen(PHYSICAL_PRINT_PINS[path]), 'pins are immutable');
+    assert.equal(sha256(current), pins.acceptedSha256, 'complete approved bytes');
+
+    const prior = withoutPhysicalPrintLayer(path, current);
+    assert.equal(sha256(prior), pins.priorSha256, 'complete prior bytes');
+    assert.notEqual(prior, current, 'inverse must actually transform bytes');
+
+    const replayed = replayPhysicalPrintLayer(path, prior);
+    assert.equal(replayed, current, 'forward replay restores the approved bytes');
+    assert.equal(sha256(replayed), pins.acceptedSha256);
+    assert.equal(withoutPhysicalPrintLayer(path, replayed), prior, 'round trip is stable');
+
+    rejectsPhysical(() => replayPhysicalPrintLayer(path, current), 'replay prior whole bytes', 'replay onto approved bytes');
+    rejectsPhysical(() => replayPhysicalPrintLayer(path, prior + '// unrelated edit\n'), 'replay prior whole bytes', 'replay onto edited bytes');
+  });
+
+  test(`physical print layer ${path}: every hunk guard rejects missing, duplicate, altered and relocated text`, () => {
+    const current = readFileSync(path, 'utf8');
+    for (const rule of rules) {
+      const locator = physicalPrintLocator(rule);
+      const swap = (text: string) => current.replace(locator, () => text);
+      const inverted = invertPhysicalPrintHunk(current, rule);
+      assert.notEqual(inverted, current, `${rule.id}: positive hunk inverse first`);
+      const occurrence = `physical print ${rule.id}: exact occurrence`;
+      const position = `physical print ${rule.id}: exact position`;
+      const cases: Array<[string, string, string]> = [
+        ['missing', swap(''), occurrence],
+        ['duplicate', swap(locator + locator), occurrence],
+        ['altered', swap('!' + locator.slice(1)), occurrence],
+        ['already reverted', inverted, occurrence],
+        ['shifted by one line', '// shifted\n' + current, position],
+        ['relocated to the end', swap('') + locator, position],
+      ];
+      for (const [label, mutant, guard] of cases) {
+        assert.notEqual(mutant, current, `${rule.id} ${label}: mutation must actually change bytes`);
+        // Direct entry: the whole-file pin cannot stand in for the inner guard.
+        rejectsPhysical(() => invertPhysicalPrintHunk(mutant, rule), guard, `${rule.id} ${label}`);
+        rejectsPhysical(() => withoutPhysicalPrintLayer(path, mutant), 'physical print accepted whole bytes', `${rule.id} ${label} (whole)`);
+      }
+      const moved = { ...rule, line: rule.line + 1 };
+      rejectsPhysical(() => invertPhysicalPrintHunk(current, moved), position, `${rule.id} rule line moved`);
+      rejectsPhysical(() => invertPhysicalPrintHunk(current, driftedPhysicalRule(rule)), occurrence, `${rule.id} rule text altered`);
+    }
+  });
+
+  test(`physical print layer ${path}: altered tables and coordinated source changes lose to the fixed pins`, () => {
+    const current = readFileSync(path, 'utf8');
+    const prior = withoutPhysicalPrintLayer(path, current);
+    for (const [index, rule] of rules.entries()) {
+      const withRule = (next: PhysicalPrintRule) => rules.map((entry, i) => (i === index ? next : entry));
+      const drifted = driftedPhysicalRule(rule);
+      const driftedSource = current.replace(physicalPrintLocator(rule), () => physicalPrintLocator(drifted));
+      assert.notEqual(driftedSource, current, `${rule.id}: drift applied`);
+      // The inner guard is satisfied by the matching pair; only the fixed pin refuses.
+      assert.doesNotThrow(() => invertPhysicalPrintHunk(driftedSource, drifted), `${rule.id}: coordinated pair is self-consistent`);
+      rejectsPhysical(() => withoutPhysicalPrintLayer(path, driftedSource, withRule(drifted)),
+        'physical print accepted whole bytes', `${rule.id} coordinated source and table`);
+
+      rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, withRule(drifted)),
+        `physical print ${rule.id}: exact occurrence`, `${rule.id} table text altered`);
+      rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, withRule({ ...rule, line: rule.line + 1 })),
+        `physical print ${rule.id}: exact position`, `${rule.id} table line altered`);
+      rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, [...rules, rule]),
+        `physical print ${rule.id}: exact occurrence`, `${rule.id} repeated`);
+      rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, rules.filter((_, i) => i !== index)),
+        'physical print prior whole bytes', `${rule.id} omitted`);
+      rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, withRule({ ...rule, prior: rule.prior + '!' })),
+        'physical print prior whole bytes', `${rule.id} prior output altered`);
+      if (rule.prior !== '') {
+        rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, withRule({ ...rule, prior: '' })),
+          'physical print prior whole bytes', `${rule.id} prior output omitted`);
+      }
+      rejectsPhysical(() => replayPhysicalPrintLayer(path, prior, withRule({ ...rule, candidate: rule.candidate + '!' })),
+        'replay accepted whole bytes', `${rule.id} forward output altered`);
+      rejectsPhysical(() => replayPhysicalPrintLayer(path, prior, withRule({ ...rule, priorLine: rule.priorLine + 1 })),
+        rule.prior === '' ? 'replay accepted whole bytes' : `physical print ${rule.id}: exact prior position`,
+        `${rule.id} forward line altered`);
+    }
+    rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, [...rules].reverse()), 'exact position', 'table reversed');
+    rejectsPhysical(() => withoutPhysicalPrintLayer(path, current, []), 'physical print prior whole bytes', 'table emptied');
+  });
+
+  test(`physical print layer ${path}: rejects every unrelated current-byte change`, () => {
+    const current = readFileSync(path, 'utf8');
+    const prior = withoutPhysicalPrintLayer(path, current);
+    const cases: Array<[string, string]> = [
+      ['appended line', current + '// unrelated edit\n'],
+      ['prepended line', '// unrelated edit\n' + current],
+      ['trailing newline removed', current.slice(0, -1)],
+      ['first byte changed', '!' + current.slice(1)],
+      ['line endings changed', current.replaceAll('\n', '\r\n')],
+      ['whole layer absent', prior],
+    ];
+    for (const [label, mutant] of cases) {
+      assert.notEqual(mutant, current, `${label}: mutation must actually change bytes`);
+      rejectsPhysical(() => withoutPhysicalPrintLayer(path, mutant), 'physical print accepted whole bytes', label);
+    }
+  });
+}
+
+test('physical print layer passes non-target paths through and restores the incident base bytes', () => {
+  assert.deepEqual([...PHYSICAL_PRINT_PATHS], ['src/lib/orders.ts', 'src/lib/fulfillment.ts', 'src/lib/order-incident.ts']);
+  for (const path of [
+    'src/lib/stranded-order-detector.ts',
+    'src/lib/stranded-order-detector-runtime.ts',
+    'vercel.json',
+    LIST_PAGE,
+    DETAIL_PAGE,
+  ]) {
+    const text = readFileSync(path, 'utf8');
+    assert.equal(withoutPhysicalPrintLayer(path, text), text, `${path}: unchanged`);
+    // Not normalized either: an edit there still reaches its own historical proof.
+    assert.equal(withoutPhysicalPrintLayer(path, text + '// edit\n'), text + '// edit\n', `${path}: edits stay visible`);
+  }
+  const incident = 'src/lib/order-incident.ts';
+  const committed = execFileSync('git', ['show', `${BASE_SHA}:${incident}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  assert.equal(withoutPhysicalPrintLayer(incident, readFileSync(incident, 'utf8')), committed);
+});
+
 for (const path of PRINT_FENCE_PATHS) {
   test(`print fence layer ${path}: full identity and exact inverse, rejecting every unapproved change`, () => {
-    const raw = readFileSync(path, 'utf8');
+    // Pre-physical bytes, so the approval mutations below reach the approval
+    // guard itself instead of stopping at the newer outer layer.
+    const raw = withoutPhysicalPrintLayer(path, readFileSync(path, 'utf8'));
     const current = withoutApprovalLayer(path, raw);
     assert.throws(() => withoutApprovalLayer(path, raw + '// altered'), /approval layer full identity/);
     assert.throws(() => withoutApprovalLayer(path, raw.replace('hasApprovalEvidence', 'hasChangedEvidence')), /approval layer full identity/);
