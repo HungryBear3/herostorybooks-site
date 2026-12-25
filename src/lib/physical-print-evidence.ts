@@ -66,7 +66,8 @@ export function printProviderConcern(state: PrintProviderState): 'exception' | '
 
 export interface PhysicalPrintProjection {
   submission: 'none' | 'unresolved' | 'job_known' | 'shipment_recorded';
-  /** The durable pre-POST fence exists. False for legacy error-only evidence. */
+  /** The durable pre-POST fence exists. False when only a legacy ambiguity error
+   *  or its latched boolean is known. */
   attemptRecorded: boolean;
   jobKnown: boolean;
   shipmentRecorded: boolean;

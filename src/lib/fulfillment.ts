@@ -23,6 +23,7 @@ import { printDeliveryContactRefusal } from './print-delivery-contact.ts';
 import { sendDigitalDeliveryEmail, sendProofReadyEmail, sendLifecycleEmail, sendOperatorFailureAlert } from './order-email.ts';
 import { proofRenderSourceFingerprint, proofStoryFromPageArtifacts } from './review-source-identity.ts';
 import { APPROVED_PROOF_IMMUTABLE, hasApprovalEvidence } from './approved-proof-policy.ts';
+import { redispatchHold } from './order-incident.ts';
 
 // ── Per-page artifact selection (proof rebuild) ───────────────────────────────
 
@@ -355,14 +356,8 @@ export function proofPublishPrintFenceRefusal(
     'printSubmissionAttemptedAt' | 'printJobId' | 'fulfillmentStatus' | 'status' | 'refundClaimId'
   >,
 ): 'print_submission_in_progress' | null {
-  return order.printSubmissionAttemptedAt
-    || order.printJobId
-    || order.fulfillmentStatus === 'submitting_to_print'
-    || order.status === 'print_in_production'
-    || order.status === 'shipped'
-    || order.refundClaimId
-    ? 'print_submission_in_progress'
-    : null;
+  // The shared predicate also reads the wider physical evidence on the record.
+  return redispatchHold(order) ? 'print_submission_in_progress' : null;
 }
 
 type ProofPublishOutcome = 'published' | 'source_changed' | 'print_submission_in_progress';
@@ -654,7 +649,8 @@ async function runWithRetry(
           await releaseApprovedFulfillmentClaim(orderId, claimId);
           return APPROVED_PROOF_IMMUTABLE;
         }
-        if (stillPaid && current) {
+        // A null cleanup means a hold or another owner kept the record as it was.
+        if (cleanup && stillPaid && current) {
           sendOperatorFailureAlert(current, errMsg).catch(e =>
             console.error(`[fulfillment] operator alert failed for ${orderId}:`, e),
           );
@@ -675,6 +671,8 @@ async function runWithRetry(
           await releaseApprovedFulfillmentClaim(orderId, claimId);
           return APPROVED_PROOF_IMMUTABLE;
         }
+        // A hold or another owner kept the record: nothing moved, so no alert.
+        if (!exhausted) return;
         console.error(`[fulfillment] orderId=${orderId} moved to failed_manual_review after ${attempt} attempts`);
         const failedOrder = await getOrder(orderId);
         if (failedOrder) {
@@ -696,6 +694,18 @@ async function runWithRetry(
       }
       if (!between) throw new Error('fulfillment_claim_lost_or_policy_blocked');
       await _sleep(backoffMs(attempt));
+
+      // The record may have changed during the backoff. Re-prove the claim and
+      // every hold in a CAS before spending another generation attempt.
+      const resumed = await claimedFulfillmentTransition(orderId, claimId, {});
+      if (resumed === APPROVED_PROOF_IMMUTABLE) {
+        await releaseApprovedFulfillmentClaim(orderId, claimId);
+        return APPROVED_PROOF_IMMUTABLE;
+      }
+      if (!resumed) {
+        console.warn(`[fulfillment] orderId=${orderId} held or reclaimed during backoff; stopping without another attempt`);
+        return;
+      }
     }
   }
 }

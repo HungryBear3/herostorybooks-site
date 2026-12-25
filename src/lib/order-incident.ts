@@ -173,7 +173,8 @@ export function isPrintSubmissionAmbiguous(order: OrderRecord): boolean {
   // The durable pre-POST fence was crossed and no job was recorded: the first
   // provider response may simply have been lost. Legacy records may carry only
   // the explicit error.
-  return hasPrintAttemptRecord(order) || hasPrintAmbiguityError(order);
+  // A terminal payment write replaces that error and latches a boolean instead.
+  return hasPrintAttemptRecord(order) || hasLegacyPrintAmbiguity(order);
 }
 
 /**
@@ -197,9 +198,62 @@ export function hasPrintAttemptRecord(order: OrderRecord): boolean {
   return Boolean(order.printSubmissionAttemptedAt);
 }
 
-function hasPrintAmbiguityError(order: OrderRecord): boolean {
+/** The explicit legacy ambiguity error, while it is still on the record. */
+export function hasPrintAmbiguityError(order: Partial<OrderRecord>): boolean {
   const error: unknown = order.fulfillmentLastError;
   return typeof error === 'string' && error.startsWith(PRINT_AMBIGUOUS_ERROR_PREFIX);
+}
+
+/** Null and undefined mean "never recorded". Every other value is evidence. */
+function isRecorded(value: unknown): boolean {
+  return value !== null && value !== undefined;
+}
+
+/**
+ * Ambiguity known without a recorded attempt: the explicit error, or the latch
+ * left when that error was replaced. A malformed latch counts as set.
+ */
+function hasLegacyPrintAmbiguity(order: Partial<OrderRecord>): boolean {
+  const latch: unknown = order.printLegacyAmbiguityObserved;
+  return hasPrintAmbiguityError(order) || (isRecorded(latch) && latch !== false);
+}
+
+export type RedispatchHold = 'refund_in_progress' | 'print_submission_unreconciled';
+
+const REFUND_CLAIM_FIELDS = ['refundClaimId', 'refundClaimAt', 'refundPaymentIntent'] as const;
+
+const PHYSICAL_EVIDENCE_FIELDS = [
+  'printSubmissionAttemptedAt',
+  'printSubmissionProofVersion',
+  'printSubmittedAt',
+  'printJobId',
+  'printJobStatus',
+  'printJobReconciliation',
+  'trackingNumber',
+  'trackingUrl',
+  'shippedAt',
+  'shippedEmailSentAt',
+] as const;
+
+/**
+ * Why automatic work must not be dispatched again, or null when nothing on the
+ * record suggests a physical job or an open refund.
+ *
+ * Presence alone decides. Empty, malformed, unsupported and unbound values all
+ * hold, and no provider status, including a rejection or cancellation, is ever
+ * read as permission to retry. This is not a print-release gate: the first print
+ * submission and the recording of its outcome have their own checks.
+ */
+export function redispatchHold(order: Partial<OrderRecord>): RedispatchHold | null {
+  if (REFUND_CLAIM_FIELDS.some((field) => isRecorded(order[field]))) return 'refund_in_progress';
+  if (
+    PHYSICAL_EVIDENCE_FIELDS.some((field) => isRecorded(order[field]))
+    || hasLegacyPrintAmbiguity(order)
+    || order.fulfillmentStatus === 'submitting_to_print'
+    || order.status === 'print_in_production'
+    || order.status === 'shipped'
+  ) return 'print_submission_unreconciled';
+  return null;
 }
 
 /**
@@ -412,7 +466,7 @@ export function classifyOrderIncident(order: OrderRecord, ctx: ClassifyContext):
       ageMs: Number.isFinite(entryMs) ? Math.max(0, nowMs - entryMs) : null,
       thresholdMs: 0,
       retryable: false,
-      detailCode: hasPrintAmbiguityError(order) ? 'print_submission_ambiguous' : 'pre_post_fence_unreconciled',
+      detailCode: hasLegacyPrintAmbiguity(order) ? 'print_submission_ambiguous' : 'pre_post_fence_unreconciled',
       stateEntryAt: entryIso,
     });
   }

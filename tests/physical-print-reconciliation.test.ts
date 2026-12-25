@@ -383,12 +383,25 @@ test('a legacy ambiguity error is visible without a timestamp and offers no retr
     assert.equal((row.physicalPrint as Row).submission, 'unresolved');
     assert.equal((row.physicalPrint as Row).attemptRecorded, false, 'no attempt history may be invented');
 
-    // The financial writer replaces the only evidence. That loss is reported
-    // honestly rather than reconstructed.
+    // The financial writer replaces the error text but must latch what it proved.
     assert.equal((await reverse(before, 'full'))?.outcome, 'converged');
     const after = await reload(dir, id);
-    assert.equal(isPrintSubmissionAmbiguous(after), false);
-    assert.equal(physicalOf(after), undefined);
+    assert.equal(after.paymentStatus, 'refunded');
+    assert.equal(after.stripeRefundedAmountCents, 3900);
+    assert.equal(after.fulfillmentLastError, `stripe_charge_refunded: synthetic_object_${id}`);
+    assert.equal((after as unknown as Row).printLegacyAmbiguityObserved, true);
+    assert.equal(JSON.stringify(after).includes('synthetic timeout'), false, 'raw error text is not preserved');
+    assert.equal(after.printSubmissionAttemptedAt, null, 'no attempt time may be invented');
+    assert.equal(after.printSubmissionProofVersion, null, 'no proof version may be invented');
+    assertUnresolved(after, 'legacy error after reversal');
+    assertNoMissingArtifactClaim(after, 'legacy error after reversal');
+    assertExceptionsReport(after, true, 'legacy error after reversal');
+    assert.equal(incidentOf(after)?.dedupKey, incidentOf(before)?.dedupKey, 'incident identity must not churn');
+    assert.deepEqual(physicalOf(after), physicalOf(before));
+    assert.equal(physicalOf(after)?.attemptRecorded, false);
+    assert.equal((await listRows('?opsIssue=physical_reconciliation')).length, 1);
+    assert.equal((await reverse(after, 'full'))?.outcome, 'already_terminal');
+    assert.deepEqual(await reload(dir, id), after, 'a replayed event must not change the record');
   });
 });
 

@@ -40,6 +40,7 @@ import { validateOrderPhotoFile } from './photo-file-validation.ts';
 import { PRINT_TIMING_AFTER_APPROVAL, PROOF_TURNAROUND_PHRASE } from './proof-turnaround.ts';
 import { classifyStoryAttachment } from './story-attachment.ts';
 import { hasApprovalEvidence } from './approved-proof-policy.ts';
+import { hasPrintAmbiguityError, redispatchHold } from './order-incident.ts';
 import { STORY_MEDIA_MAX_BYTES } from './story-media-size.ts';
 import {
   classifyOrderMediaLane,
@@ -769,6 +770,10 @@ export interface OrderRecord extends OrderInput {
    * provider is reconciled because the first response may have been lost. */
   printSubmissionAttemptedAt?: string | null;
   printSubmissionProofVersion?: string | null;
+  /** Latched when a terminal payment write replaces an explicit print-ambiguity
+   *  error that may be the only physical evidence. Says only that ambiguity was
+   *  observed: never an attempt time, proof version or provider detail. */
+  printLegacyAmbiguityObserved?: boolean | null;
   /** Internal only, written once. See PrintJobReconciliationEvidence. */
   printJobReconciliation?: PrintJobReconciliationEvidence | null;
   trackingNumber?: string | null;
@@ -2884,20 +2889,18 @@ export async function prepareOrderForAdminFulfillmentRetry(
       // Intrinsic and callback-independent: an order carrying approval evidence
       // is never reset for automatic regeneration by this exported writer.
       if (hasApprovalEvidence(current)) return { abort: null };
-      if (!eligible || !eligible(current)) return { abort: null };
+      // Likewise intrinsic: refund claims and any physical print evidence hold.
+      if (redispatchHold(current)) return { abort: null };
       if (current.paymentStatus !== 'paid' || current.refundedAt || current.stripeRefundId) {
         return { abort: null };
       }
       if (current.internalDisposition != null) return { abort: null };
       const status = current.fulfillmentStatus ?? 'not_started';
       if (!['not_started', 'failed_manual_review'].includes(status)) return { abort: null };
-      if (
-        current.fulfillmentKickoffId
-        || current.printSubmissionAttemptedAt
-        || current.printJobId
-        || current.status === 'print_in_production'
-        || current.status === 'shipped'
-      ) return { abort: null };
+      if (current.fulfillmentKickoffId) return { abort: null };
+      // Caller policy runs last, on every CAS attempt, and can only refuse. It
+      // gets a deep copy so nothing it mutates can reach the committed record.
+      if (!eligible || eligible(structuredClone(current)) !== true) return { abort: null };
       const updated: OrderRecord = {
         ...current,
         fulfillmentMode: 'auto',
@@ -4857,6 +4860,7 @@ export async function recordStripeTerminalPaymentState(
         const updated: OrderRecord = {
           ...current,
           paymentStatus: 'failed',
+          ...(hasPrintAmbiguityError(current) ? { printLegacyAmbiguityObserved: true } : {}),
           fulfillmentLastError: 'stripe_async_payment_failed',
           auditEvents: [...(current.auditEvents ?? []), auditEvent],
           updatedAt: now,
@@ -4889,6 +4893,8 @@ export async function recordStripeTerminalPaymentState(
         refundClaimAt: null,
         refundPaymentIntent: null,
         fulfillmentStatus: 'failed_manual_review',
+        // Latch what the replaced error proved; the error text is not copied.
+        ...(hasPrintAmbiguityError(current) ? { printLegacyAmbiguityObserved: true } : {}),
         fulfillmentLastError: `${reason}: ${input.providerObjectId}`,
         auditEvents: [...(current.auditEvents ?? []), auditEvent],
         updatedAt: now,

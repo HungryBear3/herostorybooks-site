@@ -47,7 +47,6 @@ import {
   type ConfirmationEmailOperatorView,
 } from './confirmation-envelope-ref.ts';
 import { isAutomaticRetryAvailable } from './approved-proof-policy.ts';
-import { isPrintSubmissionAmbiguous } from './order-incident.ts';
 import { projectPhysicalPrint, type PhysicalPrintProjection } from './physical-print-evidence.ts';
 
 /**
@@ -335,8 +334,7 @@ function projectPhysicalPrintEvidence(order: OrderRecord): AdminOrderPhysicalPri
 export function toAdminOrderListItem(order: OrderRecord): AdminOrderListItem {
   const projected: AdminOrderListItem = {
     id: order.id,
-    // The shared policy does not see a legacy ambiguity error with no timestamp.
-    automaticRetryAvailable: isAutomaticRetryAvailable(order) && !isPrintSubmissionAmbiguous(order),
+    automaticRetryAvailable: isAutomaticRetryAvailable(order),
     childName: order.childName,
     email: order.email,
     createdAt: order.createdAt,
