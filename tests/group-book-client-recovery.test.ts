@@ -31,7 +31,7 @@ function portalContext() {
   const state = { phase: 'form', checking: false, error: null as string | null, files: [1] as unknown[] };
   const ctx = {
     invite: 'SyntheticFamilyAlphaToken000000001', checking: false,
-    parentName: 'Synthetic', parentEmail: 'synthetic@example.invalid', childFirstName: 'Synthetic',
+    parentName: 'Synthetic', parentEmail: 'synthetic@example.invalid', childFirstName: 'Synthetic', nameConfirmed: true,
     ageRange: '5-6', characterNotes: '', guardian: true, sharedBook: true, schoolDisclaimer: true,
     phase: 'form', policy: { version: 'synthetic-v1', digest: 'a'.repeat(64) }, setPolicy: () => {},
     unresolvedSave: false, setUnresolvedSave: (v: boolean) => { (state as Record<string, unknown>).unresolvedSave = v; },
@@ -188,4 +188,16 @@ test('browser preparer always re-encodes and never falls back to the original fi
   assert.doesNotMatch(prepare, /return file|resolve\(blob \?\? file\)/);
   assert.match(prepare, /MAX_PREPARED_PHOTO_BYTES/);
   assert.match(prepare, /throw new Error\('prepared_photo_too_large'\)/);
+});
+
+test('submission requires a confirmed nonblank book name before upload', async () => {
+  for (const values of [{ nameConfirmed: false }, { childFirstName: '   ' }]) {
+    const { state, ctx } = portalContext();
+    let calls = 0;
+    Object.assign(ctx, values, { fetch: async () => { calls += 1; } });
+    await callback(PORTAL, 'submit', ctx)(event);
+    assert.equal(calls, 0);
+    assert.equal(state.phase, 'form');
+    assert.equal(state.error, null);
+  }
 });

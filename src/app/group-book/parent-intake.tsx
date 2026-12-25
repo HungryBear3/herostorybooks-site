@@ -90,6 +90,7 @@ export default function GroupBookPortal() {
   const [invite, setInvite] = useState('');
   const [parentName, setParentName] = useState('');
   const [parentEmail, setParentEmail] = useState('');
+  const [nameConfirmed, setNameConfirmed] = useState(false);
   const [childFirstName, setChildFirstName] = useState('');
   const [ageRange, setAgeRange] = useState('');
   const [characterNotes, setCharacterNotes] = useState('');
@@ -159,6 +160,7 @@ export default function GroupBookPortal() {
       setError('An earlier attempt may have been saved. Press Continue to check your invite before submitting again.');
       return;
     }
+    if (!nameConfirmed || !childFirstName.trim()) return;
     setError(null);
     setPhase('submitting');
     const form = new FormData();
@@ -224,7 +226,7 @@ export default function GroupBookPortal() {
     }
   }
 
-  const ready = Boolean(policy) && guardian && sharedBook && schoolDisclaimer && files.length >= 1 && files.length <= MAX_GROUP_BOOK_PHOTOS;
+  const ready = nameConfirmed && Boolean(childFirstName.trim()) && Boolean(policy) && guardian && sharedBook && schoolDisclaimer && files.length >= 1 && files.length <= MAX_GROUP_BOOK_PHOTOS;
 
   return (
     <>
@@ -271,7 +273,7 @@ export default function GroupBookPortal() {
 
             <section className="card stack-12" style={{ padding: 18 }}>
               <h2 className="fr-h3 serif">Your child</h2>
-              <label className="field"><span className="field-label">First name only</span><input className="input" value={childFirstName} onChange={(e) => setChildFirstName(e.target.value)} required maxLength={40} /></label>
+              <label className="field"><span className="field-label">First name as it should appear in the book</span><input className="input" value={childFirstName} onChange={(e) => { setChildFirstName(e.target.value); setNameConfirmed(false); }} required maxLength={40} /></label>
               <label className="field"><span className="field-label">Age range</span><select className="input" value={ageRange} onChange={(e) => setAgeRange(e.target.value)} required><option value="">Choose one</option>{AGE_RANGES.map((age) => <option key={age} value={age}>{age}</option>)}</select></label>
               <label className="field"><span className="field-label">Appearance or character notes <span className="opt">optional</span></span><textarea className="input" rows={4} value={characterNotes} onChange={(e) => setCharacterNotes(e.target.value)} maxLength={600} placeholder="Details that help us represent your child accurately." /></label>
               <label className="field">
@@ -299,6 +301,12 @@ export default function GroupBookPortal() {
             </section>
 
             {error && <p className="help" role="alert" style={{ color: 'var(--err)' }}>{error}</p>}
+            <label className="fr-row" style={{ alignItems: 'flex-start' }}>
+              <input type="checkbox" required disabled={!childFirstName.trim()} checked={nameConfirmed} onChange={(e) => setNameConfirmed(e.target.checked)} />
+              <span className="help" style={{ overflowWrap: 'anywhere' }}>
+                {childFirstName.trim() ? <>I want the first name to appear exactly as <strong><bdi>{childFirstName.trim()}</bdi></strong> in the book.</> : 'Enter a first name above to check the spelling.'}
+              </span>
+            </label>
             <button className="btn btn-forest btn-block btn-lg" type="submit" disabled={!ready || phase === 'submitting'}>
               {phase === 'submitting' ? 'Saving privately…' : 'Submit my child privately'}
             </button>
