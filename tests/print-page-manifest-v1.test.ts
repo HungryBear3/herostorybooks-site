@@ -255,11 +255,151 @@ test('anchor: template v1 covers this printed copyright text; changing it needs 
     + 'Hero Story Books Edition: ord_synthetic\nherostorybooks.com');
 });
 
-test('anchor: no source or script file consumes the unwired module', () => {
+const ADAPTER = 'src/lib/print-upgrade-quote-plan-v1.ts';
+const SCRIPT_FILE = /\.[cm]?[jt]sx?$/;
+const MODULE_REFERENCE = /print-page-manifest-v1|print-upgrade-quote-plan-v1/i;
+/** The only approved edge: one value and one type-only import, as space-joined tokens without commas. */
+const APPROVED_EDGE = [
+  "import { PRINT_PAGE_MANIFEST_SCHEMA_V1 planPrintPageManifestV1 } from './print-page-manifest-v1.ts' ;",
+  'import type { PrintManifestFormatV1 PrintManifestPlanHoldV1 PrintManifestSourceIdentityV1 PrintPageManifestV1 }'
+    + " from './print-page-manifest-v1.ts' ;",
+];
+
+/** Source tokens in order, without comments or the skipped nodes. */
+function tokensOf(node: ts.Node, skip: readonly ts.Node[] = []): string[] {
+  if (ts.isJSDoc(node) || skip.includes(node)) return [];
+  const children = node.getChildren();
+  if (children.length > 0) return children.flatMap((child) => tokensOf(child, skip));
+  const text = node.getText();
+  return text ? [text] : [];
+}
+const edgeText = (node: ts.Node) => tokensOf(node).filter((token) => token !== ',').join(' ');
+
+/**
+ * Checks repo-relative path -> text. Any mention of either module is refused,
+ * even in a comment. Only the two exact module paths may name a module in prose,
+ * and only the adapter may hold the approved imports; their other code may not.
+ */
+function wiringProblems(files: ReadonlyMap<string, string>): string[] {
+  const problems = [MODULE, ADAPTER].filter((path) => !files.has(path)).map((path) => `${path}: missing`);
+  for (const [path, text] of files) {
+    if (!SCRIPT_FILE.test(path)) continue;
+    let rest = text;
+    if (path === MODULE || path === ADAPTER) {
+      const source = ts.createSourceFile(path, text, ts.ScriptTarget.ES2022, true);
+      const approved = path === ADAPTER
+        ? source.statements.filter((s) => APPROVED_EDGE.includes(edgeText(s))) : [];
+      if (path === ADAPTER && approved.map(edgeText).join('\n') !== APPROVED_EDGE.join('\n')) {
+        problems.push(`${path}: approved import edge`);
+      }
+      rest = tokensOf(source, approved).join('\n');
+    }
+    if (MODULE_REFERENCE.test(rest)) problems.push(`${path}: module reference`);
+  }
+  return problems;
+}
+
+/** The two real modules, held in memory; controls edit copies only. */
+const wiredModules = () =>
+  new Map([MODULE, ADAPTER].map((path): [string, string] => [path, readFileSync(repoUrl(path), 'utf8')]));
+
+test('anchor: the adapter import is the only edge to the manifest, and nothing consumes the adapter', () => {
+  const files = new Map<string, string>();
   for (const dir of ['src/', 'scripts/']) {
     for (const entry of readdirSync(repoUrl(dir), { recursive: true }) as string[]) {
-      if (!/\.(tsx?|m?js)$/.test(entry) || MODULE.endsWith(entry)) continue;
-      assert.doesNotMatch(readFileSync(new URL(entry, repoUrl(dir)), 'utf8'), /print-page-manifest-v1/, entry);
+      if (SCRIPT_FILE.test(entry)) files.set(`${dir}${entry}`, readFileSync(new URL(entry, repoUrl(dir)), 'utf8'));
+    }
+  }
+  assert.deepEqual(wiringProblems(files), []);
+});
+
+test('anchor control: missing, repeated, altered or additional adapter edges are refused', () => {
+  const base = wiredModules();
+  assert.deepEqual(wiringProblems(base), [], 'positive control');
+  const original = base.get(ADAPTER)!;
+  const imports = parse(ADAPTER).statements.filter(ts.isImportDeclaration).map((s) => s.getText());
+  const [valueImport, typeImport] = APPROVED_EDGE.map((edge) => {
+    const found = parse(ADAPTER).statements.filter((s) => edgeText(s) === edge).map((s) => s.getText());
+    assert.equal(found.length, 1);
+    assert.ok(imports.includes(found[0]));
+    return found[0];
+  });
+  const swap = (text: string, from: string, to: string) => {
+    assert.ok(text.includes(from), `fixture must contain ${from}`);
+    return text.replace(from, () => to);
+  };
+  const inAdapter = (from: string, to: string) => swap(original, from, to);
+  const inValue = (from: string, to: string) => inAdapter(valueImport, swap(valueImport, from, to));
+  const inType = (from: string, to: string) => inAdapter(typeImport, swap(typeImport, from, to));
+  const EDGE = `${ADAPTER}: approved import edge`;
+  const REF = `${ADAPTER}: module reference`;
+  const path = './print-page-manifest-v1.ts';
+
+  const cases: [string, string, string[]][] = [
+    ['missing value import', inAdapter(valueImport, ''), [EDGE]],
+    ['missing type import', inAdapter(typeImport, ''), [EDGE]],
+    ['commented-out import', inAdapter(valueImport, `/* ${valueImport} */`), [EDGE]],
+    ['repeated value import', inAdapter(valueImport, `${valueImport}\n${valueImport}`), [EDGE]],
+    ['repeated type import', inAdapter(typeImport, `${typeImport}\n${typeImport}`), [EDGE]],
+    ['aliased value', inValue('planPrintPageManifestV1', 'planPrintPageManifestV1 as plan'), [EDGE, REF]],
+    ['aliased type', inType('PrintManifestFormatV1', 'PrintManifestFormatV1 as Format'), [EDGE, REF]],
+    ['additional value', inValue('{', '{ computePrintPageManifestIdV1,'), [EDGE, REF]],
+    ['additional type', inType('{', '{ PrintPageReconciliationV1,'), [EDGE, REF]],
+    ['wrong value', inValue('planPrintPageManifestV1', 'reconcilePrintPageEvidenceV1'), [EDGE, REF]],
+    ['value import made type-only', inValue('import', 'import type'), [EDGE, REF]],
+    ['type import made a value import', inType('import type', 'import'), [EDGE, REF]],
+    ['default binding', inValue('import', 'import manifest,'), [EDGE, REF]],
+    ['nested path', inValue(path, './nested/print-page-manifest-v1.ts'), [EDGE, REF]],
+    ['indirect path', inValue(path, '../lib/print-page-manifest-v1.ts'), [EDGE, REF]],
+    ['extensionless path', inValue(path, './print-page-manifest-v1'), [EDGE, REF]],
+    ['unrelated path', inValue(path, './other-manifest.ts'), [EDGE]],
+    ...[
+      `import * as extra from '${path}';`,
+      `import '${path}';`,
+      `export * from '${path}';`,
+      `const extra = import('${path}');`,
+      `const extra = require('${path}');`,
+      `type Extra = import('${path}').PrintPageManifestV1;`,
+      `const extra = '${path}';`,
+      "import * as self from './print-upgrade-quote-plan-v1.ts';",
+    ].map((extra): [string, string, string[]] => [extra, `${original}\n${extra}\n`, [REF]]),
+  ];
+  for (const [label, text, expected] of cases) {
+    assert.notEqual(text, original, label);
+    assert.deepEqual(wiringProblems(new Map(base).set(ADAPTER, text)), expected, label);
+  }
+
+  const withoutAdapter = new Map(base);
+  withoutAdapter.delete(ADAPTER);
+  assert.deepEqual(wiringProblems(withoutAdapter), [`${ADAPTER}: missing`]);
+  for (const target of [path, './print-upgrade-quote-plan-v1.ts']) {
+    const manifest = `${base.get(MODULE)}\nexport * from '${target}';\n`;
+    assert.deepEqual(wiringProblems(new Map(base).set(MODULE, manifest)), [`${MODULE}: module reference`], target);
+  }
+});
+
+test('anchor control: other consumers and same-basename files are never exempt', () => {
+  const base = wiredModules();
+  const refused = (path: string, text: string) =>
+    assert.deepEqual(wiringProblems(new Map(base).set(path, text)), [`${path}: module reference`], `${path}: ${text.slice(0, 80)}`);
+
+  for (const dir of ['src/', 'scripts/']) {
+    for (const name of ['print-page-manifest-v1', 'print-upgrade-quote-plan-v1']) {
+      const target = dir === 'src/' ? `./lib/${name}.ts` : `../src/lib/${name}.ts`;
+      for (const extension of ['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs']) {
+        refused(`${dir}synthetic-consumer.${extension}`, `import * as used from '${target}';`);
+      }
+      for (const text of [
+        `export * from '${target}';`, `const used = import('${target}');`, `const used = require('${target}');`,
+        `import type { Used } from '${target}';`, `// see ${name}`,
+      ]) refused(`${dir}synthetic-consumer.ts`, text);
+    }
+  }
+
+  // Same basename elsewhere, even holding the approved adapter source verbatim.
+  for (const name of ['print-page-manifest-v1.ts', 'print-upgrade-quote-plan-v1.ts']) {
+    for (const dir of ['src/', 'src/lib/nested/', 'src/nested/lib/', 'scripts/', 'scripts/lib/', 'scripts/src/lib/']) {
+      refused(`${dir}${name}`, base.get(ADAPTER)!);
     }
   }
 });
