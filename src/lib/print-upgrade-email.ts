@@ -71,7 +71,7 @@ export function buildPrintUpgradeOfferEmail(order: OrderRecord, input: PrintUpgr
         ? `Your digital book "${title}" is finished and approved. If you would like a printed keepsake, you can order one for what our print provider charges us plus payment processing, which is listed separately.`
         : `Your digital book "${title}" is finished and approved. If you would like a printed keepsake, you can order one at exactly what our print provider charges us — no markup.`,
     `Choose a softcover or a hardcover, quantity, and shipping destination on your private page. The price is quoted live from our print provider and covers ${covered}. You see the exact total and delivery estimate before you pay.`,
-    `After you pay, we prepare the print files for the format you choose and check them by hand. Nothing is printed automatically: we email you a final print proof to confirm, and we confirm again before it goes to print and when it ships.`,
+    `After you pay, we prepare the print files for the format you choose and check them by hand. Nothing is printed automatically. The final interior may include added pages with printed content. Approving your book or paying does not approve any added pages. The complete final interior, including any added pages, must be approved by you before printing.`,
     `Your digital book stays yours either way. This private link is for this order only and expires on ${expires}.`,
   ];
 

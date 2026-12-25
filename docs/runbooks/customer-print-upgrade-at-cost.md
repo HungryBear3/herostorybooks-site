@@ -46,7 +46,13 @@ An order can be offered / quoted / charged only while paid, not refunded, and no
    or `POST /api/admin/orders/<orderId>/print-upgrade-offer` with the ops key and `{ approvedSourceSha256, approvedSourcePageCount, approvedSourceLabel }`. Both return the one-time chooser URL and the email draft. Only the token **hash** is stored; re-running rotates the token.
 3. **Read back the draft**, then send it only after the release and live-price gates below pass. Sending requires `HSB_PRINT_UPGRADE_OFFER_EMAIL_ENABLED=true` and a Resend key; `sendPrintUpgradeOfferEmail` is idempotent per (order, offer). There is deliberately no UI button for sending in this slice.
 4. Customer pays. Confirm the signed webhook recorded exactly one `printCopyPurchases[]` receipt for the Session, with the bound kind, quantity, format, source/version, amount and destination. Replayed webhook events must not create another receipt or print job.
-5. **Prepare print files for the chosen format only**, from the approved content, through the existing print-readiness / certification gates. Then the existing separately-approved print-go path. The quoted interior page counts are `printUpgradeOffer.quotePageCounts` (softcover 32 / hardcover 26 for a 25-page book — provider minimums, blank end pages); the print interior must match the quoted page count or be re-quoted.
+5. **Prepare print files for the chosen format only**, from the approved content, and check them by hand. Preparing files does not release them to print.
+   - **Page counts:** `printUpgradeOffer.quotePageCounts` (softcover 32 / hardcover 26 for a 25-page approved source) are planned interior pages per copy, used for pricing. They do not establish the source's story-page count and are not the measured page count of the final interior.
+   - **Added pages:** the final interior may include added pages with printed content. Approval of the source and payment do not approve those added pages.
+   - **Buyer approval:** the buyer must approve the complete final interior, including any added pages, before printing.
+   - **Operator release:** print-readiness / certification and print-go remain separate operator gates. The buyer's approval does not release a print job, and operator sign-off does not replace that approval.
+   - **Paid mismatch:** if the measured final interior does not match the paid page count, keep the purchase on hold. Never rewrite the paid quote or receipt to match. This step does not authorize a re-quote, charge or refund.
+   - **Unresolved prerequisite — hold here:** this flow has no writer that records the buyer's approval of the exact final interior, and its paid purchases are not connected to a print release path. Do not release them to print until both gaps are resolved and qualified.
 
 ## Stop conditions
 
